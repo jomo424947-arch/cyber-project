@@ -855,6 +855,19 @@ export function deduplicateProductCategories(db: SqlJsDatabase): number {
   }
 }
 
+/** Test-only helper: closes the cached SQLite instance so initDatabase() reloads from CCMS_DB_DIR. */
+export function resetDatabaseForTest(): void {
+  if (_saveDebounceTimer) {
+    clearTimeout(_saveDebounceTimer);
+    _saveDebounceTimer = null;
+  }
+  if (_db) {
+    try { _db.close(); } catch { }
+    _db = null;
+  }
+  _isDirty = false;
+}
+
 export async function initDatabase(): Promise<SqlJsDatabase> {
   if (_db) return _db;
 
