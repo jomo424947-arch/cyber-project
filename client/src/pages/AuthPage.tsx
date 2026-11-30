@@ -5,13 +5,14 @@ import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { useLanguage } from '../context/LanguageContext';
 import { useSystemSettings } from '../context/SystemSettingsContext';
+import { validateEgyptianMobile, getOrCreateClientDeviceId } from '../utils/licenseToken';
 import type { User } from '../types';
 
 const REMEMBER_ME_KEY = 'ccms_remember_me';
 const REMEMBERED_EMAIL_KEY = 'ccms_remembered_email';
 
 // ─── View Types ──────────────────────────────────────────────────────────────
-type View = 'login' | 'signup' | 'forgot' | 'reset' | 'verify' | 'activate' | 'suspended';
+type View = 'login' | 'signup' | 'verify-otp' | 'forgot' | 'reset' | 'verify' | 'activate' | 'suspended';
 
 interface AuthPageProps {
   forceView?: 'activate' | 'suspended';
@@ -19,11 +20,13 @@ interface AuthPageProps {
 
 // ─── Main Component ──────────────────────────────────────────────────────────
 export default function AuthPage({ forceView }: AuthPageProps = {}) {
-  const { setUser, activate } = useAuth();
+  const { setUser, activate, publicConfig, refreshLicenseNow, openSubscribeModal } = useAuth();
   const { systemName, systemLogoUrl } = useSystemSettings();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { t, language } = useLanguage();
+  const isAr = language === 'ar';
+  const trialDays = publicConfig.commercial.trial_days || 2;
 
   // Determine initial view from URL search params (e.g. ?view=reset&token=…)
   const initialView = (searchParams.get('view') as View | null) ?? 'login';
@@ -52,6 +55,10 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [cafeName, setCafeName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [resetToken, setResetToken] = useState(urlToken);
   const [newPassword, setNewPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(() => {
@@ -77,6 +84,15 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     resetForm();
     setView(next);
   }, [resetForm]);
+
+  // Countdown timer for OTP resend cooldown
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown]);
 
   // If email was remembered, automatically shift focus to the password field
   useEffect(() => {
@@ -151,32 +167,132 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
       }
 
       handleSuccess(user);
-    } catch (err) {
-      setError(apiErrorMessage(err, 'Invalid email or password.'));
+    } catch (err: any) {
+      const code = err?.response?.data?.error?.code;
+      if (code === 'EMAIL_NOT_VERIFIED') {
+        setError(
+          isAr
+            ? 'حسابك بانتظار التفعيل. أدخل كود التفعيل المرسل لبريدك الإلكتروني.'
+            : 'Your account is pending verification. Enter the 6-digit code sent to your email.'
+        );
+        setView('verify-otp');
+      } else {
+        setError(apiErrorMessage(err, isAr ? 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' : 'Invalid email or password.'));
+      }
     } finally {
       setLoading(false);
     }
   };
 
-  // ─── Signup ───────────────────────────────────────────────────────────────
+  // ─── Self-Service Signup (Step 1: Validate & Send 6-Digit OTP) ───────────
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     resetForm();
-    if (!email.trim()) { setError('Email is required.'); return; }
-    if (password.length < 8) { setError('Password must be at least 8 characters.'); return; }
-    if (password !== confirmPassword) { setError('Passwords do not match.'); return; }
+
+    if (fullName.trim().length < 2) {
+      setError(isAr ? 'يرجى إدخال الاسم الكامل (حرفين على الأقل).' : 'Full name is required (at least 2 characters).');
+      return;
+    }
+    if (cafeName.trim().length < 2) {
+      setError(isAr ? 'يرجى إدخال اسم الكافيه أو الصالة.' : 'Café / lounge name is required.');
+      return;
+    }
+    const phoneCheck = validateEgyptianMobile(phone);
+    if (!phoneCheck.valid) {
+      setError(isAr ? (phoneCheck.errorAr || 'رقم الموبايل غير صحيح.') : (phoneCheck.errorEn || 'Invalid Egyptian mobile number.'));
+      return;
+    }
+    if (!email.trim() || !email.includes('@')) {
+      setError(isAr ? 'يرجى إدخال بريد إلكتروني صحيح.' : 'Please enter a valid email address.');
+      return;
+    }
+    if (password.length < 8) {
+      setError(isAr ? 'كلمة المرور يجب أن تكون 8 أحرف على الأقل.' : 'Password must be at least 8 characters.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError(isAr ? 'كلمة المرور وتأكيدها غير متطابقين.' : 'Passwords do not match.');
+      return;
+    }
 
     setLoading(true);
     try {
-      const result = await dataService.signup(email.trim(), password, fullName.trim() || undefined);
+      const deviceId = await getOrCreateClientDeviceId();
+      const result = await dataService.signupSelfService({
+        fullName: fullName.trim(),
+        cafeName: cafeName.trim(),
+        phone: phone.trim(),
+        email: email.trim(),
+        password,
+        deviceId,
+      });
+
+      if (result.requiresVerification) {
+        setOtpCode('');
+        setResendCooldown(result.resendCooldownSeconds || 60);
+        setSuccess(
+          isAr
+            ? `تم إرسال كود تفعيل من 6 أرقام إلى ${result.email}`
+            : `A 6-digit verification code was sent to ${result.email}`
+        );
+        setView('verify-otp');
+      }
+    } catch (err: any) {
+      const retry = err?.response?.data?.error?.retryAfterSeconds;
+      if (retry && typeof retry === 'number') setResendCooldown(retry);
+      setError(apiErrorMessage(err, isAr ? 'تعذر إنشاء الحساب. حاول مرة أخرى.' : 'Could not create account. Please try again.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // ─── Self-Service Signup (Step 2: Verify 6-Digit OTP) ────────────────────
+  const handleVerifySignupOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetForm();
+    const cleaned = otpCode.replace(/\D/g, '');
+    if (cleaned.length !== 6) {
+      setError(isAr ? 'يرجى إدخال كود التفعيل المكون من 6 أرقام.' : 'Please enter the 6-digit verification code.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const deviceId = await getOrCreateClientDeviceId();
+      const result = await dataService.verifySignupOtp({
+        email: email.trim(),
+        code: cleaned,
+        password: password || undefined,
+        deviceId,
+      });
+
       if (result.user) {
-        handleSuccess(result.user);
-      } else {
-        setSuccess(result.message || 'Check your email to confirm your account, then sign in.');
-        switchView('login');
+        setUser(result.user);
+        await refreshLicenseNow().catch(() => {});
+        if (result.trialBlocked) {
+          openSubscribeModal();
+        }
+        navigate(getRoleHomePath(result.user.role), { replace: true });
       }
     } catch (err) {
-      setError(apiErrorMessage(err, 'Could not create account. Please try again.'));
+      setError(apiErrorMessage(err, isAr ? 'كود التفعيل غير صحيح أو منتهي الصلاحية.' : 'Invalid or expired verification code.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (resendCooldown > 0 || !email.trim()) return;
+    resetForm();
+    setLoading(true);
+    try {
+      const res = await dataService.resendSignupOtp(email.trim());
+      setResendCooldown(res.resendCooldownSeconds || 60);
+      setSuccess(isAr ? 'تم إرسال كود تفعيل جديد إلى بريدك الإلكتروني.' : 'A new 6-digit code has been sent to your email.');
+    } catch (err: any) {
+      const retry = err?.response?.data?.error?.retryAfterSeconds;
+      if (retry && typeof retry === 'number') setResendCooldown(retry);
+      setError(apiErrorMessage(err, isAr ? 'تعذر إعادة إرسال الكود.' : 'Could not resend verification code.'));
     } finally {
       setLoading(false);
     }
@@ -228,19 +344,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     } catch (err) {
       setError(apiErrorMessage(err, 'Verification failed. The link may have expired.'));
     } finally {
-      setLoading(false);
-    }
-  };
-
-  // ─── Google OAuth ─────────────────────────────────────────────────────────
-  const handleGoogle = async () => {
-    resetForm();
-    setLoading(true);
-    try {
-      const { url } = await dataService.getGoogleOAuthUrl();
-      window.location.href = url;
-    } catch (err) {
-      setError(apiErrorMessage(err, 'Could not start Google sign-in.'));
       setLoading(false);
     }
   };
@@ -364,6 +467,25 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                 <div style={{ marginTop: '20px', paddingTop: '16px', borderTop: '1px solid rgba(255,255,255,0.06)', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                   <button
                     type="button"
+                    className="ccms-btn"
+                    onClick={() => switchView('signup')}
+                    style={{
+                      fontSize: '13px',
+                      background: 'rgba(14, 165, 233, 0.12)',
+                      border: '1px solid rgba(14, 165, 233, 0.35)',
+                      color: '#38bdf8',
+                      fontWeight: 700,
+                      padding: '10px 14px',
+                      borderRadius: '10px',
+                    }}
+                  >
+                    {isAr
+                      ? `حساب جديد؟ سجّل الآن وابدأ تجربة مجانية لمدة ${trialDays} أيام`
+                      : `New to CCMS? Sign up & start your ${trialDays}-day free trial`}
+                  </button>
+
+                  <button
+                    type="button"
                     className="auth-link-btn"
                     onClick={() => switchView('activate')}
                     style={{ fontSize: '13px', color: 'var(--accent-cyan)', fontWeight: 600 }}
@@ -395,19 +517,25 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
               </>
             )}
 
-            {/* ── Sign Up ── */}
+            {/* ── Sign Up (Self-Service with Required Egyptian Mobile + OTP) ── */}
             {view === 'signup' && (
               <>
-                <h2 className="auth-form-title">Create your account</h2>
-                <p className="auth-form-subtitle">Enter your details to get started.</p>
+                <h2 className="auth-form-title">
+                  {isAr ? 'إنشاء حساب كافيه جديد' : 'Create your CCMS account'}
+                </h2>
+                <p className="auth-form-subtitle">
+                  {isAr
+                    ? `سجّل بياناتك واحصل على فترة تجريبية مجانية لمدة ${trialDays} أيام فور تفعيل البريد.`
+                    : `Register your lounge and get an automatic ${trialDays}-day free trial after email verification.`}
+                </p>
 
                 <form onSubmit={handleSignup} className="auth-form" noValidate>
-                  <Field label="Full Name">
+                  <Field label={isAr ? 'الاسم الكامل *' : 'Full Name *'}>
                     <input
                       id="auth-fullname"
                       type="text"
                       className="ccms-input"
-                      placeholder="Alex Chen"
+                      placeholder={isAr ? 'مثال: أحمد محمد' : 'Ahmed Mohamed'}
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
                       autoComplete="name"
@@ -415,10 +543,38 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                     />
                   </Field>
 
-                  <Field label="Email">
+                  <Field label={isAr ? 'اسم الكافيه / صالة الألعاب *' : 'Café / Lounge Name *'}>
+                    <input
+                      id="auth-cafename"
+                      type="text"
+                      className="ccms-input"
+                      placeholder={isAr ? 'مثال: سايبر الأبطال' : 'Champions Gaming Lounge'}
+                      value={cafeName}
+                      onChange={(e) => setCafeName(e.target.value)}
+                    />
+                  </Field>
+
+                  <Field
+                    label={isAr ? 'رقم الموبايل / واتساب (مصري) *' : 'Mobile / WhatsApp Number (Egypt) *'}
+                    hint={isAr ? 'مطلوب — يبدأ بـ 010 أو 011 أو 012 أو 015' : 'Required — starts with 010, 011, 012, or 015 (11 digits)'}
+                  >
+                    <input
+                      id="auth-phone"
+                      type="tel"
+                      dir="ltr"
+                      className="ccms-input"
+                      placeholder="01012345678"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      autoComplete="tel"
+                    />
+                  </Field>
+
+                  <Field label={isAr ? 'البريد الإلكتروني *' : 'Email *'}>
                     <input
                       id="auth-signup-email"
                       type="email"
+                      dir="ltr"
                       className="ccms-input"
                       placeholder="you@cafe.com"
                       value={email}
@@ -427,7 +583,10 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                     />
                   </Field>
 
-                  <Field label="Password" hint="At least 8 characters.">
+                  <Field
+                    label={isAr ? 'كلمة المرور *' : 'Password *'}
+                    hint={isAr ? '8 أحرف على الأقل — تُستخدم أيضاً لتسجيل الدخول من تطبيق الديسكتوب.' : 'At least 8 characters — also used to log in on the Desktop app.'}
+                  >
                     <div className="password-wrapper">
                       <input
                         id="auth-signup-password"
@@ -445,7 +604,7 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                     {password.length > 0 && <PasswordStrength password={password} />}
                   </Field>
 
-                  <Field label="Confirm Password">
+                  <Field label={isAr ? 'تأكيد كلمة المرور *' : 'Confirm Password *'}>
                     <input
                       id="auth-confirm-password"
                       type={showPassword ? 'text' : 'password'}
@@ -462,21 +621,88 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
 
                   <button type="submit" className="ccms-btn ccms-btn-primary auth-submit" disabled={loading}>
                     {loading ? <Spinner /> : null}
-                    Create Account
+                    {isAr ? 'إرسال كود التفعيل والمتابعة' : 'Send Verification Code & Continue'}
                   </button>
                 </form>
 
-                <Divider />
-
-                <button className="auth-google-btn" onClick={handleGoogle} disabled={loading}>
-                  <GoogleIcon />
-                  Sign up with Google
-                </button>
-
                 <p className="auth-foot">
-                  Already have an account?{' '}
-                  <button className="auth-link-btn" onClick={() => switchView('login')}>Sign in</button>
+                  {isAr ? 'لديك حساب بالفعل؟ ' : 'Already have an account? '}
+                  <button className="auth-link-btn" onClick={() => switchView('login')}>
+                    {isAr ? 'تسجيل الدخول' : 'Sign in'}
+                  </button>
                 </p>
+              </>
+            )}
+
+            {/* ── Verify Signup OTP (Step 2) ── */}
+            {view === 'verify-otp' && (
+              <>
+                <button className="auth-back-btn" onClick={() => switchView('signup')}>
+                  {isAr ? '→ العودة لبيانات التسجيل' : '← Back to registration'}
+                </button>
+                <h2 className="auth-form-title">
+                  {isAr ? 'تفعيل البريد الإلكتروني' : 'Verify Your Email'}
+                </h2>
+                <p className="auth-form-subtitle">
+                  {isAr
+                    ? `أدخل كود التفعيل المكون من 6 أرقام المرسل إلى ${email || 'بريدك الإلكتروني'}.`
+                    : `Enter the 6-digit verification code sent to ${email || 'your email'}.`}
+                </p>
+
+                <form onSubmit={handleVerifySignupOtp} className="auth-form" noValidate>
+                  {!email && (
+                    <Field label={isAr ? 'البريد الإلكتروني' : 'Email'}>
+                      <input
+                        type="email"
+                        dir="ltr"
+                        className="ccms-input"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                      />
+                    </Field>
+                  )}
+
+                  <Field
+                    label={isAr ? 'كود التفعيل (6 أرقام)' : 'Verification Code (6 digits)'}
+                    hint={isAr ? 'صالح لمدة 10 دقائق.' : 'Valid for 10 minutes.'}
+                  >
+                    <input
+                      id="auth-otp-code"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      dir="ltr"
+                      className="ccms-input"
+                      placeholder="123456"
+                      style={{ textAlign: 'center', fontSize: '22px', letterSpacing: '8px', fontWeight: 700 }}
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      autoFocus
+                    />
+                  </Field>
+
+                  {error && <AlertBox type="error" message={error} />}
+                  {success && <AlertBox type="success" message={success} />}
+
+                  <button type="submit" className="ccms-btn ccms-btn-primary auth-submit" disabled={loading || otpCode.length !== 6}>
+                    {loading ? <Spinner /> : null}
+                    {isAr ? 'تأكيد الكود وبدء التجربة المجانية' : 'Verify Code & Start Free Trial'}
+                  </button>
+                </form>
+
+                <div style={{ marginTop: '16px', textAlign: 'center' }}>
+                  <button
+                    type="button"
+                    className="auth-link-btn"
+                    disabled={loading || resendCooldown > 0}
+                    onClick={handleResendOtp}
+                    style={{ opacity: resendCooldown > 0 ? 0.55 : 1 }}
+                  >
+                    {resendCooldown > 0
+                      ? (isAr ? `إعادة إرسال الكود بعد ${resendCooldown} ثانية` : `Resend code in ${resendCooldown}s`)
+                      : (isAr ? 'لم يصلك الكود؟ إعادة إرسال كود جديد' : "Didn't receive a code? Resend")}
+                  </button>
+                </div>
               </>
             )}
 
@@ -640,19 +866,39 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
               </>
             )}
 
-            {/* ── License Suspended ── */}
+            {/* ── License Suspended / Blocked ── */}
             {view === 'suspended' && (
               <div className="auth-verify-box">
                 <div className="auth-verify-icon error-icon" style={{ borderColor: '#ef4444', color: '#ef4444' }}>
                   <span className="material-symbols-outlined" style={{ fontSize: '32px' }}>block</span>
                 </div>
-                <h2 className="auth-form-title" style={{ color: '#ef4444', marginTop: '16px' }}>Subscription Suspended</h2>
+                <h2 className="auth-form-title" style={{ color: '#ef4444', marginTop: '16px' }}>
+                  {isAr ? 'تم إيقاف الحساب / الاشتراك' : 'Account / Subscription Suspended'}
+                </h2>
                 <p className="auth-form-subtitle" style={{ textAlign: 'center', marginTop: '10px' }}>
-                  Your subscription for this cyber café is currently suspended or expired.
-                  Please contact CCMS support to renew your license and unlock the application.
+                  {isAr
+                    ? 'اشتراك هذا المكان موقوف أو منتهي حالياً. تواصل مع فريق الدعم عبر واتساب لإعادة التفعيل فوراً.'
+                    : 'Your subscription for this cyber café is currently suspended or blocked. Please contact CCMS support on WhatsApp to renew.'}
                 </p>
-                <div style={{ marginTop: '20px', padding: '12px', background: 'rgba(255,255,255,0.05)', borderRadius: '8px', fontSize: '12px', width: '100%', textAlign: 'center' }}>
-                  <strong>Owner email:</strong> {email || 'N/A'}
+                <div style={{ marginTop: '16px', display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
+                  {(publicConfig.commercial.whatsapp_numbers || []).map((w, idx) => (
+                    <a
+                      key={idx}
+                      href={`https://wa.me/${w.wa}?text=${encodeURIComponent(isAr ? `مرحباً، أحتاج مساعدة لتفعيل حسابي في CCMS (${email || ''})` : `Hello, I need help activating my CCMS account (${email || ''})`)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="ccms-btn"
+                      style={{
+                        background: 'rgba(37, 211, 102, 0.14)',
+                        border: '1px solid rgba(37, 211, 102, 0.4)',
+                        color: '#4ade80',
+                        textDecoration: 'none',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      {isAr ? `واتساب: ${w.phone}` : `WhatsApp: ${w.phone}`}
+                    </a>
+                  ))}
                 </div>
               </div>
             )}
@@ -683,16 +929,6 @@ function AlertBox({ type, message }: { type: 'error' | 'success'; message: strin
     <div className={`auth-alert auth-alert-${type}`} role="alert">
       <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>{type === 'error' ? 'warning' : 'check'}</span>
       {message}
-    </div>
-  );
-}
-
-function Divider() {
-  return (
-    <div className="auth-divider">
-      <span className="auth-divider-line" />
-      <span className="auth-divider-text">OR</span>
-      <span className="auth-divider-line" />
     </div>
   );
 }
@@ -728,17 +964,6 @@ function getPasswordScore(pwd: string): number {
   if (/\d/.test(pwd)) s++;
   if (/[^A-Za-z0-9]/.test(pwd)) s++;
   return Math.min(s, 3) as 0 | 1 | 2 | 3;
-}
-
-function GoogleIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
-      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
-      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
-      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
-    </svg>
-  );
 }
 
 function EyeIcon() {

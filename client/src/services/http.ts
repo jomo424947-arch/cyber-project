@@ -1,4 +1,14 @@
 import axios, { AxiosInstance, InternalAxiosRequestConfig, AxiosError } from 'axios';
+import {
+  getOrCreateClientDeviceId,
+  getCachedClientDeviceIdSync,
+  getClientAppVersion,
+  getCachedAppVersionSync,
+} from '../utils/licenseToken';
+
+// Warm device ID and app version caches asynchronously on startup
+void getOrCreateClientDeviceId();
+void getClientAppVersion();
 
 /**
  * Pre-configured Axios instance for the CCMS backend.
@@ -167,6 +177,16 @@ http.interceptors.request.use((config: InternalAxiosRequestConfig) => {
     config.headers['Authorization'] = `Bearer ${authToken}`;
   }
 
+  // 3. Attach lightweight telemetry headers (app version + non-PII device ID)
+  const appVersion = getCachedAppVersionSync();
+  if (appVersion && !config.headers['X-App-Version']) {
+    config.headers['X-App-Version'] = appVersion;
+  }
+  const deviceId = getCachedClientDeviceIdSync();
+  if (deviceId && !config.headers['X-Device-Id']) {
+    config.headers['X-Device-Id'] = deviceId;
+  }
+
   return config;
 });
 
@@ -263,6 +283,29 @@ http.interceptors.response.use(
           }
         });
       });
+    }
+
+    // Dispatch global license-required event on V2 402 read-only/expired errors
+    if (error.response?.status === 402 && typeof window !== 'undefined') {
+      const errBody = (error.response.data as any)?.error;
+      const errCode = errBody?.code;
+      if (
+        errCode === 'LICENSE_EXPIRED' ||
+        errCode === 'SYNC_REQUIRED' ||
+        errCode === 'CLOCK_TAMPERED' ||
+        errCode === 'LICENSE_SIGNATURE_INVALID'
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('ccms:license-required', {
+            detail: {
+              code: errCode,
+              message: errBody?.message,
+              readOnly: Boolean(errBody?.readOnly),
+              licenseStatus: errBody?.licenseStatus,
+            },
+          })
+        );
+      }
     }
 
     return Promise.reject(error);

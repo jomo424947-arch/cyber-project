@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useLanguage } from '../context/LanguageContext';
+import { useAuth } from '../context/AuthContext';
 import ccmsLogo from '../assets/ccms-logo.png';
 import './LandingPage.css';
 
@@ -8,9 +9,6 @@ import './LandingPage.css';
  * YouTube demo video shown inside the #demo-video laptop frame.
  */
 const DEMO_YOUTUBE_URL: string | null = 'https://www.youtube.com/watch?v=Vp4OlAywfZM';
-
-const SUPPORT_PHONE_1 = '01098213323';
-const SUPPORT_PHONE_2 = '01032778056';
 
 function toYoutubeEmbed(url: string | null): string | null {
   if (!url) return null;
@@ -24,6 +22,7 @@ export type LandingSectionId = 'features' | 'demo-video' | 'trial' | 'contact';
 export default function LandingPage({ initialSection }: { initialSection?: LandingSectionId }) {
   const navigate = useNavigate();
   const { language, setLanguage } = useLanguage();
+  const { publicConfig } = useAuth();
   const ar = language === 'ar';
 
   const [scrolled, setScrolled] = useState(false);
@@ -31,13 +30,21 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
   const [videoPlaying, setVideoPlaying] = useState(false);
   const [tourStep, setTourStep] = useState(0);
 
+  const trialDays = publicConfig.commercial.trial_days || 2;
+  const waContacts = publicConfig.commercial.whatsapp_numbers || [];
+  const SUPPORT_PHONE_1 = waContacts[0]?.phone || '01032778056';
+  const SUPPORT_PHONE_2 = waContacts[1]?.phone || waContacts[0]?.phone || '01098213323';
+
   const brandName = 'CCMS';
-  const waTrialUrl = (phone: string) =>
-    `https://wa.me/2${phone}?text=${encodeURIComponent(
+  const waTrialUrl = (phone: string) => {
+    const digits = phone.replace(/\D/g, '');
+    const waDigits = digits.startsWith('01') ? `2${digits}` : digits;
+    return `https://wa.me/${waDigits}?text=${encodeURIComponent(
       ar
-        ? 'مرحباً فريق CCMS، أرغب في تفعيل النسخة التجريبية المجانية لمدة 3 أيام.'
-        : 'Hello CCMS team, I would like to activate the 3-day free trial.'
+        ? `مرحباً فريق CCMS، أرغب في الاستفسار عن التجربة المجانية (${trialDays} أيام) والباقات.`
+        : `Hello CCMS team, I would like to inquire about the ${trialDays}-day free trial and plans.`
     )}`;
+  };
 
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 40);
@@ -254,7 +261,7 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
           <div className="lp-hero-content">
             <div className="lp-trial-pill">
               <span className="lp-pulse-dot" />
-              <span>{ar ? 'نسخة تجريبية مجانية 3 أيام · ديسكتوب + متابعة سحابية' : '3-Day Free Trial · Desktop + Cloud Sync'}</span>
+              <span>{ar ? `نسخة تجريبية مجانية ${trialDays} أيام · ديسكتوب + متابعة سحابية` : `${trialDays}-Day Free Trial · Desktop + Cloud Sync`}</span>
             </div>
 
             <h1 className="lp-hero-title">
@@ -280,10 +287,10 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
             </p>
 
             <div className="lp-hero-ctas">
-              <a href={waTrialUrl(SUPPORT_PHONE_2)} target="_blank" rel="noreferrer" className="lp-btn-primary">
-                <WhatsAppIcon />
-                <span>{ar ? 'اطلب النسخة التجريبية (3 أيام مجاناً)' : 'Request 3-Day Free Trial'}</span>
-              </a>
+              <button type="button" onClick={() => navigate('/login?view=signup')} className="lp-btn-primary">
+                <span className="material-symbols-outlined" style={{ fontSize: '20px' }}>rocket_launch</span>
+                <span>{ar ? `ابدأ التجربة المجانية (${trialDays} أيام مجاناً)` : `Start ${trialDays}-Day Free Trial`}</span>
+              </button>
 
               <button type="button" className="lp-btn-secondary" onClick={() => scrollToSection('demo-video')}>
                 <span className="material-symbols-outlined" style={{ fontSize: '20px', color: 'var(--lp-cyan)' }}>
@@ -575,12 +582,12 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
             <div>
               <span className="lp-promo-tag">{ar ? 'ابدأ تجربتك الآن' : 'Get Started Now'}</span>
               <h2 className="lp-promo-title">
-                {ar ? 'تفعيل مجاني فوري لمدة 3 أيام' : 'Instant 3-Day Free Full Trial'}
+                {ar ? `تفعيل مجاني فوري لمدة ${trialDays} أيام` : `Instant ${trialDays}-Day Free Full Trial`}
               </h2>
               <p className="lp-promo-desc">
                 {ar
-                  ? 'نزّل برنامج الديسكتوب أو افتح لوحة الويب وجرّب كل المميزات بكامل الصلاحيات لمدة 3 أيام بدون أي التزام مالي.'
-                  : 'Download the Windows desktop installer or sign in on the web and test every feature with full permissions for 3 days.'}
+                  ? `سجّل حسابك الآن وابدأ فوراً لمدة ${trialDays} أيام بكامل الصلاحيات على الويب والديسكتوب بدون أي التزام مالي.`
+                  : `Create your account now and test every feature with full permissions for ${trialDays} days on web and desktop.`}
               </p>
 
               <div className="lp-promo-checks">
@@ -599,10 +606,10 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
               </div>
 
               <div className="lp-promo-ctas">
-                <a href={waTrialUrl(SUPPORT_PHONE_1)} target="_blank" rel="noreferrer" className="lp-btn-primary">
-                  <WhatsAppIcon />
-                  <span>{ar ? 'اطلب التفعيل عبر واتساب' : 'Activate via WhatsApp'}</span>
-                </a>
+                <button type="button" onClick={() => navigate('/login?view=signup')} className="lp-btn-primary">
+                  <span className="material-symbols-outlined" style={{ fontSize: '19px' }}>rocket_launch</span>
+                  <span>{ar ? 'سجّل الآن وابدأ التجربة المجانية' : 'Sign Up & Start Free Trial'}</span>
+                </button>
                 <button type="button" className="lp-btn-secondary" onClick={() => navigate('/download')}>
                   <span className="material-symbols-outlined" style={{ fontSize: '19px', color: 'var(--lp-cyan)' }}>download</span>
                   <span>{ar ? 'تنزيل نسخة الويندوز' : 'Download Desktop'}</span>
@@ -612,7 +619,7 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
 
             <div>
               <div className="lp-days-badge">
-                <span className="lp-days-num lp-mono">3</span>
+                <span className="lp-days-num lp-mono">{trialDays}</span>
                 <span className="lp-days-txt">{ar ? 'أيام مجانية' : 'Free Days'}</span>
               </div>
             </div>
@@ -641,7 +648,7 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
               </div>
               <h3 className="lp-f-title">{ar ? 'واتساب — المبيعات والتفعيل' : 'WhatsApp — Line 1'}</h3>
               <p className="lp-f-desc" style={{ margin: 0 }}>
-                {ar ? 'لطلب النسخة التجريبية لمدة 3 أيام أو الاستفسار عن الباقات.' : 'Request your 3-day free trial or pricing details.'}
+                {ar ? `لطلب التجربة المجانية (${trialDays} أيام) أو الاستفسار عن الباقات.` : `Ask about the ${trialDays}-day free trial or pricing plans.`}
               </p>
               <span className="lp-mono" dir="ltr" style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--lp-text)' }}>
                 {SUPPORT_PHONE_1}
