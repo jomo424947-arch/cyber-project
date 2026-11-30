@@ -2,7 +2,9 @@
 // Shared application types — mirror the database schema + API DTOs.
 // ============================================================================
 
-export type Role = 'admin' | 'staff';
+export type Role = 'admin' | 'staff' | 'waiter' | 'kitchen';
+
+export type KitchenOrderStatus = 'pending' | 'preparing' | 'ready' | 'delivered' | 'cancelled';
 
 export interface User {
   id: string;
@@ -246,12 +248,28 @@ export interface CustomerProfileData {
   sessions: Session[];
 }
 
+export interface ProductCategory {
+  id: string;
+  tenant_id?: string;
+  name: string;
+  icon: string;
+  color?: string | null;
+  sort_order: number;
+  is_active: boolean;
+  product_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface Product {
   id: string;
   name: string;
   price: number;
   cost_price?: number | null;
   stock: number;
+  category_id?: string | null;
+  is_available?: boolean;
+  category?: Pick<ProductCategory, 'id' | 'name' | 'icon' | 'color'> | null;
   created_at: string;
 }
 
@@ -322,8 +340,98 @@ export interface SessionOrder {
   quantity: number;
   unit_price: number;
   total_price: number;
+  kitchen_order_item_id?: string | null;
   created_at: string;
   product?: Product;
+}
+
+export interface KitchenOrderItem {
+  id: string;
+  order_id: string;
+  tenant_id?: string;
+  product_id: string;
+  product_name: string;
+  category_id?: string | null;
+  category_name?: string | null;
+  quantity: number;
+  unit_price: number;
+  total_price: number;
+  notes?: string | null;
+  created_at: string;
+}
+
+export interface KitchenOrder {
+  id: string;
+  tenant_id?: string;
+  session_id: string;
+  order_number: number;
+  business_date: string;
+  status: KitchenOrderStatus;
+  location_label?: string | null;
+  notes?: string | null;
+  total_amount: number;
+  client_request_id?: string | null;
+  created_by?: string | null;
+  preparing_by?: string | null;
+  ready_by?: string | null;
+  delivered_by?: string | null;
+  cancelled_by?: string | null;
+  cancel_reason?: string | null;
+  created_at: string;
+  preparing_at?: string | null;
+  ready_at?: string | null;
+  delivered_at?: string | null;
+  cancelled_at?: string | null;
+  updated_at: string;
+  items: KitchenOrderItem[];
+  waiter_name?: string | null;
+  chef_name?: string | null;
+  delivered_by_name?: string | null;
+  cancelled_by_name?: string | null;
+}
+
+export interface WaiterActiveSession {
+  id: string;
+  device_id: string;
+  started_at: string;
+  session_type: 'open' | 'fixed';
+  play_mode: 'single' | 'multiplayer';
+  is_paused: boolean;
+  location_label: string;
+  location_type: 'room' | 'table' | 'device';
+  location_icon: string;
+  device_name: string;
+  device_type: DeviceType;
+  customer_name: string | null;
+  open_orders_count: number;
+  ready_orders_count: number;
+  preparing_orders_count: number;
+  pending_orders_count: number;
+}
+
+export interface WaiterMenuProduct {
+  id: string;
+  name: string;
+  price: number;
+  stock: number;
+  category_id: string | null;
+  is_available: boolean;
+}
+
+export interface WaiterMenuResponse {
+  categories: ProductCategory[];
+  products: WaiterMenuProduct[];
+}
+
+export interface CreateKitchenOrderPayload {
+  session_id: string;
+  items: Array<{
+    product_id: string;
+    quantity: number;
+    notes?: string | null;
+  }>;
+  notes?: string | null;
+  client_request_id?: string | null;
 }
 
 export interface PricingTier {

@@ -100,6 +100,77 @@ export function setLastSyncedAt(tableName: string, tenantId: string, timestamp: 
   }
 }
 
+/**
+ * Upserts a cloud-authoritative product_category into local SQLite while reconciling
+ * any local duplicate row sharing the same (tenant_id, lower(trim(name))) under a different UUID.
+ * Safe when PRAGMA foreign_keys = ON and uq_product_categories_tenant_name is enforced.
+ */
+export function upsertCloudCategoryReconcilingDuplicate(
+  db: ReturnType<typeof getDb>,
+  tenantId: string,
+  cat: {
+    id: string;
+    name: string;
+    icon?: string | null;
+    color?: string | null;
+    sort_order?: number | null;
+    is_active?: boolean | number | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+  }
+): void {
+  const trimmedName = String(cat.name || '').trim();
+  const dupStmt = db.prepare(
+    `SELECT id FROM product_categories
+     WHERE tenant_id = ? AND lower(trim(name)) = lower(trim(?)) AND id != ?`
+  );
+  dupStmt.bind([tenantId, trimmedName, cat.id]);
+  const dupIds: string[] = [];
+  while (dupStmt.step()) {
+    const row = dupStmt.getAsObject();
+    if (row.id) dupIds.push(String(row.id));
+  }
+  dupStmt.free();
+
+  // Temporarily rename conflicting local duplicates so the unique index does not block the cloud upsert
+  for (const dupId of dupIds) {
+    db.run(`UPDATE product_categories SET name = ? WHERE id = ?`, [`__merge_tmp_${dupId}`, dupId]);
+  }
+
+  db.run(
+    `INSERT INTO product_categories (id, tenant_id, name, icon, color, sort_order, is_active, created_at, updated_at, synced, synced_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       icon = excluded.icon,
+       color = excluded.color,
+       sort_order = excluded.sort_order,
+       is_active = excluded.is_active,
+       updated_at = excluded.updated_at,
+       synced = 1,
+       synced_at = datetime('now')`,
+    [
+      cat.id,
+      tenantId,
+      trimmedName,
+      cat.icon || 'restaurant',
+      cat.color || '#00C2FF',
+      Number(cat.sort_order) || 0,
+      cat.is_active === false || cat.is_active === 0 ? 0 : 1,
+      cat.created_at || new Date().toISOString(),
+      cat.updated_at || new Date().toISOString(),
+    ]
+  );
+
+  // Reassign any local references from duplicate IDs to the cloud-authoritative ID and purge stale queue rows
+  for (const dupId of dupIds) {
+    db.run(`UPDATE products SET category_id = ? WHERE category_id = ?`, [cat.id, dupId]);
+    db.run(`UPDATE kitchen_order_items SET category_id = ? WHERE category_id = ?`, [cat.id, dupId]);
+    db.run(`DELETE FROM sync_queue WHERE table_name = 'product_categories' AND record_id = ? AND synced != 1`, [dupId]);
+    db.run(`DELETE FROM product_categories WHERE id = ?`, [dupId]);
+  }
+}
+
 /** Helper: Check if a local record has unsynced modifications (synced = 0) or is queued in sync_queue. */
 export function isLocalRecordPendingSync(tableName: string, recordId: string): boolean {
   const db = getDb();
@@ -149,6 +220,9 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
     const lastTrSynced = getLastSyncedAt('session_transfers', tenantId);
     const lastPauseSynced = getLastSyncedAt('session_pauses', tenantId);
     const lastStockSynced = getLastSyncedAt('product_stock_logs', tenantId);
+    const lastCatSynced = getLastSyncedAt('product_categories', tenantId);
+    const lastKitchenOrderSynced = getLastSyncedAt('kitchen_orders', tenantId);
+    const lastKitchenItemSynced = getLastSyncedAt('kitchen_order_items', tenantId);
     const buildStockQuery = () => {
       let q = cloudSupabase!.from('product_stock_logs').select('*').eq('tenant_id', tenantId);
       if (lastStockSynced) q = q.gt('created_at', lastStockSynced);
@@ -181,6 +255,9 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       pausesRes,
       stockLogsRes,
       closingsRes,
+      categoriesRes,
+      kitchenOrdersRes,
+      kitchenItemsRes,
     ] = await Promise.all([
       fetchAllPages(() => {
         let q = cloudSupabase!.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId);
@@ -255,6 +332,17 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       }),
       fetchAllPages(buildStockQuery),
       fetchAllPages(buildClosingQuery),
+      fetchAllPages(() => cloudSupabase!.from('product_categories').select('*').eq('tenant_id', tenantId)),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('kitchen_orders').select('*').eq('tenant_id', tenantId);
+        if (lastKitchenOrderSynced) q = q.or(`status.in.(pending,preparing,ready),updated_at.gt.${lastKitchenOrderSynced}`);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('kitchen_order_items').select('*').eq('tenant_id', tenantId);
+        if (lastKitchenItemSynced) q = q.gt('created_at', lastKitchenItemSynced);
+        return q;
+      }),
     ]);
 
     // 0. Process users
@@ -355,24 +443,48 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       if (maxCreated) setLastSyncedAt('customers', tenantId, maxCreated);
     }
 
+    // 2b. Process product_categories (must precede products due to FK)
+    const categories = categoriesRes.data;
+    if (categories && categories.length > 0) {
+      let maxUpdated = lastCatSynced || '';
+      for (const cat of categories) {
+        if (isLocalRecordPendingSync('product_categories', cat.id)) continue;
+        upsertCloudCategoryReconcilingDuplicate(db, tenantId, cat);
+        if (cat.updated_at && cat.updated_at > maxUpdated) maxUpdated = cat.updated_at;
+      }
+      if (maxUpdated) setLastSyncedAt('product_categories', tenantId, maxUpdated);
+    }
+
     // 3. Process products
     const products = productsRes.data;
     if (products && products.length > 0) {
       for (const p of products) {
         if (isLocalRecordPendingSync('products', p.id)) continue;
         db.run(
-          `INSERT INTO products (id, name, price, cost_price, stock, tenant_id, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+          `INSERT INTO products (id, name, price, cost_price, stock, category_id, is_available, tenant_id, created_at, synced, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
            ON CONFLICT(id) DO UPDATE SET
              name = excluded.name,
              price = excluded.price,
              cost_price = excluded.cost_price,
              stock = excluded.stock,
+             category_id = excluded.category_id,
+             is_available = excluded.is_available,
              tenant_id = excluded.tenant_id,
              created_at = excluded.created_at,
              synced = 1,
              synced_at = datetime('now')`,
-          [p.id, p.name, Number(p.price) || 0, Number(p.cost_price) || null, Number(p.stock) || 0, tenantId, p.created_at || new Date().toISOString()]
+          [
+            p.id,
+            p.name,
+            Number(p.price) || 0,
+            p.cost_price !== null && p.cost_price !== undefined ? Number(p.cost_price) : null,
+            Number(p.stock) || 0,
+            p.category_id || null,
+            p.is_available === false ? 0 : 1,
+            tenantId,
+            p.created_at || new Date().toISOString(),
+          ]
         );
       }
       setLastSyncedAt('products', tenantId, new Date().toISOString());
@@ -740,6 +852,105 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       if (maxCreated) setLastSyncedAt('shift_expenses', tenantId, maxCreated);
     }
 
+    // 9b. Process kitchen_orders and kitchen_order_items (must precede session_orders)
+    const kitchenOrders = kitchenOrdersRes.data;
+    if (kitchenOrders && kitchenOrders.length > 0) {
+      let maxUpdated = lastKitchenOrderSynced || '';
+      for (const ko of kitchenOrders) {
+        if (isLocalRecordPendingSync('kitchen_orders', ko.id)) continue;
+        db.run(
+          `INSERT INTO kitchen_orders (
+             id, tenant_id, session_id, order_number, business_date, status,
+             location_label, notes, total_amount, client_request_id,
+             created_by, preparing_by, ready_by, delivered_by, cancelled_by, cancel_reason,
+             created_at, preparing_at, ready_at, delivered_at, cancelled_at, updated_at, synced, synced_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+           ON CONFLICT(id) DO UPDATE SET
+             status = excluded.status,
+             location_label = excluded.location_label,
+             notes = excluded.notes,
+             total_amount = excluded.total_amount,
+             preparing_by = excluded.preparing_by,
+             ready_by = excluded.ready_by,
+             delivered_by = excluded.delivered_by,
+             cancelled_by = excluded.cancelled_by,
+             cancel_reason = excluded.cancel_reason,
+             preparing_at = excluded.preparing_at,
+             ready_at = excluded.ready_at,
+             delivered_at = excluded.delivered_at,
+             cancelled_at = excluded.cancelled_at,
+             updated_at = excluded.updated_at,
+             synced = 1,
+             synced_at = datetime('now')`,
+          [
+            ko.id,
+            tenantId,
+            ko.session_id,
+            Number(ko.order_number) || 1,
+            ko.business_date,
+            ko.status || 'pending',
+            ko.location_label || null,
+            ko.notes || null,
+            Number(ko.total_amount) || 0,
+            ko.client_request_id || null,
+            ko.created_by || null,
+            ko.preparing_by || null,
+            ko.ready_by || null,
+            ko.delivered_by || null,
+            ko.cancelled_by || null,
+            ko.cancel_reason || null,
+            ko.created_at || new Date().toISOString(),
+            ko.preparing_at || null,
+            ko.ready_at || null,
+            ko.delivered_at || null,
+            ko.cancelled_at || null,
+            ko.updated_at || new Date().toISOString(),
+          ]
+        );
+        if (ko.updated_at && ko.updated_at > maxUpdated) maxUpdated = ko.updated_at;
+      }
+      if (maxUpdated) setLastSyncedAt('kitchen_orders', tenantId, maxUpdated);
+    }
+
+    const kitchenItems = kitchenItemsRes.data;
+    if (kitchenItems && kitchenItems.length > 0) {
+      let maxCreated = lastKitchenItemSynced || '';
+      for (const ki of kitchenItems) {
+        if (isLocalRecordPendingSync('kitchen_order_items', ki.id)) continue;
+        db.run(
+          `INSERT INTO kitchen_order_items (
+             id, order_id, tenant_id, product_id, product_name,
+             category_id, category_name, quantity, unit_price, total_price, notes, created_at, synced, synced_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+           ON CONFLICT(id) DO UPDATE SET
+             quantity = excluded.quantity,
+             unit_price = excluded.unit_price,
+             total_price = excluded.total_price,
+             notes = excluded.notes,
+             synced = 1,
+             synced_at = datetime('now')`,
+          [
+            ki.id,
+            ki.order_id,
+            tenantId,
+            ki.product_id,
+            ki.product_name,
+            ki.category_id || null,
+            ki.category_name || null,
+            Number(ki.quantity) || 1,
+            Number(ki.unit_price) || 0,
+            Number(ki.total_price) || 0,
+            ki.notes || null,
+            ki.created_at || new Date().toISOString(),
+          ]
+        );
+        if (ki.created_at && ki.created_at > maxCreated) maxCreated = ki.created_at;
+      }
+      if (maxCreated) setLastSyncedAt('kitchen_order_items', tenantId, maxCreated);
+    }
+
     // 10. Process session orders
     const sessionOrders = sessionOrdersRes.data;
     if (sessionOrders && sessionOrders.length > 0) {
@@ -747,14 +958,15 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       for (const so of sessionOrders) {
         if (isLocalRecordPendingSync('session_orders', so.id)) continue;
         db.run(
-          `INSERT INTO session_orders (id, session_id, product_id, quantity, unit_price, total_price, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+          `INSERT INTO session_orders (id, session_id, product_id, quantity, unit_price, total_price, kitchen_order_item_id, created_at, synced, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
            ON CONFLICT(id) DO UPDATE SET
              session_id = excluded.session_id,
              product_id = excluded.product_id,
              quantity = excluded.quantity,
              unit_price = excluded.unit_price,
              total_price = excluded.total_price,
+             kitchen_order_item_id = excluded.kitchen_order_item_id,
              created_at = excluded.created_at,
              synced = 1,
              synced_at = datetime('now')`,
@@ -765,6 +977,7 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
             Number(so.quantity) || 1,
             Number(so.unit_price) || 0,
             Number(so.total_price) || 0,
+            so.kitchen_order_item_id || null,
             so.created_at || new Date().toISOString(),
           ]
         );
@@ -1117,10 +1330,13 @@ export async function runSync(): Promise<void> {
       'invoices',
       'reservations',
       'products',
+      'product_categories',
       'rooms',
       'cafe_tables',
       'shifts',
       'shift_expenses',
+      'kitchen_orders',
+      'kitchen_order_items',
       'standalone_orders',
       'session_transfers',
       'session_pauses',
@@ -1136,9 +1352,12 @@ export async function runSync(): Promise<void> {
       devices: 4,
       rooms: 5,
       cafe_tables: 5,
+      product_categories: 5.5,
       products: 6,
       shifts: 7,
       sessions: 8,
+      kitchen_orders: 8.5,
+      kitchen_order_items: 8.6,
       session_orders: 9,
       session_transfers: 10,
       session_pauses: 11,
@@ -1238,13 +1457,35 @@ export async function runSync(): Promise<void> {
                 .from(tableName)
                 .upsert(cleanedRecord);
 
-              if (error) throw error;
-              success = true;
-
-              db.run(
-                `UPDATE "${tableName}" SET synced = 1, synced_at = datetime('now') WHERE "id" = ?`,
-                [recordId]
-              );
+              if (error) {
+                // Auto-reconcile offline-seeded product_categories that collide with Cloud's unique name constraint
+                if (
+                  tableName === 'product_categories' &&
+                  ((error as any).code === '23505' || /uq_product_categories_tenant_name|duplicate key/i.test(error.message || ''))
+                ) {
+                  const { data: cloudCats } = await cloudSupabase
+                    .from('product_categories')
+                    .select('*')
+                    .eq('tenant_id', tenantId);
+                  const matched = (cloudCats || []).find(
+                    (c: any) => String(c.name || '').trim().toLowerCase() === String(record.name || '').trim().toLowerCase()
+                  );
+                  if (matched) {
+                    upsertCloudCategoryReconcilingDuplicate(db, tenantId, matched);
+                    success = true;
+                  } else {
+                    throw error;
+                  }
+                } else {
+                  throw error;
+                }
+              } else {
+                success = true;
+                db.run(
+                  `UPDATE "${tableName}" SET synced = 1, synced_at = datetime('now') WHERE "id" = ?`,
+                  [recordId]
+                );
+              }
             } else {
               localStmt.free();
               success = true;
@@ -1303,7 +1544,7 @@ function cleanForCloud(tableName: string, record: Record<string, any>): Record<s
   delete result.password_hash; // Security: do not push local password hashes to cloud
 
   // List of tables and their column type converters
-  const boolCols = ['paid', 'archived', 'is_overtime', 'edited_start_at', 'is_paused'];
+  const boolCols = ['paid', 'archived', 'is_overtime', 'edited_start_at', 'is_paused', 'is_available', 'is_active'];
   const jsonCols = ['specs'];
   const realCols = [
     'hourly_rate',
@@ -1311,9 +1552,12 @@ function cleanForCloud(tableName: string, record: Record<string, any>): Record<s
     'hourly_rate_override',
     'amount',
     'total_cost',
+    'total_amount',
     'price',
     'cost_price',
     'stock',
+    'sort_order',
+    'order_number',
     'unit_price',
     'total_price',
     'opening_cash',

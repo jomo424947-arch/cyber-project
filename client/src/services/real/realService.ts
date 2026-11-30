@@ -17,8 +17,12 @@ import type {
   CustomerProfileData,
   Customer,
   Product,
+  ProductCategory,
   ProductSalesReport,
   SessionOrder,
+  KitchenOrder,
+  WaiterActiveSession,
+  WaiterMenuResponse,
   PricingTier,
   SessionPause,
   SessionSummary,
@@ -307,11 +311,11 @@ export const realService: DataService = {
     const { data } = await http.get<ListWrap<Product>>('/api/products');
     return data.data;
   },
-  async createProduct(payload: { name: string; price: number; cost_price?: number | null; stock?: number }) {
+  async createProduct(payload) {
     const { data } = await http.post<OneWrap<Product>>('/api/products', payload);
     return data.data;
   },
-  async updateProduct(id: string, patch: { name?: string; price?: number; cost_price?: number | null; stock?: number }) {
+  async updateProduct(id, patch) {
     const { data } = await http.patch<OneWrap<Product>>(`/api/products/${id}`, patch);
     return data.data;
   },
@@ -354,6 +358,81 @@ export const realService: DataService = {
   },
   async listSessionOrders(sessionId) {
     const { data } = await http.get<ListWrap<SessionOrder>>(`/api/sessions/${sessionId}/orders`);
+    return data.data;
+  },
+
+  // ─── Product Categories ──────────────────────────────────────────────────
+
+  async listProductCategories(includeInactive = true) {
+    const qs = includeInactive ? '' : '?include_inactive=false';
+    const { data } = await http.get<ListWrap<ProductCategory>>(`/api/product-categories${qs}`);
+    return data.data;
+  },
+  async createProductCategory(payload) {
+    const { data } = await http.post<OneWrap<ProductCategory>>('/api/product-categories', payload);
+    return data.data;
+  },
+  async updateProductCategory(id, patch) {
+    const { data } = await http.patch<OneWrap<ProductCategory>>(`/api/product-categories/${id}`, patch);
+    return data.data;
+  },
+  async reorderProductCategories(order) {
+    await http.patch('/api/product-categories/reorder', { order });
+  },
+  async deleteProductCategory(id) {
+    await http.delete(`/api/product-categories/${id}`);
+  },
+
+  // ─── Waiter & Kitchen Orders ─────────────────────────────────────────────
+
+  async listWaiterActiveSessions() {
+    const { data } = await http.get<ListWrap<WaiterActiveSession>>('/api/waiter/active-sessions');
+    return data.data;
+  },
+  async getWaiterMenu() {
+    const { data } = await http.get<OneWrap<WaiterMenuResponse>>('/api/waiter/menu');
+    return data.data;
+  },
+  async listKitchenOrders(params) {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.append('status', params.status);
+    if (params?.scope) sp.append('scope', params.scope);
+    if (params?.date) sp.append('date', params.date);
+    if (params?.session_id) sp.append('session_id', params.session_id);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const { data } = await http.get<ListWrap<KitchenOrder>>(`/api/kitchen-orders${qs}`);
+    return data.data;
+  },
+  async getKitchenOrder(id) {
+    const { data } = await http.get<OneWrap<KitchenOrder>>(`/api/kitchen-orders/${id}`);
+    return data.data;
+  },
+  async createKitchenOrder(payload) {
+    const { data } = await http.post<OneWrap<KitchenOrder>>('/api/kitchen-orders', payload);
+    return data.data;
+  },
+  async startKitchenOrder(id) {
+    const { data } = await http.post<OneWrap<KitchenOrder>>(`/api/kitchen-orders/${id}/start`, {});
+    return data.data;
+  },
+  async markKitchenOrderReady(id) {
+    const { data } = await http.post<OneWrap<KitchenOrder>>(`/api/kitchen-orders/${id}/ready`, {});
+    return data.data;
+  },
+  async deliverKitchenOrder(id, options) {
+    const { data } = await http.post<OneWrap<KitchenOrder>>(`/api/kitchen-orders/${id}/deliver`, {
+      allow_from_any_active: options?.allowFromAnyActive ?? false,
+    });
+    return data.data;
+  },
+  async cancelKitchenOrder(id, reason) {
+    const { data } = await http.post<OneWrap<KitchenOrder>>(`/api/kitchen-orders/${id}/cancel`, {
+      reason: reason ?? null,
+    });
+    return data.data;
+  },
+  async listSessionKitchenOrders(sessionId) {
+    const { data } = await http.get<ListWrap<KitchenOrder>>(`/api/sessions/${sessionId}/kitchen-orders`);
     return data.data;
   },
 

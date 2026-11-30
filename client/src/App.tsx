@@ -23,22 +23,29 @@ const CustomerProfilePage = lazy(() => import('./pages/CustomerProfilePage'));
 const SuperAdminPage = lazy(() => import('./pages/SuperAdminPage'));
 const ShiftsPage = lazy(() => import('./pages/ShiftsPage'));
 const ExpensesPage = lazy(() => import('./pages/ExpensesPage'));
+const WaiterPage = lazy(() => import('./pages/WaiterPage'));
+const KitchenPage = lazy(() => import('./pages/KitchenPage'));
+const KitchenOrdersPage = lazy(() => import('./pages/KitchenOrdersPage'));
 
-/** Wraps a page with the auth gate — redirects to /login if not authenticated. */
-function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated, loading } = useAuth();
+import type { Role } from './types';
+
+/** Wraps a page with a role gate — redirects unauthenticated to /login, unauthorized to role's homePath. */
+function RoleRoute({ roles, children }: { roles: Role[]; children: React.ReactNode }) {
+  const { isAuthenticated, user, homePath, loading } = useAuth();
   if (loading) return <FullPageLoader />;
-  if (!isAuthenticated) return <Navigate to="/login" replace />;
+  if (!isAuthenticated || !user) return <Navigate to="/login" replace />;
+  if (!roles.includes(user.role)) return <Navigate to={homePath} replace />;
   return <>{children}</>;
 }
 
-/** Wraps an admin-only page — redirects staff to /dashboard. */
+/** Wraps a staff/admin page — redirects waiter/kitchen to their dedicated screen. */
+function ProtectedRoute({ children }: { children: React.ReactNode }) {
+  return <RoleRoute roles={['admin', 'staff']}>{children}</RoleRoute>;
+}
+
+/** Wraps an admin-only page — redirects non-admins to their homePath. */
 function AdminRoute({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated, isAdmin, loading } = useAuth();
-  if (loading) return <FullPageLoader />;
-  if (!isAuthenticated) return <Navigate to="/login" replace />;
-  if (!isAdmin) return <Navigate to="/dashboard" replace />;
-  return <>{children}</>;
+  return <RoleRoute roles={['admin']}>{children}</RoleRoute>;
 }
 
 function FullPageLoader() {
@@ -203,7 +210,7 @@ function ServerOfflineScreen() {
 }
 
 export default function App() {
-  const { isAuthenticated, isActivated, activationStatus, loading, serverOffline } = useAuth();
+  const { isAuthenticated, isActivated, activationStatus, homePath, loading, serverOffline } = useAuth();
   const location = useLocation();
 
   // Show loading spinner while checking auth state
@@ -231,7 +238,7 @@ export default function App() {
         <Routes>
           <Route
             path="/login"
-            element={isAuthenticated ? <Navigate to="/dashboard" replace /> : <AuthPage />}
+            element={isAuthenticated ? <Navigate to={homePath} replace /> : <AuthPage />}
           />
 
           <Route path="/download" element={<DownloadPage />} />
@@ -248,6 +255,9 @@ export default function App() {
           <Route path="/devices" element={<ProtectedRoute><DevicesPage /></ProtectedRoute>} />
           <Route path="/sessions" element={<ProtectedRoute><SessionsPage /></ProtectedRoute>} />
           <Route path="/products" element={<ProtectedRoute><ProductsPage /></ProtectedRoute>} />
+          <Route path="/kitchen-orders" element={<ProtectedRoute><KitchenOrdersPage /></ProtectedRoute>} />
+          <Route path="/waiter" element={<RoleRoute roles={['admin', 'staff', 'waiter']}><WaiterPage /></RoleRoute>} />
+          <Route path="/kitchen" element={<RoleRoute roles={['admin', 'kitchen']}><KitchenPage /></RoleRoute>} />
           <Route path="/billing" element={<AdminRoute><BillingPage /></AdminRoute>} />
           <Route path="/shifts" element={<ProtectedRoute><ShiftsPage /></ProtectedRoute>} />
           <Route path="/expenses" element={<AdminRoute><ExpensesPage /></AdminRoute>} />
@@ -263,9 +273,9 @@ export default function App() {
             path="/"
             element={
               isElectron
-                ? <Navigate to={isAuthenticated ? '/dashboard' : '/login'} replace />
+                ? <Navigate to={isAuthenticated ? homePath : '/login'} replace />
                 : isAuthenticated
-                  ? <Navigate to="/dashboard" replace />
+                  ? <Navigate to={homePath} replace />
                   : <LandingPage />
             }
           />

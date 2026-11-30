@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS users (
   id            TEXT PRIMARY KEY,
   email         TEXT NOT NULL UNIQUE,
   full_name     TEXT,
-  role          TEXT NOT NULL DEFAULT 'staff' CHECK (role IN ('admin','staff')),
+  role          TEXT NOT NULL DEFAULT 'staff' CHECK (role IN ('admin','staff','waiter','kitchen')),
   password_hash TEXT,                       -- bcrypt hash for local auth
   tenant_id     TEXT,
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),
@@ -214,33 +214,110 @@ CREATE TABLE IF NOT EXISTS reservations (
 CREATE INDEX IF NOT EXISTS idx_reservations_device ON reservations(device_id);
 CREATE INDEX IF NOT EXISTS idx_reservations_status ON reservations(status);
 
--- products (café menu items)
-CREATE TABLE IF NOT EXISTS products (
+-- product_categories (admin-managed café menu categories)
+CREATE TABLE IF NOT EXISTS product_categories (
   id          TEXT PRIMARY KEY,
+  tenant_id   TEXT NOT NULL,
   name        TEXT NOT NULL,
-  price       REAL NOT NULL DEFAULT 0,
-  cost_price  REAL,
-  stock       INTEGER NOT NULL DEFAULT 0,
-  tenant_id   TEXT,
+  icon        TEXT NOT NULL DEFAULT 'restaurant',
+  color       TEXT DEFAULT '#00C2FF',
+  sort_order  INTEGER NOT NULL DEFAULT 0,
+  is_active   INTEGER NOT NULL DEFAULT 1,
   created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
   synced      INTEGER NOT NULL DEFAULT 0,
   synced_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_product_categories_tenant ON product_categories(tenant_id, sort_order);
+
+-- products (café menu items)
+CREATE TABLE IF NOT EXISTS products (
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  price        REAL NOT NULL DEFAULT 0,
+  cost_price   REAL,
+  stock        INTEGER NOT NULL DEFAULT 0,
+  category_id  TEXT REFERENCES product_categories(id) ON DELETE SET NULL,
+  is_available INTEGER NOT NULL DEFAULT 1,
+  tenant_id    TEXT,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  synced       INTEGER NOT NULL DEFAULT 0,
+  synced_at    TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_products_tenant_name ON products(tenant_id, name);
+CREATE INDEX IF NOT EXISTS idx_products_tenant_category ON products(tenant_id, category_id);
+
+-- kitchen_orders (Waiter -> Kitchen order headers)
+CREATE TABLE IF NOT EXISTS kitchen_orders (
+  id                TEXT PRIMARY KEY,
+  tenant_id         TEXT NOT NULL,
+  session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  order_number      INTEGER NOT NULL,
+  business_date     TEXT NOT NULL,
+  status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','preparing','ready','delivered','cancelled')),
+  location_label    TEXT,
+  notes             TEXT,
+  total_amount      REAL NOT NULL DEFAULT 0,
+  client_request_id TEXT,
+  created_by        TEXT REFERENCES users(id) ON DELETE SET NULL,
+  preparing_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+  ready_by          TEXT REFERENCES users(id) ON DELETE SET NULL,
+  delivered_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+  cancelled_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+  cancel_reason     TEXT,
+  created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+  preparing_at      TEXT,
+  ready_at          TEXT,
+  delivered_at      TEXT,
+  cancelled_at      TEXT,
+  updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+  synced            INTEGER NOT NULL DEFAULT 0,
+  synced_at         TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kitchen_orders_number ON kitchen_orders(tenant_id, business_date, order_number);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kitchen_orders_client_req ON kitchen_orders(tenant_id, client_request_id) WHERE client_request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_kitchen_orders_active ON kitchen_orders(tenant_id, status) WHERE status IN ('pending','preparing','ready');
+CREATE INDEX IF NOT EXISTS idx_kitchen_orders_session ON kitchen_orders(session_id);
+
+-- kitchen_order_items (Waiter -> Kitchen line snapshots)
+CREATE TABLE IF NOT EXISTS kitchen_order_items (
+  id            TEXT PRIMARY KEY,
+  order_id      TEXT NOT NULL REFERENCES kitchen_orders(id) ON DELETE CASCADE,
+  tenant_id     TEXT NOT NULL,
+  product_id    TEXT NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+  product_name  TEXT NOT NULL,
+  category_id   TEXT,
+  category_name TEXT,
+  quantity      INTEGER NOT NULL CHECK (quantity > 0 AND quantity <= 99),
+  unit_price    REAL NOT NULL CHECK (unit_price >= 0),
+  total_price   REAL NOT NULL CHECK (total_price >= 0),
+  notes         TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  synced        INTEGER NOT NULL DEFAULT 0,
+  synced_at     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_kitchen_order_items_order ON kitchen_order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_kitchen_order_items_tenant ON kitchen_order_items(tenant_id);
 
 -- session_orders
 CREATE TABLE IF NOT EXISTS session_orders (
-  id          TEXT PRIMARY KEY,
-  session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  product_id  TEXT NOT NULL REFERENCES products(id),
-  quantity    INTEGER NOT NULL DEFAULT 1,
-  unit_price  REAL NOT NULL,
-  total_price REAL NOT NULL,
-  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-  synced      INTEGER NOT NULL DEFAULT 0,
-  synced_at   TEXT
+  id                    TEXT PRIMARY KEY,
+  session_id            TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  product_id            TEXT NOT NULL REFERENCES products(id),
+  quantity              INTEGER NOT NULL DEFAULT 1,
+  unit_price            REAL NOT NULL,
+  total_price           REAL NOT NULL,
+  kitchen_order_item_id TEXT REFERENCES kitchen_order_items(id) ON DELETE SET NULL,
+  created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  synced                INTEGER NOT NULL DEFAULT 0,
+  synced_at             TEXT
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_session_orders_kitchen_item ON session_orders(kitchen_order_item_id) WHERE kitchen_order_item_id IS NOT NULL;
 
 -- product_stock_logs
 CREATE TABLE IF NOT EXISTS product_stock_logs (
@@ -510,9 +587,12 @@ function salvageMalformedDatabase(SQL: any, malformedBuf: Buffer): SqlJsDatabase
       'cafe_tables',
       'shifts',
       'shift_expenses',
+      'product_categories',
       'products',
       'product_stock_logs',
       'sessions',
+      'kitchen_orders',
+      'kitchen_order_items',
       'invoices',
       'session_orders',
       'standalone_orders',
@@ -664,6 +744,72 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): void {
     }
   } catch (healErr: any) {
     console.warn('[database:heal] Self-healing routine encountered error:', healErr?.message || healErr);
+  }
+}
+
+/**
+ * Merges duplicate product_categories sharing the same (tenant_id, lower(trim(name))).
+ * Keeps the cloud-authoritative row (synced = 1) first, then highest product count, then earliest created_at.
+ * Reassigns any linked products and kitchen_order_items to the surviving ID and cleans stale sync_queue entries.
+ */
+export function deduplicateProductCategories(db: SqlJsDatabase): number {
+  try {
+    const res = db.exec(`
+      SELECT pc.id, pc.tenant_id, pc.name, pc.synced, pc.created_at,
+             (SELECT COUNT(*) FROM products p WHERE p.category_id = pc.id) AS prod_count
+      FROM product_categories pc
+    `);
+    if (!res || !res[0] || !res[0].values || res[0].values.length === 0) return 0;
+
+    type CatRow = { id: string; tenant_id: string; name: string; synced: number; created_at: string; prod_count: number };
+    const groups = new Map<string, CatRow[]>();
+    for (const v of res[0].values) {
+      const row: CatRow = {
+        id: String(v[0]),
+        tenant_id: String(v[1] || ''),
+        name: String(v[2] || ''),
+        synced: Number(v[3] || 0),
+        created_at: String(v[4] || ''),
+        prod_count: Number(v[5] || 0),
+      };
+      const key = `${row.tenant_id}::${row.name.trim().toLowerCase()}`;
+      const list = groups.get(key) ?? [];
+      list.push(row);
+      groups.set(key, list);
+    }
+
+    let removed = 0;
+    for (const [, list] of groups) {
+      if (list.length <= 1) continue;
+      list.sort((a, b) => {
+        if (b.synced !== a.synced) return b.synced - a.synced;
+        if (b.prod_count !== a.prod_count) return b.prod_count - a.prod_count;
+        return a.created_at.localeCompare(b.created_at);
+      });
+      const winner = list[0];
+      for (let i = 1; i < list.length; i++) {
+        const loser = list[i];
+        try {
+          db.run('UPDATE products SET category_id = ? WHERE category_id = ?', [winner.id, loser.id]);
+        } catch { }
+        try {
+          db.run('UPDATE kitchen_order_items SET category_id = ? WHERE category_id = ?', [winner.id, loser.id]);
+        } catch { }
+        try {
+          db.run("DELETE FROM sync_queue WHERE table_name = 'product_categories' AND record_id = ? AND synced != 1", [loser.id]);
+        } catch { }
+        db.run('DELETE FROM product_categories WHERE id = ?', [loser.id]);
+        removed++;
+      }
+    }
+
+    if (removed > 0) {
+      console.log(`[database] Deduplicated ${removed} duplicate product_categories row(s).`);
+    }
+    return removed;
+  } catch (err: any) {
+    console.warn('[database] deduplicateProductCategories skipped:', err?.message || err);
+    return 0;
   }
 }
 
@@ -1178,6 +1324,169 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
     `);
   } catch (sErr: any) {
     console.error('[database] Shifts/expenses/transfers migration failed:', sErr.message);
+  }
+
+  // Auto-migration 020: waiter/kitchen roles, dynamic product categories, kitchen_orders & linkage
+  try {
+    // 1. Rebuild users table if CHECK constraint doesn't allow waiter/kitchen
+    const usersTableInfo = _db.exec("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'");
+    const usersSql = (usersTableInfo[0]?.values[0]?.[0] as string) || '';
+    const hasWaiterRole = /CHECK\s*\([^)]*'waiter'[^)]*'kitchen'[^)]*\)/i.test(usersSql);
+    if (usersSql && !hasWaiterRole) {
+      console.log('[database] Running migration 020: updating users.role CHECK constraint to include waiter & kitchen...');
+      const uInfo = _db.exec("PRAGMA table_info(users)");
+      const uCols = new Set(uInfo[0]?.values.map(v => v[1] as string) || []);
+      _db.run('BEGIN;');
+      try {
+        _db.run(`
+          CREATE TABLE users_new (
+            id            TEXT PRIMARY KEY,
+            email         TEXT NOT NULL UNIQUE,
+            full_name     TEXT,
+            role          TEXT NOT NULL DEFAULT 'staff' CHECK (role IN ('admin','staff','waiter','kitchen')),
+            password_hash TEXT,
+            tenant_id     TEXT,
+            created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            synced        INTEGER NOT NULL DEFAULT 0,
+            synced_at     TEXT
+          );
+        `);
+        const sel = (col: string, fallback: string) => (uCols.has(col) ? col : fallback);
+        _db.run(`
+          INSERT INTO users_new (id, email, full_name, role, password_hash, tenant_id, created_at, updated_at, synced, synced_at)
+          SELECT
+            id,
+            email,
+            ${sel('full_name', 'NULL')},
+            ${sel('role', "'staff'")},
+            ${sel('password_hash', 'NULL')},
+            ${sel('tenant_id', 'NULL')},
+            ${sel('created_at', "datetime('now')")},
+            ${sel('updated_at', "datetime('now')")},
+            ${sel('synced', '0')},
+            ${sel('synced_at', 'NULL')}
+          FROM users;
+        `);
+        _db.run('DROP TABLE users;');
+        _db.run('ALTER TABLE users_new RENAME TO users;');
+        _db.run('COMMIT;');
+        console.log('[database] Users role constraint migration completed successfully.');
+      } catch (uRebuildErr) {
+        try { _db.run('ROLLBACK;'); } catch { }
+        throw uRebuildErr;
+      }
+    }
+
+    // 2. Ensure product_categories table exists
+    executeSchemaSafe(_db, `
+      CREATE TABLE IF NOT EXISTS product_categories (
+        id          TEXT PRIMARY KEY,
+        tenant_id   TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        icon        TEXT NOT NULL DEFAULT 'restaurant',
+        color       TEXT DEFAULT '#00C2FF',
+        sort_order  INTEGER NOT NULL DEFAULT 0,
+        is_active   INTEGER NOT NULL DEFAULT 1,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        synced      INTEGER NOT NULL DEFAULT 0,
+        synced_at   TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_product_categories_tenant ON product_categories(tenant_id, sort_order);
+    `);
+
+    // 2b. Deduplicate any same-name categories (e.g. local offline seed vs cloud migration 020)
+    //     and enforce a case/whitespace-insensitive unique index matching PostgreSQL.
+    deduplicateProductCategories(_db);
+    try {
+      const idxList = _db.exec("PRAGMA index_list('product_categories')");
+      const existingUq = idxList[0]?.values.find((v) => v[1] === 'uq_product_categories_tenant_name');
+      if (existingUq && Number(existingUq[2]) !== 1) {
+        _db.run('DROP INDEX IF EXISTS uq_product_categories_tenant_name;');
+      }
+      _db.run('CREATE UNIQUE INDEX IF NOT EXISTS uq_product_categories_tenant_name ON product_categories(tenant_id, lower(trim(name)));');
+    } catch (uqErr: any) {
+      console.warn('[database] Could not create uq_product_categories_tenant_name:', uqErr?.message || uqErr);
+    }
+
+    // 3. Add category_id & is_available to products
+    const prodInfo2 = _db.exec("PRAGMA table_info(products)");
+    const prodCols2 = prodInfo2[0]?.values.map(v => v[1] as string) || [];
+    if (!prodCols2.includes('category_id')) {
+      _db.run('ALTER TABLE products ADD COLUMN category_id TEXT;');
+    }
+    if (!prodCols2.includes('is_available')) {
+      _db.run('ALTER TABLE products ADD COLUMN is_available INTEGER NOT NULL DEFAULT 1;');
+    }
+    try {
+      _db.run('CREATE INDEX IF NOT EXISTS idx_products_tenant_category ON products(tenant_id, category_id);');
+    } catch { }
+
+    // 4. Ensure kitchen_orders & kitchen_order_items tables exist
+    executeSchemaSafe(_db, `
+      CREATE TABLE IF NOT EXISTS kitchen_orders (
+        id                TEXT PRIMARY KEY,
+        tenant_id         TEXT NOT NULL,
+        session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        order_number      INTEGER NOT NULL,
+        business_date     TEXT NOT NULL,
+        status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','preparing','ready','delivered','cancelled')),
+        location_label    TEXT,
+        notes             TEXT,
+        total_amount      REAL NOT NULL DEFAULT 0,
+        client_request_id TEXT,
+        created_by        TEXT REFERENCES users(id) ON DELETE SET NULL,
+        preparing_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+        ready_by          TEXT REFERENCES users(id) ON DELETE SET NULL,
+        delivered_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+        cancelled_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+        cancel_reason     TEXT,
+        created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+        preparing_at      TEXT,
+        ready_at          TEXT,
+        delivered_at      TEXT,
+        cancelled_at      TEXT,
+        updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+        synced            INTEGER NOT NULL DEFAULT 0,
+        synced_at         TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_kitchen_orders_number ON kitchen_orders(tenant_id, business_date, order_number);
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_kitchen_orders_client_req ON kitchen_orders(tenant_id, client_request_id) WHERE client_request_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_kitchen_orders_active ON kitchen_orders(tenant_id, status) WHERE status IN ('pending','preparing','ready');
+      CREATE INDEX IF NOT EXISTS idx_kitchen_orders_session ON kitchen_orders(session_id);
+
+      CREATE TABLE IF NOT EXISTS kitchen_order_items (
+        id            TEXT PRIMARY KEY,
+        order_id      TEXT NOT NULL REFERENCES kitchen_orders(id) ON DELETE CASCADE,
+        tenant_id     TEXT NOT NULL,
+        product_id    TEXT NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+        product_name  TEXT NOT NULL,
+        category_id   TEXT,
+        category_name TEXT,
+        quantity      INTEGER NOT NULL CHECK (quantity > 0 AND quantity <= 99),
+        unit_price    REAL NOT NULL CHECK (unit_price >= 0),
+        total_price   REAL NOT NULL CHECK (total_price >= 0),
+        notes         TEXT,
+        created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+        synced        INTEGER NOT NULL DEFAULT 0,
+        synced_at     TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_kitchen_order_items_order ON kitchen_order_items(order_id);
+      CREATE INDEX IF NOT EXISTS idx_kitchen_order_items_tenant ON kitchen_order_items(tenant_id);
+    `);
+
+    // 5. Add kitchen_order_item_id to session_orders
+    const sOrdInfo = _db.exec("PRAGMA table_info(session_orders)");
+    const sOrdCols = sOrdInfo[0]?.values.map(v => v[1] as string) || [];
+    if (!sOrdCols.includes('kitchen_order_item_id')) {
+      _db.run('ALTER TABLE session_orders ADD COLUMN kitchen_order_item_id TEXT;');
+    }
+    try {
+      _db.run('CREATE UNIQUE INDEX IF NOT EXISTS uq_session_orders_kitchen_item ON session_orders(kitchen_order_item_id) WHERE kitchen_order_item_id IS NOT NULL;');
+    } catch { }
+  } catch (m20Err: any) {
+    console.error('[database] Migration 020 (waiter/kitchen) failed:', m20Err.message);
   }
 
   // Re-enable foreign keys after all schema updates and migrations have safely completed

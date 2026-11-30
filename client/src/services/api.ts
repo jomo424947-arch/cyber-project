@@ -15,8 +15,14 @@ import type {
   CustomerProfileData,
   Customer,
   Product,
+  ProductCategory,
   ProductSalesReport,
   SessionOrder,
+  KitchenOrder,
+  KitchenOrderStatus,
+  WaiterActiveSession,
+  WaiterMenuResponse,
+  CreateKitchenOrderPayload,
   SessionTransfer,
   TransferSessionPayload,
   EndSessionPayload,
@@ -131,8 +137,25 @@ export interface DataService {
 
   // cafe / products
   listProducts(): Promise<Product[]>;
-  createProduct(payload: { name: string; price: number; cost_price?: number | null; stock?: number }): Promise<Product>;
-  updateProduct(id: string, patch: { name?: string; price?: number; cost_price?: number | null; stock?: number }): Promise<Product>;
+  createProduct(payload: {
+    name: string;
+    price: number;
+    cost_price?: number | null;
+    stock?: number;
+    category_id?: string | null;
+    is_available?: boolean;
+  }): Promise<Product>;
+  updateProduct(
+    id: string,
+    patch: {
+      name?: string;
+      price?: number;
+      cost_price?: number | null;
+      stock?: number;
+      category_id?: string | null;
+      is_available?: boolean;
+    }
+  ): Promise<Product>;
   deleteProduct(id: string): Promise<void>;
   adjustStock(id: string, delta: number, reason?: string, category?: string): Promise<{ product: Product; log: StockLog }>;
   listStockLogs(id: string): Promise<StockLog[]>;
@@ -141,6 +164,39 @@ export interface DataService {
   addSessionOrder(sessionId: string, productId: string, quantity: number): Promise<SessionOrder>;
   voidSessionOrder(sessionId: string, orderId: string): Promise<void>;
   listSessionOrders(sessionId: string): Promise<SessionOrder[]>;
+
+  // product categories
+  listProductCategories(includeInactive?: boolean): Promise<ProductCategory[]>;
+  createProductCategory(payload: {
+    name: string;
+    icon?: string;
+    color?: string;
+    sort_order?: number;
+    is_active?: boolean;
+  }): Promise<ProductCategory>;
+  updateProductCategory(
+    id: string,
+    patch: Partial<{ name: string; icon: string; color: string | null; sort_order: number; is_active: boolean }>
+  ): Promise<ProductCategory>;
+  reorderProductCategories(order: Array<{ id: string; sort_order: number }>): Promise<void>;
+  deleteProductCategory(id: string): Promise<void>;
+
+  // waiter & kitchen orders
+  listWaiterActiveSessions(): Promise<WaiterActiveSession[]>;
+  getWaiterMenu(): Promise<WaiterMenuResponse>;
+  listKitchenOrders(params?: {
+    status?: KitchenOrderStatus | 'active' | 'all';
+    scope?: 'mine' | 'all';
+    date?: string;
+    session_id?: string;
+  }): Promise<KitchenOrder[]>;
+  getKitchenOrder(id: string): Promise<KitchenOrder>;
+  createKitchenOrder(payload: CreateKitchenOrderPayload): Promise<KitchenOrder>;
+  startKitchenOrder(id: string): Promise<KitchenOrder>;
+  markKitchenOrderReady(id: string): Promise<KitchenOrder>;
+  deliverKitchenOrder(id: string, options?: { allowFromAnyActive?: boolean }): Promise<KitchenOrder>;
+  cancelKitchenOrder(id: string, reason?: string): Promise<KitchenOrder>;
+  listSessionKitchenOrders(sessionId: string): Promise<KitchenOrder[]>;
 
   // pricing
   getPricing(): Promise<PricingTier[]>;

@@ -8,12 +8,13 @@ import {
 } from '../controllers/rooms.controller';
 import { createRoomSchema, updateRoomSchema } from '../controllers/schemas';
 import { validate } from '../middleware/validate';
-import { verifyJWT } from '../middleware/auth';
+import { verifyJWT, requireRole } from '../middleware/auth';
 
 const router = Router();
 
-// All routes require authentication.
+// All routes require staff/admin authentication.
 router.use(verifyJWT);
+router.use(requireRole('admin', 'staff'));
 
 router.get('/', asyncHandler(listRooms));
 router.post('/', validate(createRoomSchema), asyncHandler(createRoom));

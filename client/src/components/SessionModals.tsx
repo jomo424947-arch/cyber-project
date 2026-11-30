@@ -10,7 +10,7 @@ import { useIsMobile } from '../hooks/useIsMobile';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { formatCurrency, toDateTimeLocalValue, fromDateTimeLocalValue } from '../utils/format';
-import type { Device, Session, Customer, PaymentMethod, SessionAuditLog, SessionOrder } from '../types';
+import type { Device, Session, Customer, PaymentMethod, SessionAuditLog, SessionOrder, KitchenOrder } from '../types';
 
 // Helper to format Date objects for datetime-local inputs
 const toLocalISOString = toDateTimeLocalValue;
@@ -350,6 +350,8 @@ export function EndSessionModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [orders, setOrders] = useState<SessionOrder[] | null>(null);
   const [transfers, setTransfers] = useState<any[] | null>(null);
+  const [pendingKitchenOrders, setPendingKitchenOrders] = useState<KitchenOrder[]>([]);
+  const [resolvingOrderId, setResolvingOrderId] = useState<string | null>(null);
 
   // Discount state (percentage & fixed amount inputs)
   const [discountType, setDiscountType] = useState<'none' | 'percentage' | 'fixed'>('none');
@@ -363,15 +365,48 @@ export function EndSessionModal({
 
   const [invoiceNotes, setInvoiceNotes] = useState<string>('');
 
-  useEffect(() => {
+  const loadSessionOrderData = () => {
     dataService.listSessionOrders(session.id)
       .then(setOrders)
       .catch((err) => console.error('Failed to list session orders in end modal:', err));
 
+    dataService.listSessionKitchenOrders(session.id)
+      .then((list) => {
+        setPendingKitchenOrders(list.filter((o) => ['pending', 'preparing', 'ready'].includes(o.status)));
+      })
+      .catch(() => {
+        setPendingKitchenOrders([]);
+      });
+  };
+
+  useEffect(() => {
+    loadSessionOrderData();
+
     dataService.listSessionTransfers(session.id)
       .then(setTransfers)
       .catch((err) => console.error('Failed to list session transfers in end modal:', err));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.id]);
+
+  const handleResolveKitchenOrder = async (order: KitchenOrder, action: 'deliver' | 'cancel') => {
+    setResolvingOrderId(order.id);
+    setErrorMsg('');
+    try {
+      if (action === 'deliver') {
+        await dataService.deliverKitchenOrder(order.id, { allowFromAnyActive: true });
+      } else {
+        await dataService.cancelKitchenOrder(
+          order.id,
+          language === 'ar' ? 'تم الإلغاء عند إنهاء الجلسة' : 'Cancelled at session checkout'
+        );
+      }
+      loadSessionOrderData();
+    } catch (err) {
+      setErrorMsg(apiErrorMessage(err, 'Could not resolve kitchen order'));
+    } finally {
+      setResolvingOrderId(null);
+    }
+  };
 
   const startedTime = new Date(session.started_at).getTime();
   const endingTime = hasCustomEnd ? fromDateTimeLocalValue(endedAt).getTime() : Date.now();
@@ -474,7 +509,10 @@ export function EndSessionModal({
 
       onDone();
     } catch (err: any) {
-      setErrorMsg(err.message || apiErrorMessage(err, 'Could not end session'));
+      if (err?.response?.data?.error?.code === 'KITCHEN_ORDERS_PENDING') {
+        loadSessionOrderData();
+      }
+      setErrorMsg(apiErrorMessage(err, err?.message || 'Could not end session'));
     } finally {
       setLoading(false);
     }
@@ -552,7 +590,7 @@ export function EndSessionModal({
               <Button 
                 variant="danger" 
                 loading={loading} 
-                disabled={session.is_paused}
+                disabled={session.is_paused || pendingKitchenOrders.length > 0}
                 onClick={submit} 
                 style={{
                   fontFamily: isRtl ? 'Cairo, sans-serif' : 'inherit',
@@ -1115,6 +1153,89 @@ export function EndSessionModal({
                 </>
               )}
             </div>
+
+            {/* Pending Kitchen Orders Blocker Panel */}
+            {pendingKitchenOrders.length > 0 && (
+              <div
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: 'rgba(255, 122, 0, 0.1)',
+                  border: '1.5px solid rgba(255, 122, 0, 0.5)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--accent-orange)', fontWeight: 800, fontSize: '13px' }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: '19px' }}>skillet</span>
+                  <span>
+                    {language === 'ar'
+                      ? `توجد ${pendingKitchenOrders.length} طلبات مطبخ مفتوحة لهذه الجلسة! يجب تسليمها أو إلغاؤها قبل إنهاء الجلسة:`
+                      : `${pendingKitchenOrders.length} open kitchen order(s) must be delivered or cancelled before checkout:`}
+                  </span>
+                </div>
+                {pendingKitchenOrders.map((ko) => (
+                  <div
+                    key={ko.id}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: '8px',
+                      background: 'var(--bg-surface)',
+                      border: '1px solid var(--border-default)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ fontSize: '12px' }}>
+                      <strong style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '14px' }}>#{ko.order_number}</strong>{' '}
+                      <span style={{ color: 'var(--accent-green)', fontWeight: 700, fontFamily: 'JetBrains Mono, monospace' }}>
+                        ({formatCurrency(ko.total_amount)})
+                      </span>{' '}
+                      <span style={{ color: 'var(--text-secondary)' }}>
+                        · {ko.status === 'ready'
+                          ? (language === 'ar' ? 'جاهز للاستلام' : 'Ready')
+                          : ko.status === 'preparing'
+                            ? (language === 'ar' ? 'جاري التجهيز' : 'Preparing')
+                            : (language === 'ar' ? 'بانتظار المطبخ' : 'Pending')}
+                      </span>
+                      {ko.items && ko.items.length > 0 && (
+                        <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                          {ko.items.map((it) => `${it.quantity}× ${it.product_name}`).join('، ')}
+                        </div>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <Button
+                        loading={resolvingOrderId === ko.id}
+                        onClick={() => handleResolveKitchenOrder(ko, 'deliver')}
+                        style={{
+                          minHeight: '30px',
+                          padding: '4px 10px',
+                          fontSize: '11px',
+                          background: 'rgba(34, 197, 94, 0.16)',
+                          borderColor: 'rgba(34, 197, 94, 0.45)',
+                          color: '#4ADE80',
+                        }}
+                      >
+                        {language === 'ar' ? 'تسليم وإضافة للفاتورة' : 'Deliver & Bill'}
+                      </Button>
+                      <Button
+                        variant="danger"
+                        loading={resolvingOrderId === ko.id}
+                        onClick={() => handleResolveKitchenOrder(ko, 'cancel')}
+                        style={{ minHeight: '30px', padding: '4px 10px', fontSize: '11px' }}
+                      >
+                        {language === 'ar' ? 'إلغاء الطلب' : 'Cancel'}
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* Session Paused Alert */}
             {session.is_paused && (

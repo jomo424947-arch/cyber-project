@@ -22,6 +22,11 @@ build-dist/
 *.blockmap
 *.apk
 !client/public/downloads/CCMS.apk
+*.aab
+*.keystore
+*.jks
+keystore.properties
+client/android/keystore.properties
 
 
 

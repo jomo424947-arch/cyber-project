@@ -12,8 +12,9 @@ import { requireRole, verifyJWT } from '../middleware/auth';
 
 const router = Router();
 
-// All routes require auth.
+// All routes require staff/admin auth.
 router.use(verifyJWT);
+router.use(requireRole('admin', 'staff'));
 
 router.get('/', asyncHandler(listDevices));
 router.post('/', validate(createDeviceSchema), asyncHandler(createDevice));

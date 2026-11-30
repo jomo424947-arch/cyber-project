@@ -8,7 +8,13 @@ import {
 } from 'react';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
-import type { User } from '../types';
+import type { Role, User } from '../types';
+
+export function getRoleHomePath(role?: Role | null): string {
+  if (role === 'waiter') return '/waiter';
+  if (role === 'kitchen') return '/kitchen';
+  return '/dashboard';
+}
 
 export interface ActiveTenantInfo {
   tenant_id: string;
@@ -26,6 +32,11 @@ interface AuthContextValue {
   serverOffline: boolean;
   isAuthenticated: boolean;
   isAdmin: boolean;
+  isStaff: boolean;
+  isWaiter: boolean;
+  isKitchen: boolean;
+  isStaffOrAdmin: boolean;
+  homePath: string;
   isActivated: boolean;
   activationStatus: string;
   setUser: (user: User | null) => void;
@@ -195,6 +206,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         serverOffline,
         isAuthenticated: !!user,
         isAdmin: user?.role === 'admin',
+        isStaff: user?.role === 'staff',
+        isWaiter: user?.role === 'waiter',
+        isKitchen: user?.role === 'kitchen',
+        isStaffOrAdmin: user?.role === 'admin' || user?.role === 'staff',
+        homePath: getRoleHomePath(user?.role),
         isActivated,
         activationStatus,
         setUser,

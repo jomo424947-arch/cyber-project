@@ -21,8 +21,12 @@ import '@fontsource/inter/700.css';
 import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/600.css';
 import '@fontsource/jetbrains-mono/700.css';
-import 'material-symbols/outlined.css';
 import App from './App';
+
+// Load bundled 4MB Material Symbols font ONLY in offline Electron Desktop (Web/Android use fast 324KB Google CDN font)
+if (typeof window !== 'undefined' && (!!(window as any).electronAPI || window.location.protocol === 'file:')) {
+  void import('material-symbols/outlined.css');
+}
 import { AuthProvider } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
 import { LanguageProvider } from './context/LanguageContext';

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, getRoleHomePath } from '../context/AuthContext';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { useLanguage } from '../context/LanguageContext';
@@ -112,7 +112,7 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
 
   const handleSuccess = (u: User) => {
     setUser(u);
-    navigate('/dashboard', { replace: true });
+    navigate(getRoleHomePath(u.role), { replace: true });
   };
 
   const handleRememberMeChange = (checked: boolean) => {

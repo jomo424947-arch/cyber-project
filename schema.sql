@@ -2,7 +2,7 @@
 -- CCMS — Cyber Café & Gaming Lounge Management System
 -- Complete Database Schema (PostgreSQL / Supabase)
 --
--- UPDATED to reflect ALL migrations (001 through 019) with strict multi-tenant
+-- UPDATED to reflect ALL migrations (001 through 020) with strict multi-tenant
 -- Row-Level Security (RLS), atomic RPCs, and privilege-escalation protection.
 -- Run this in a fresh Supabase project to reproduce the full database.
 -- For existing projects, run the individual migration files in /server/migrations/.
@@ -43,7 +43,20 @@ language sql
 security definer set search_path = public
 as $$
   select exists (
-    select 1 from public.users where id = auth.uid()
+    select 1 from public.users
+    where id = auth.uid() and role in ('admin', 'staff')
+  );
+$$;
+
+-- Helper: is the current user any tenant employee (admin/staff/waiter/kitchen)?
+create or replace function public.is_tenant_member()
+returns boolean
+language sql
+security definer set search_path = public
+as $$
+  select exists (
+    select 1 from public.users
+    where id = auth.uid() and role in ('admin', 'staff', 'waiter', 'kitchen')
   );
 $$;
 
@@ -85,7 +98,7 @@ create table if not exists public.users (
   email       text not null unique,
   full_name   text,
   role        text not null default 'staff'
-              check (role in ('admin','staff')),
+              check (role in ('admin','staff','waiter','kitchen')),
   tenant_id   uuid references public.tenants(id) on delete cascade,
   created_at  timestamptz not null default now(),
   updated_at  timestamptz not null default now()
@@ -451,19 +464,79 @@ create policy "staff write reservations"
   with check ( public.is_staff() and tenant_id = public.current_tenant_id() );
 
 -- ----------------------------------------------------------------------------
+-- 8b. product_categories — admin-managed café product categories
+-- ----------------------------------------------------------------------------
+create table if not exists public.product_categories (
+  id          uuid primary key default gen_random_uuid(),
+  tenant_id   uuid not null references public.tenants(id) on delete cascade,
+  name        text not null check (char_length(trim(name)) between 1 and 40),
+  icon        text not null default 'restaurant',
+  color       text default '#00C2FF',
+  sort_order  integer not null default 0,
+  is_active   boolean not null default true,
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+
+create index if not exists idx_product_categories_tenant on public.product_categories(tenant_id, sort_order);
+create unique index if not exists uq_product_categories_tenant_name on public.product_categories(tenant_id, lower(trim(name)));
+
+drop trigger if exists trg_product_categories_updated_at on public.product_categories;
+create trigger trg_product_categories_updated_at
+  before update on public.product_categories
+  for each row execute function public.set_updated_at();
+
+alter table public.product_categories enable row level security;
+
+drop policy if exists "members read product_categories" on public.product_categories;
+create policy "members read product_categories"
+  on public.product_categories for select to authenticated
+  using ( public.is_tenant_member() and tenant_id = public.current_tenant_id() );
+
+drop policy if exists "admin write product_categories" on public.product_categories;
+create policy "admin write product_categories"
+  on public.product_categories for all to authenticated
+  using ( public.is_admin() and tenant_id = public.current_tenant_id() )
+  with check ( public.is_admin() and tenant_id = public.current_tenant_id() );
+
+create or replace function public.seed_default_product_categories()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+  insert into public.product_categories (tenant_id, name, icon, color, sort_order)
+  values
+    (new.id, 'أكل', 'restaurant', '#FF7A00', 1),
+    (new.id, 'مشروبات', 'local_cafe', '#00C2FF', 2),
+    (new.id, 'بار', 'local_bar', '#8B5CF6', 3)
+  on conflict do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_tenants_seed_categories on public.tenants;
+create trigger trg_tenants_seed_categories
+  after insert on public.tenants
+  for each row execute function public.seed_default_product_categories();
+
+-- ----------------------------------------------------------------------------
 -- 9. products — café menu items
 -- ----------------------------------------------------------------------------
 create table if not exists public.products (
-  id         uuid primary key default gen_random_uuid(),
-  name       text not null,
-  price      numeric(10,2) not null default 0 check (price >= 0),
-  cost_price numeric(10,2) check (cost_price >= 0),
-  stock      integer not null default 0 check (stock >= 0),
-  tenant_id  uuid references public.tenants(id) on delete cascade,
-  created_at timestamptz not null default now()
+  id           uuid primary key default gen_random_uuid(),
+  name         text not null,
+  price        numeric(10,2) not null default 0 check (price >= 0),
+  cost_price   numeric(10,2) check (cost_price >= 0),
+  stock        integer not null default 0 check (stock >= 0),
+  category_id  uuid references public.product_categories(id) on delete set null,
+  is_available boolean not null default true,
+  tenant_id    uuid references public.tenants(id) on delete cascade,
+  created_at   timestamptz not null default now()
 );
 
 create index if not exists idx_products_tenant on public.products(tenant_id);
+create index if not exists idx_products_tenant_category on public.products(tenant_id, category_id);
 create unique index if not exists idx_products_tenant_name on public.products(tenant_id, name);
 
 alter table public.products enable row level security;
@@ -905,6 +978,98 @@ grant execute on function public.decrement_product_stock(uuid, uuid, integer) to
 grant execute on function public.adjust_product_stock(uuid, uuid, integer) to authenticated;
 grant execute on function public.increment_shift_revenue(uuid, numeric, uuid) to authenticated;
 grant execute on function public.increment_shift_expenses(uuid, numeric, uuid) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 18. Waiter & Kitchen Orders (Migration 020)
+-- ----------------------------------------------------------------------------
+create table if not exists public.kitchen_orders (
+  id                uuid primary key default gen_random_uuid(),
+  tenant_id         uuid not null references public.tenants(id) on delete cascade,
+  session_id        uuid not null references public.sessions(id) on delete cascade,
+  order_number      integer not null check (order_number > 0),
+  business_date     date not null,
+  status            text not null default 'pending'
+                    check (status in ('pending', 'preparing', 'ready', 'delivered', 'cancelled')),
+  location_label    text,
+  notes             text,
+  total_amount      numeric(10,2) not null default 0 check (total_amount >= 0),
+  client_request_id uuid,
+  created_by        uuid references public.users(id) on delete set null,
+  preparing_by      uuid references public.users(id) on delete set null,
+  ready_by          uuid references public.users(id) on delete set null,
+  delivered_by      uuid references public.users(id) on delete set null,
+  cancelled_by      uuid references public.users(id) on delete set null,
+  cancel_reason     text,
+  created_at        timestamptz not null default now(),
+  preparing_at      timestamptz,
+  ready_at          timestamptz,
+  delivered_at      timestamptz,
+  cancelled_at      timestamptz,
+  updated_at        timestamptz not null default now()
+);
+
+create unique index if not exists uq_kitchen_orders_number on public.kitchen_orders(tenant_id, business_date, order_number);
+create unique index if not exists uq_kitchen_orders_client_req on public.kitchen_orders(tenant_id, client_request_id) where client_request_id is not null;
+create index if not exists idx_kitchen_orders_active on public.kitchen_orders(tenant_id, status) where status in ('pending', 'preparing', 'ready');
+create index if not exists idx_kitchen_orders_session on public.kitchen_orders(session_id);
+create index if not exists idx_kitchen_orders_tenant_date on public.kitchen_orders(tenant_id, business_date desc, created_at desc);
+
+drop trigger if exists trg_kitchen_orders_updated_at on public.kitchen_orders;
+create trigger trg_kitchen_orders_updated_at
+  before update on public.kitchen_orders
+  for each row execute function public.set_updated_at();
+
+alter table public.kitchen_orders enable row level security;
+
+drop policy if exists "members read kitchen_orders" on public.kitchen_orders;
+create policy "members read kitchen_orders"
+  on public.kitchen_orders for select to authenticated
+  using ( public.is_tenant_member() and tenant_id = public.current_tenant_id() );
+
+drop policy if exists "members write kitchen_orders" on public.kitchen_orders;
+create policy "members write kitchen_orders"
+  on public.kitchen_orders for all to authenticated
+  using ( public.is_tenant_member() and tenant_id = public.current_tenant_id() )
+  with check ( public.is_tenant_member() and tenant_id = public.current_tenant_id() );
+
+create table if not exists public.kitchen_order_items (
+  id            uuid primary key default gen_random_uuid(),
+  order_id      uuid not null references public.kitchen_orders(id) on delete cascade,
+  tenant_id     uuid not null references public.tenants(id) on delete cascade,
+  product_id    uuid not null references public.products(id) on delete restrict,
+  product_name  text not null,
+  category_id   uuid,
+  category_name text,
+  quantity      integer not null check (quantity > 0 and quantity <= 99),
+  unit_price    numeric(10,2) not null check (unit_price >= 0),
+  total_price   numeric(10,2) not null check (total_price >= 0),
+  notes         text,
+  created_at    timestamptz not null default now()
+);
+
+create index if not exists idx_kitchen_order_items_order on public.kitchen_order_items(order_id);
+create index if not exists idx_kitchen_order_items_tenant on public.kitchen_order_items(tenant_id);
+
+alter table public.kitchen_order_items enable row level security;
+
+drop policy if exists "members read kitchen_order_items" on public.kitchen_order_items;
+create policy "members read kitchen_order_items"
+  on public.kitchen_order_items for select to authenticated
+  using ( public.is_tenant_member() and tenant_id = public.current_tenant_id() );
+
+drop policy if exists "members write kitchen_order_items" on public.kitchen_order_items;
+create policy "members write kitchen_order_items"
+  on public.kitchen_order_items for all to authenticated
+  using ( public.is_tenant_member() and tenant_id = public.current_tenant_id() )
+  with check ( public.is_tenant_member() and tenant_id = public.current_tenant_id() );
+
+alter table public.session_orders
+  add column if not exists kitchen_order_item_id uuid references public.kitchen_order_items(id) on delete set null;
+create unique index if not exists uq_session_orders_kitchen_item
+  on public.session_orders(kitchen_order_item_id) where kitchen_order_item_id is not null;
+
+-- See server/migrations/020_waiter_kitchen_orders.sql for atomic kitchen order RPCs
+-- (create_kitchen_order, transition_kitchen_order, deliver_kitchen_order, cancel_kitchen_order).
 
 -- ============================================================================
 -- End of complete schema

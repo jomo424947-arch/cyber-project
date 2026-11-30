@@ -113,6 +113,8 @@ export const createProductSchema = z.object({
   price: z.number().nonnegative('Price must be a positive number'),
   cost_price: z.number().nonnegative('Cost price must be non-negative').optional().nullable(),
   stock: z.number().int().nonnegative('Stock must be a non-negative integer').optional().default(0),
+  category_id: z.string().uuid().optional().nullable(),
+  is_available: z.boolean().optional().default(true),
 });
 
 export const updateProductSchema = z.object({
@@ -120,6 +122,50 @@ export const updateProductSchema = z.object({
   price: z.number().nonnegative('Price must be a positive number').optional(),
   cost_price: z.number().nonnegative('Cost price must be non-negative').optional().nullable(),
   stock: z.number().int().nonnegative('Stock must be a non-negative integer').optional(),
+  category_id: z.string().uuid().optional().nullable(),
+  is_available: z.boolean().optional(),
+});
+
+export const createProductCategorySchema = z.object({
+  name: z.string().trim().min(1, 'Category name required').max(40, 'Category name max 40 chars'),
+  icon: z.string().trim().min(1).max(60).optional().default('restaurant'),
+  color: z.string().trim().max(30).optional().default('#00C2FF'),
+  sort_order: z.number().int().optional(),
+  is_active: z.boolean().optional().default(true),
+});
+
+export const updateProductCategorySchema = z.object({
+  name: z.string().trim().min(1).max(40).optional(),
+  icon: z.string().trim().min(1).max(60).optional(),
+  color: z.string().trim().max(30).optional().nullable(),
+  sort_order: z.number().int().optional(),
+  is_active: z.boolean().optional(),
+});
+
+export const reorderProductCategoriesSchema = z.object({
+  order: z.array(
+    z.object({
+      id: z.string().uuid(),
+      sort_order: z.number().int(),
+    })
+  ).min(1).max(100),
+});
+
+export const createKitchenOrderSchema = z.object({
+  session_id: z.string().uuid('Valid session_id required'),
+  items: z.array(
+    z.object({
+      product_id: z.string().uuid('Valid product_id required'),
+      quantity: z.number().int().min(1, 'Quantity must be at least 1').max(99, 'Max quantity 99'),
+      notes: z.string().trim().max(200).optional().nullable(),
+    })
+  ).min(1, 'At least one item is required').max(30, 'Maximum 30 items per order'),
+  notes: z.string().trim().max(200).optional().nullable(),
+  client_request_id: z.string().uuid().optional().nullable(),
+});
+
+export const cancelKitchenOrderSchema = z.object({
+  reason: z.string().trim().max(200).optional().nullable(),
 });
 
 export const adjustStockSchema = z.object({
@@ -202,12 +248,12 @@ export const createEmployeeSchema = z.object({
   email: z.string().email('Valid email required'),
   password: z.string().min(6, 'Password must be at least 6 characters'),
   full_name: z.string().max(120).optional(),
-  role: z.enum(['admin', 'staff']),
+  role: z.enum(['admin', 'staff', 'waiter', 'kitchen']),
 });
 
 export const updateEmployeeSchema = z.object({
   full_name: z.string().max(120).optional(),
-  role: z.enum(['admin', 'staff']).optional(),
+  role: z.enum(['admin', 'staff', 'waiter', 'kitchen']).optional(),
   password: z.string().min(6, 'Password must be at least 6 characters').optional().or(z.literal('')),
 });
 

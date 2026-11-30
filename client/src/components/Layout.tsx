@@ -843,6 +843,27 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
                     </NavLink>
 
                     <NavLink
+                      to="/kitchen-orders"
+                      onClick={() => setShowMoreMenu(false)}
+                      style={({ isActive }) => ({
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '12px',
+                        padding: '10px 14px',
+                        borderRadius: '8px',
+                        color: isActive ? 'var(--accent-cyan)' : 'var(--text-primary)',
+                        background: isActive ? 'var(--accent-cyan-dim)' : 'transparent',
+                        textDecoration: 'none',
+                        fontSize: '13px',
+                        fontWeight: 500,
+                        minHeight: '42px',
+                      })}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--accent-orange)' }}>skillet</span>
+                      <span>{t('kitchen_orders')}</span>
+                    </NavLink>
+
+                    <NavLink
                       to="/shifts"
                       onClick={() => setShowMoreMenu(false)}
                       style={({ isActive }) => ({

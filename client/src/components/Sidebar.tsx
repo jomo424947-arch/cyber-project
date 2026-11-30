@@ -22,6 +22,7 @@ export const NAV: NavItem[] = [
   { to: '/devices', label: 'Device Fleet', key: 'devices', icon: 'devices' },
   { to: '/sessions', label: 'Active Sessions', key: 'sessions', icon: 'p2p' },
   { to: '/products', label: 'Product Catalog', key: 'products', icon: 'inventory_2' },
+  { to: '/kitchen-orders', label: 'Kitchen Orders', key: 'kitchen_orders', icon: 'skillet' },
   { to: '/billing', label: 'Financials', key: 'billing', icon: 'payments', adminOnly: true },
   { to: '/shifts', label: 'Staff Shifts', key: 'shifts', icon: 'schedule' },
   { to: '/expenses', label: 'Expenses', key: 'expenses', icon: 'receipt_long', adminOnly: true },

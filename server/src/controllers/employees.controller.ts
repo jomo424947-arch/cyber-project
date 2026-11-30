@@ -89,6 +89,7 @@ export async function createEmployee(req: Request, res: Response) {
   const passwordHash = hashPassword(password);
   let userId: string = crypto.randomUUID();
   const resolvedFullName = full_name || cleanEmail.split('@')[0];
+  let cloudSynced = false;
 
   // Create in Supabase Cloud if cloudSupabase is configured
   if (cloudSupabase) {
@@ -111,6 +112,7 @@ export async function createEmployee(req: Request, res: Response) {
         email: cleanEmail,
         password,
         email_confirm: true,
+        user_metadata: { full_name: resolvedFullName },
       });
 
       if (authErr || !authData?.user) {
@@ -126,20 +128,27 @@ export async function createEmployee(req: Request, res: Response) {
       } else {
         userId = authData.user.id;
 
-        const { error: cloudDbErr } = await cloudSupabase.from('users').insert({
-          id: userId,
-          email: cleanEmail,
-          full_name: resolvedFullName,
-          role,
-          tenant_id: tenantId,
-        });
+        // Use upsert(onConflict: 'id') because Supabase's handle_new_user() trigger
+        // automatically creates the public.users row upon auth.admin.createUser().
+        const { error: cloudDbErr } = await cloudSupabase
+          .from('users')
+          .upsert(
+            {
+              id: userId,
+              email: cleanEmail,
+              full_name: resolvedFullName,
+              role,
+              tenant_id: tenantId,
+            },
+            { onConflict: 'id' }
+          );
 
         if (cloudDbErr) {
-          // Rollback orphaned auth user if profile insert fails
+          // Rollback orphaned auth user if profile upsert fails
           await cloudSupabase.auth.admin.deleteUser(userId).catch(() => {});
-          if (!isOffline) throw badRequest(cloudDbErr.message);
-          console.warn('[employees] Cloud users insert failed:', cloudDbErr.message);
+          throw badRequest(cloudDbErr.message);
         } else {
+          cloudSynced = true;
           console.log(`[employees] Employee ${cleanEmail} (${userId}) created and synced to Supabase Cloud.`);
         }
       }
@@ -156,8 +165,8 @@ export async function createEmployee(req: Request, res: Response) {
   if (isOffline) {
     const db = getDb();
     db.run(
-      `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
-      [userId, cleanEmail, resolvedFullName, role, passwordHash, tenantId]
+      `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [userId, cleanEmail, resolvedFullName, role, passwordHash, tenantId, cloudSynced ? 1 : 0, cloudSynced ? new Date().toISOString() : null]
     );
     saveDatabase();
   }

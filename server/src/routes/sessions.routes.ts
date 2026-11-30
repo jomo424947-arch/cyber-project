@@ -27,11 +27,13 @@ import {
   transferSessionSchema,
 } from '../controllers/schemas';
 import { validate } from '../middleware/validate';
-import { verifyJWT } from '../middleware/auth';
+import { verifyJWT, requireRole } from '../middleware/auth';
+import { listSessionKitchenOrders } from '../controllers/kitchen-orders.controller';
 
 const router = Router();
 
 router.use(verifyJWT);
+router.use(requireRole('admin', 'staff'));
 
 router.get('/', asyncHandler(listSessions));
 router.post('/', validate(startSessionSchema), asyncHandler(startSession));
@@ -51,5 +53,6 @@ router.get('/:id/summary', asyncHandler(getSessionSummary));
 router.post('/:id/orders', validate(addSessionOrderSchema), asyncHandler(addSessionOrder));
 router.get('/:id/orders', asyncHandler(listSessionOrders));
 router.delete('/:id/orders/:orderId', asyncHandler(voidSessionOrder));
+router.get('/:id/kitchen-orders', asyncHandler(listSessionKitchenOrders));
 
 export default router;

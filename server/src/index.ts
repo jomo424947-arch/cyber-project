@@ -24,6 +24,9 @@ import reservationRoutes from './routes/reservations.routes';
 import reportRoutes from './routes/reports.routes';
 import customerRoutes from './routes/customers.routes';
 import productRoutes from './routes/products.routes';
+import productCategoryRoutes from './routes/product-categories.routes';
+import waiterRoutes from './routes/waiter.routes';
+import kitchenOrderRoutes from './routes/kitchen-orders.routes';
 import pricingRoutes from './routes/pricing.routes';
 import employeeRoutes from './routes/employees.routes';
 import roomRoutes from './routes/rooms.routes';
@@ -68,6 +71,7 @@ const allowedOrigins = new Set([
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 2000,
+  skip: (req) => req.path === '/api/kitchen-orders/events',
   message: {
     error: {
       message: 'Too many requests from this IP, please try again later.',
@@ -152,6 +156,9 @@ app.use('/api/reservations', reservationRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/customers', customerRoutes);
 app.use('/api/products', productRoutes);
+app.use('/api/product-categories', productCategoryRoutes);
+app.use('/api/waiter', waiterRoutes);
+app.use('/api/kitchen-orders', kitchenOrderRoutes);
 app.use('/api/pricing', pricingRoutes);
 app.use('/api/employees', employeeRoutes);
 app.use('/api/rooms', roomRoutes);

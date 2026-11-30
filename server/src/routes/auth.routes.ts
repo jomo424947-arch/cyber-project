@@ -80,8 +80,8 @@ router.patch('/tenants/:id/status', authLimiter, asyncHandler(updateTenantStatus
 
 router.get('/me', verifyJWT, asyncHandler(me));
 router.post('/logout', verifyJWT, asyncHandler(logout));
-router.post('/sync', verifyJWT, asyncHandler(triggerSync));
-router.post('/cloud-sync/push', verifyJWT, asyncHandler(cloudSyncPush));
-router.get('/cloud-sync/pull', verifyJWT, asyncHandler(cloudSyncPull));
+router.post('/sync', verifyJWT, requireRole('admin', 'staff'), asyncHandler(triggerSync));
+router.post('/cloud-sync/push', verifyJWT, requireRole('admin', 'staff'), asyncHandler(cloudSyncPush));
+router.get('/cloud-sync/pull', verifyJWT, requireRole('admin', 'staff'), asyncHandler(cloudSyncPull));
 
 export default router;

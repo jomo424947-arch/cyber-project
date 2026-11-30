@@ -1,16 +1,28 @@
 import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
-import { badRequest, forbidden, notFound } from '../lib/errors';
+import { cloudSupabase } from '../lib/cloud-supabase';
+import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
 
 /** GET /api/products — list all café products. */
 export async function listProducts(req: Request, res: Response) {
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from('products')
-    .select('*')
+    .select('*, category:product_categories(id,name,icon,color)')
     .eq('tenant_id', req.user!.tenant_id)
     .order('name', { ascending: true });
+
+  // Graceful fallback if product_categories table hasn't been migrated yet
+  if (error && (error.code === 'PGRST200' || error.code === 'PGRST205' || /product_categories|relationship/i.test(error.message || ''))) {
+    const fallback = await supabase
+      .from('products')
+      .select('*')
+      .eq('tenant_id', req.user!.tenant_id)
+      .order('name', { ascending: true });
+    data = fallback.data;
+    error = fallback.error;
+  }
 
   if (error) {
     if (error.code === 'PGRST205') {
@@ -19,7 +31,10 @@ export async function listProducts(req: Request, res: Response) {
     }
     throw error;
   }
-  const products = data ?? [];
+  const products = (data ?? []).map((p: any) => ({
+    ...p,
+    is_available: p.is_available !== false && p.is_available !== 0,
+  }));
   if (req.user?.role !== 'admin') {
     const sanitized = products.map(({ cost_price: _costPrice, ...rest }: any) => rest);
     res.json({ data: sanitized });
@@ -30,19 +45,36 @@ export async function listProducts(req: Request, res: Response) {
 
 /** POST /api/products — add a new café product. */
 export async function createProduct(req: Request, res: Response) {
-  const { name, price, cost_price, stock = 0 } = req.body;
+  const { name, price, cost_price, stock = 0, category_id, is_available = true } = req.body;
   const initialStock = Math.max(0, Number(stock || 0));
+
+  if (category_id) {
+    const { data: cat, error: catErr } = await supabase
+      .from('product_categories')
+      .select('id')
+      .eq('id', category_id)
+      .eq('tenant_id', req.user!.tenant_id)
+      .maybeSingle();
+    if (catErr) throw catErr;
+    if (!cat) throw badRequest('Invalid product category');
+  }
+
+  const insertPayload: Record<string, unknown> = {
+    name,
+    price: Number(price),
+    cost_price: cost_price !== undefined && cost_price !== null ? Number(cost_price) : null,
+    stock: initialStock,
+    tenant_id: req.user!.tenant_id,
+    is_available: Boolean(is_available),
+  };
+  if (category_id !== undefined) {
+    insertPayload.category_id = category_id || null;
+  }
 
   const { data, error } = await supabase
     .from('products')
-    .insert({
-      name,
-      price: Number(price),
-      cost_price: cost_price !== undefined && cost_price !== null ? Number(cost_price) : null,
-      stock: initialStock,
-      tenant_id: req.user!.tenant_id,
-    })
-    .select('*')
+    .insert(insertPayload)
+    .select('*, category:product_categories(id,name,icon,color)')
     .single();
 
   if (error) {
@@ -70,7 +102,7 @@ export async function createProduct(req: Request, res: Response) {
 /** PATCH /api/products/:id — update a café product. */
 export async function updateProduct(req: Request, res: Response) {
   const { id } = req.params;
-  const { name, price, cost_price, stock } = req.body;
+  const { name, price, cost_price, stock, category_id, is_available } = req.body;
 
   // Fetch current product to check stock delta
   const { data: existing, error: fetchErr } = await supabase
@@ -83,10 +115,23 @@ export async function updateProduct(req: Request, res: Response) {
   if (fetchErr) throw fetchErr;
   if (!existing) throw notFound('Product not found');
 
+  if (category_id) {
+    const { data: cat, error: catErr } = await supabase
+      .from('product_categories')
+      .select('id')
+      .eq('id', category_id)
+      .eq('tenant_id', req.user!.tenant_id)
+      .maybeSingle();
+    if (catErr) throw catErr;
+    if (!cat) throw badRequest('Invalid product category');
+  }
+
   const patch: Record<string, unknown> = {};
   if (name !== undefined) patch.name = name;
   if (price !== undefined) patch.price = Number(price);
   if (cost_price !== undefined) patch.cost_price = cost_price !== null ? Number(cost_price) : null;
+  if (category_id !== undefined) patch.category_id = category_id || null;
+  if (is_available !== undefined) patch.is_available = Boolean(is_available);
 
   let newStock: number | null = null;
   if (stock !== undefined) {
@@ -99,7 +144,7 @@ export async function updateProduct(req: Request, res: Response) {
     .update(patch)
     .eq('id', id)
     .eq('tenant_id', req.user!.tenant_id)
-    .select('*')
+    .select('*, category:product_categories(id,name,icon,color)')
     .single();
 
   if (error) throw error;
@@ -120,6 +165,7 @@ export async function updateProduct(req: Request, res: Response) {
   }
 
   res.json({ data });
+  triggerImmediateSync();
 }
 
 /** POST /api/products/:id/adjust-stock — incremental restock or stock adjustment. */
@@ -289,17 +335,62 @@ export async function createStandaloneSale(req: Request, res: Response) {
   triggerImmediateSync();
 }
 
-/** DELETE /api/products/:id — remove a café product. */
+/** DELETE /api/products/:id — remove a café product (blocked cleanly if referenced by past orders). */
 export async function deleteProduct(req: Request, res: Response) {
   const { id } = req.params;
+  const tenantId = req.user!.tenant_id;
+
+  const PRODUCT_IN_USE_MSG =
+    'لا يمكن حذف هذا المنتج لوجود مبيعات أو طلبات سابقة مرتبطة به. يمكنك إخفاؤه من قائمة الويتر وتصفير مخزونه بدلاً من حذفه حفاظاً على سجل الفواتير.';
+
+  const checkReferencesOnClient = async (client: any): Promise<boolean> => {
+    const [soRes, stRes, koRes] = await Promise.all([
+      client.from('session_orders').select('id').eq('product_id', id).limit(1),
+      client.from('standalone_orders').select('id').eq('product_id', id).limit(1),
+      client.from('kitchen_order_items').select('id').eq('product_id', id).limit(1),
+    ]);
+    return (
+      Boolean(soRes?.data && soRes.data.length > 0) ||
+      Boolean(stRes?.data && stRes.data.length > 0) ||
+      Boolean(koRes?.data && koRes.data.length > 0)
+    );
+  };
+
+  // 1. Check active data store (Cloud in cloud mode, SQLite in offline mode)
+  const hasLocalRefs = await checkReferencesOnClient(supabase);
+  if (hasLocalRefs) {
+    throw conflict(PRODUCT_IN_USE_MSG, 'PRODUCT_IN_USE');
+  }
+
+  // 2. In offline mode with Cloud configured, also verify against Cloud before deleting locally
+  //    so a product referenced in cloud history isn't deleted locally only to bounce back on next sync.
+  const isOffline = process.env.OFFLINE_MODE === 'true';
+  if (isOffline && cloudSupabase) {
+    try {
+      const hasCloudRefs = await checkReferencesOnClient(cloudSupabase);
+      if (hasCloudRefs) {
+        throw conflict(PRODUCT_IN_USE_MSG, 'PRODUCT_IN_USE');
+      }
+    } catch (err: any) {
+      if (err?.code === 'PRODUCT_IN_USE') throw err;
+      // Ignore network errors if genuinely offline
+      console.warn('[products:delete] Cloud reference check skipped (offline):', err?.message || err);
+    }
+  }
 
   const { error } = await supabase
     .from('products')
     .delete()
     .eq('id', id)
-    .eq('tenant_id', req.user!.tenant_id);
+    .eq('tenant_id', tenantId);
 
-  if (error) throw error;
+  if (error) {
+    if (error.code === '23503' || /foreign key|constraint/i.test(error.message || '')) {
+      throw conflict(PRODUCT_IN_USE_MSG, 'PRODUCT_IN_USE');
+    }
+    throw error;
+  }
+
   res.json({ success: true });
   triggerImmediateSync();
 }

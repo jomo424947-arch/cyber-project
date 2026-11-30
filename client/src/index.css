@@ -201,7 +201,11 @@ html[dir="rtl"] .ccms-eyebrow {
   white-space: nowrap;
   word-wrap: normal;
   direction: ltr !important;
+  font-feature-settings: 'liga' 1;
+  -webkit-font-feature-settings: 'liga' 1;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
   transform: scale(calc(var(--icon-scale, 1) / var(--font-scale, 1)));
   transform-origin: center center;
   transition: transform 0.15s ease-out;

@@ -18,12 +18,13 @@ import {
   createExpenseSchema,
 } from '../controllers/schemas';
 import { validate } from '../middleware/validate';
-import { verifyJWT } from '../middleware/auth';
+import { verifyJWT, requireRole } from '../middleware/auth';
 
 const router = Router();
 
-// All shift endpoints require authentication
+// All shift endpoints require staff/admin authentication
 router.use(verifyJWT);
+router.use(requireRole('admin', 'staff'));
 
 // Expense routes (defined before parameterized routes)
 router.get('/expenses', asyncHandler(listAllExpenses));

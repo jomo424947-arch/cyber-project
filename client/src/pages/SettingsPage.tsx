@@ -20,6 +20,7 @@ import { DEVICE_TYPE_META } from '../utils/constants';
 import { formatCurrency } from '../utils/format';
 import { DeviceFormModal } from '../components/DeviceFormModal';
 import { SoftwareUpdateSection } from '../components/SoftwareUpdateSection';
+import { loadKitchenSettings, saveKitchenSettings, playOrderReadyChime, unlockAudio } from '../utils/notify';
 import type { Device, DeviceType } from '../types';
 
 export default function SettingsPage() {
@@ -57,6 +58,7 @@ export default function SettingsPage() {
       <ThemeSettingsSection />
       <SystemBrandingSection />
       <PaymentSettingsSection />
+      <KitchenSettingsSection />
 
       {loading ? (
         <LoadingSpinner label={t('loading')} />
@@ -1006,6 +1008,103 @@ function ThemeSettingsSection() {
           </div>
         </div>
 
+      </div>
+    </Card>
+  );
+}
+
+function KitchenSettingsSection() {
+  const { language } = useLanguage();
+  const { toast } = useToast();
+  const isMobile = useIsMobile();
+  const isAr = language === 'ar';
+  const [soundEnabled, setSoundEnabled] = useState(() => loadKitchenSettings().soundEnabled);
+  const [warnMinutes, setWarnMinutes] = useState(() => String(loadKitchenSettings().warnMinutes));
+  const [urgentMinutes, setUrgentMinutes] = useState(() => String(loadKitchenSettings().urgentMinutes));
+
+  const handleSave = () => {
+    const warn = Math.max(1, Math.min(60, parseInt(warnMinutes, 10) || 10));
+    const urgent = Math.max(warn + 1, Math.min(120, parseInt(urgentMinutes, 10) || 20));
+    saveKitchenSettings({ soundEnabled, warnMinutes: warn, urgentMinutes: urgent });
+    setWarnMinutes(String(warn));
+    setUrgentMinutes(String(urgent));
+    toast(isAr ? 'تم حفظ إعدادات شاشة المطبخ والويتر' : 'Kitchen & Waiter display settings saved', 'success');
+  };
+
+  return (
+    <Card style={{ padding: isMobile ? '16px' : '24px', marginBottom: '24px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '18px', borderBottom: '1px solid var(--border-default)', paddingBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <span className="material-symbols-outlined" style={{ fontSize: '22px', color: 'var(--accent-orange)' }}>skillet</span>
+          <div>
+            <h2 style={{ fontFamily: 'Space Grotesk, sans-serif', fontSize: isMobile ? '16px' : '18px', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
+              {isAr ? 'إعدادات شاشة المطبخ والويتر' : 'Kitchen & Waiter Display Settings'}
+            </h2>
+            <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
+              {isAr ? 'ضبط أصوات التنبيهات وحدود التحذير الزمنية لطلبات المطبخ' : 'Configure alert chimes and elapsed-time thresholds for kitchen tickets'}
+            </p>
+          </div>
+        </div>
+        <Button
+          variant="ghost"
+          onClick={() => {
+            unlockAudio();
+            playOrderReadyChime();
+          }}
+          style={{ minHeight: '34px', fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+        >
+          <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>volume_up</span>
+          {isAr ? 'تجربة صوت التنبيه' : 'Test Alert Sound'}
+        </Button>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : 'repeat(3, 1fr)', gap: '14px', alignItems: 'end' }}>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            padding: '12px 14px',
+            borderRadius: '10px',
+            background: 'var(--bg-elevated)',
+            border: '1px solid var(--border-default)',
+            cursor: 'pointer',
+            fontSize: '13px',
+            fontWeight: 600,
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={soundEnabled}
+            onChange={(e) => setSoundEnabled(e.target.checked)}
+            style={{ width: '17px', height: '17px', accentColor: 'var(--accent-cyan)' }}
+          />
+          <span>{isAr ? 'تفعيل أصوات التنبيه تلقائياً' : 'Enable alert sounds by default'}</span>
+        </label>
+
+        <Input
+          type="number"
+          min="1"
+          max="60"
+          label={isAr ? 'تنبيه أصفر بعد (دقائق)' : 'Yellow warning after (min)'}
+          value={warnMinutes}
+          onChange={(e) => setWarnMinutes(e.target.value)}
+        />
+
+        <Input
+          type="number"
+          min="2"
+          max="120"
+          label={isAr ? 'تنبيه أحمر عاجل بعد (دقائق)' : 'Red urgent alert after (min)'}
+          value={urgentMinutes}
+          onChange={(e) => setUrgentMinutes(e.target.value)}
+        />
+      </div>
+
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px' }}>
+        <Button onClick={handleSave} style={{ minHeight: '38px' }}>
+          {isAr ? 'حفظ إعدادات المطبخ' : 'Save Kitchen Settings'}
+        </Button>
       </div>
     </Card>
   );

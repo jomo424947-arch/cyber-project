@@ -161,6 +161,10 @@ export async function verifyJWT(req: Request, _res: Response, next: NextFunction
   }
 }
 
+/** Convenience role groups */
+export const STAFF_ROLES: Role[] = ['admin', 'staff'];
+export const ALL_ROLES: Role[] = ['admin', 'staff', 'waiter', 'kitchen'];
+
 /** Restricts a route to one or more roles. Must run after verifyJWT. */
 export function requireRole(...roles: Role[]) {
   return (req: Request, _res: Response, next: NextFunction) => {

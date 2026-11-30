@@ -8,7 +8,7 @@
  */
 
 import crypto from 'crypto';
-import { getDb, saveDatabase, getActiveTenantId } from './database';
+import { getDb, saveDatabase, getActiveTenantId, setSuppressSave } from './database';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -50,8 +50,24 @@ const FK_MAP: Record<string, Record<string, string>> = {
     customer_id: 'customers',
     created_by: 'users',
   },
+  products: {
+    category_id: 'product_categories',
+  },
   session_orders: {
     session_id: 'sessions',
+    product_id: 'products',
+    kitchen_order_item_id: 'kitchen_order_items',
+  },
+  kitchen_orders: {
+    session_id: 'sessions',
+    created_by: 'users',
+    preparing_by: 'users',
+    ready_by: 'users',
+    delivered_by: 'users',
+    cancelled_by: 'users',
+  },
+  kitchen_order_items: {
+    order_id: 'kitchen_orders',
     product_id: 'products',
   },
   session_audit_log: {
@@ -716,7 +732,7 @@ class QueryBuilder {
 
   /** Convert SQLite types to JS types matching Supabase output. */
   private _convertTypes(row: Record<string, any>): Record<string, any> {
-    const boolCols = ['paid', 'archived', 'is_overtime', 'is_paused', 'edited_start_at', 'synced'];
+    const boolCols = ['paid', 'archived', 'is_overtime', 'is_paused', 'edited_start_at', 'synced', 'is_available', 'is_active'];
     const jsonCols = ['specs'];
     const numericCols = [
       'hourly_rate', 'hourly_rate_multi', 'hourly_rate_override', 'amount', 'total_cost',
@@ -1174,6 +1190,370 @@ export function incrementShiftExpensesAtomic(
   return row;
 }
 
+// ─── Atomic Kitchen Order RPCs (SQLite mirrors of Postgres migration 020) ────
+
+function queryAllSql(db: ReturnType<typeof getDb>, sql: string, params: any[] = []): Record<string, any>[] {
+  const stmt = db.prepare(sql);
+  stmt.bind(params);
+  const rows: Record<string, any>[] = [];
+  while (stmt.step()) {
+    rows.push(stmt.getAsObject());
+  }
+  stmt.free();
+  return rows;
+}
+
+function queryOneSql(db: ReturnType<typeof getDb>, sql: string, params: any[] = []): Record<string, any> | null {
+  const rows = queryAllSql(db, sql, params);
+  return rows[0] ?? null;
+}
+
+function enqueueSyncInTx(
+  db: ReturnType<typeof getDb>,
+  tableName: string,
+  recordId: string,
+  operation: 'INSERT' | 'UPDATE' | 'DELETE',
+  payload: Record<string, any>
+) {
+  db.run(
+    `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES (?, ?, ?, ?)`,
+    [tableName, recordId, operation, JSON.stringify(payload)]
+  );
+}
+
+export function createKitchenOrderAtomic(args: {
+  p_tenant_id: string;
+  p_session_id: string;
+  p_user_id: string;
+  p_items: Array<{ product_id: string; quantity: number; notes?: string | null }>;
+  p_notes?: string | null;
+  p_location_label?: string | null;
+  p_client_request_id?: string | null;
+  p_business_date?: string;
+}): { order: Record<string, any>; items: Record<string, any>[]; duplicate: boolean } {
+  const db = getDb();
+  const {
+    p_tenant_id: tenantId,
+    p_session_id: sessionId,
+    p_user_id: userId,
+    p_items: rawItems,
+    p_notes: notes,
+    p_location_label: locationLabel,
+    p_client_request_id: clientRequestId,
+    p_business_date: businessDate = new Date().toISOString().slice(0, 10),
+  } = args;
+
+  const items = Array.isArray(rawItems) ? rawItems : [];
+  if (items.length === 0) throw new Error('EMPTY_ITEMS');
+  if (items.length > 30) throw new Error('TOO_MANY_ITEMS');
+
+  // Idempotency check
+  if (clientRequestId) {
+    const existing = queryOneSql(
+      db,
+      `SELECT * FROM kitchen_orders WHERE tenant_id = ? AND client_request_id = ?`,
+      [tenantId, clientRequestId]
+    );
+    if (existing) {
+      const existingItems = queryAllSql(
+        db,
+        `SELECT * FROM kitchen_order_items WHERE order_id = ? ORDER BY created_at ASC`,
+        [existing.id]
+      );
+      return { order: existing, items: existingItems, duplicate: true };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  setSuppressSave(true);
+  db.run('BEGIN;');
+  try {
+    const session = queryOneSql(
+      db,
+      `SELECT id, status FROM sessions WHERE id = ? AND tenant_id = ?`,
+      [sessionId, tenantId]
+    );
+    if (!session) throw new Error('SESSION_NOT_FOUND');
+    if (session.status !== 'active') throw new Error('SESSION_ENDED');
+
+    const maxRow = queryOneSql(
+      db,
+      `SELECT COALESCE(MAX(order_number), 0) AS max_num FROM kitchen_orders WHERE tenant_id = ? AND business_date = ?`,
+      [tenantId, businessDate]
+    );
+    const orderNumber = Number(maxRow?.max_num || 0) + 1;
+    const orderId = crypto.randomUUID();
+    const cleanNotes = notes && notes.trim() ? notes.trim() : null;
+
+    db.run(
+      `INSERT INTO kitchen_orders (
+        id, tenant_id, session_id, order_number, business_date, status,
+        location_label, notes, total_amount, client_request_id, created_by,
+        created_at, updated_at, synced
+      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, ?, ?, ?, 0)`,
+      [orderId, tenantId, sessionId, orderNumber, businessDate, locationLabel || null, cleanNotes, clientRequestId || null, userId, nowIso, nowIso]
+    );
+
+    let totalCents = 0;
+    const insertedItems: Record<string, any>[] = [];
+
+    for (const item of items) {
+      const qty = Number(item.quantity);
+      if (!Number.isInteger(qty) || qty <= 0 || qty > 99) {
+        throw new Error('INVALID_QUANTITY');
+      }
+
+      const prod = queryOneSql(
+        db,
+        `SELECT p.id, p.name, p.price, p.stock, p.is_available, p.category_id, c.name AS category_name
+         FROM products p
+         LEFT JOIN product_categories c ON c.id = p.category_id
+         WHERE p.id = ? AND p.tenant_id = ?`,
+        [item.product_id, tenantId]
+      );
+      if (!prod) throw new Error(`PRODUCT_NOT_FOUND|${item.product_id}`);
+      if (prod.is_available === 0 || prod.is_available === false) {
+        throw new Error(`PRODUCT_UNAVAILABLE|${prod.name}`);
+      }
+      if (Number(prod.stock) < qty) {
+        throw new Error(`INSUFFICIENT_STOCK|${prod.name}|${prod.stock}|${qty}`);
+      }
+
+      const newStock = Number(prod.stock) - qty;
+      db.run(
+        `UPDATE products SET stock = ?, synced = 0 WHERE id = ? AND tenant_id = ?`,
+        [newStock, prod.id, tenantId]
+      );
+      enqueueSyncInTx(db, 'products', String(prod.id), 'UPDATE', { stock: newStock });
+
+      const unitPrice = Number(prod.price);
+      const lineCents = Math.round(unitPrice * qty * 100);
+      const lineTotal = lineCents / 100;
+      totalCents += lineCents;
+
+      const itemId = crypto.randomUUID();
+      const itemNotes = item.notes && item.notes.trim() ? item.notes.trim() : null;
+      db.run(
+        `INSERT INTO kitchen_order_items (
+          id, order_id, tenant_id, product_id, product_name,
+          category_id, category_name, quantity, unit_price, total_price, notes, created_at, synced
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        [itemId, orderId, tenantId, prod.id, prod.name, prod.category_id || null, prod.category_name || null, qty, unitPrice, lineTotal, itemNotes, nowIso]
+      );
+      enqueueSyncInTx(db, 'kitchen_order_items', itemId, 'INSERT', { order_id: orderId });
+
+      const logId = crypto.randomUUID();
+      db.run(
+        `INSERT INTO product_stock_logs (
+          id, product_id, tenant_id, actor_id, change_type, delta, balance_after, reason, created_at, synced
+        ) VALUES (?, ?, ?, ?, 'sale', ?, ?, ?, ?, 0)`,
+        [logId, prod.id, tenantId, userId, -qty, newStock, `Kitchen order #${orderNumber}`, nowIso]
+      );
+      enqueueSyncInTx(db, 'product_stock_logs', logId, 'INSERT', { product_id: prod.id });
+
+      const inserted = queryOneSql(db, `SELECT * FROM kitchen_order_items WHERE id = ?`, [itemId]);
+      if (inserted) insertedItems.push(inserted);
+    }
+
+    const totalAmount = totalCents / 100;
+    db.run(
+      `UPDATE kitchen_orders SET total_amount = ?, updated_at = ?, synced = 0 WHERE id = ?`,
+      [totalAmount, nowIso, orderId]
+    );
+    enqueueSyncInTx(db, 'kitchen_orders', orderId, 'INSERT', { tenant_id: tenantId, status: 'pending' });
+
+    const order = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ?`, [orderId])!;
+    db.run('COMMIT;');
+    setSuppressSave(false);
+    saveDatabase();
+    return { order, items: insertedItems, duplicate: false };
+  } catch (err) {
+    try { db.run('ROLLBACK;'); } catch { }
+    setSuppressSave(false);
+    throw err;
+  }
+}
+
+export function transitionKitchenOrderAtomic(args: {
+  p_order_id: string;
+  p_tenant_id: string;
+  p_user_id: string;
+  p_from_status: string;
+  p_to_status: string;
+}): { order: Record<string, any>; items: Record<string, any>[] } {
+  const db = getDb();
+  const { p_order_id: orderId, p_tenant_id: tenantId, p_user_id: userId, p_from_status: fromStatus, p_to_status: toStatus } = args;
+
+  const valid =
+    (fromStatus === 'pending' && toStatus === 'preparing') ||
+    (fromStatus === 'preparing' && toStatus === 'ready');
+  if (!valid) throw new Error('INVALID_TRANSITION');
+
+  const nowIso = new Date().toISOString();
+  if (toStatus === 'preparing') {
+    db.run(
+      `UPDATE kitchen_orders
+       SET status = 'preparing', preparing_by = ?, preparing_at = ?, updated_at = ?, synced = 0
+       WHERE id = ? AND tenant_id = ? AND status = 'pending'`,
+      [userId, nowIso, nowIso, orderId, tenantId]
+    );
+  } else {
+    db.run(
+      `UPDATE kitchen_orders
+       SET status = 'ready', ready_by = ?, ready_at = ?, updated_at = ?, synced = 0
+       WHERE id = ? AND tenant_id = ? AND status = 'preparing'`,
+      [userId, nowIso, nowIso, orderId, tenantId]
+    );
+  }
+
+  const modified = typeof (db as any).getRowsModified === 'function' ? (db as any).getRowsModified() : 0;
+  if (modified === 0) {
+    const cur = queryOneSql(db, `SELECT status FROM kitchen_orders WHERE id = ? AND tenant_id = ?`, [orderId, tenantId]);
+    if (!cur) throw new Error('ORDER_NOT_FOUND');
+    throw new Error(`INVALID_STATE|${cur.status}`);
+  }
+
+  enqueueSyncInTx(db, 'kitchen_orders', orderId, 'UPDATE', { status: toStatus });
+  const order = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ?`, [orderId])!;
+  const items = queryAllSql(db, `SELECT * FROM kitchen_order_items WHERE order_id = ? ORDER BY created_at ASC`, [orderId]);
+  saveDatabase();
+  return { order, items };
+}
+
+export function deliverKitchenOrderAtomic(args: {
+  p_order_id: string;
+  p_tenant_id: string;
+  p_user_id: string;
+  p_allow_from_any_active?: boolean;
+}): { order: Record<string, any>; items: Record<string, any>[] } {
+  const db = getDb();
+  const { p_order_id: orderId, p_tenant_id: tenantId, p_user_id: userId, p_allow_from_any_active: allowAny = false } = args;
+  const nowIso = new Date().toISOString();
+
+  setSuppressSave(true);
+  db.run('BEGIN;');
+  try {
+    const order = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ? AND tenant_id = ?`, [orderId, tenantId]);
+    if (!order) throw new Error('ORDER_NOT_FOUND');
+
+    const allowedStatuses = allowAny ? ['pending', 'preparing', 'ready'] : ['ready'];
+    if (!allowedStatuses.includes(String(order.status))) {
+      throw new Error(`INVALID_STATE|${order.status}`);
+    }
+
+    const session = queryOneSql(db, `SELECT id, status FROM sessions WHERE id = ? AND tenant_id = ?`, [order.session_id, tenantId]);
+    if (!session) throw new Error('SESSION_NOT_FOUND');
+    if (session.status !== 'active') throw new Error('SESSION_ENDED');
+
+    const items = queryAllSql(db, `SELECT * FROM kitchen_order_items WHERE order_id = ? ORDER BY created_at ASC`, [orderId]);
+    for (const item of items) {
+      const existingSo = queryOneSql(db, `SELECT id FROM session_orders WHERE kitchen_order_item_id = ?`, [item.id]);
+      if (!existingSo) {
+        const soId = crypto.randomUUID();
+        db.run(
+          `INSERT INTO session_orders (id, session_id, product_id, quantity, unit_price, total_price, kitchen_order_item_id, created_at, synced)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+          [soId, order.session_id, item.product_id, item.quantity, item.unit_price, item.total_price, item.id, nowIso]
+        );
+        enqueueSyncInTx(db, 'session_orders', soId, 'INSERT', { session_id: order.session_id, kitchen_order_item_id: item.id });
+      }
+    }
+
+    db.run(
+      `UPDATE kitchen_orders SET status = 'delivered', delivered_by = ?, delivered_at = ?, updated_at = ?, synced = 0 WHERE id = ?`,
+      [userId, nowIso, nowIso, orderId]
+    );
+    enqueueSyncInTx(db, 'kitchen_orders', orderId, 'UPDATE', { status: 'delivered' });
+
+    const updatedOrder = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ?`, [orderId])!;
+    db.run('COMMIT;');
+    setSuppressSave(false);
+    saveDatabase();
+    return { order: updatedOrder, items };
+  } catch (err) {
+    try { db.run('ROLLBACK;'); } catch { }
+    setSuppressSave(false);
+    throw err;
+  }
+}
+
+export function cancelKitchenOrderAtomic(args: {
+  p_order_id: string;
+  p_tenant_id: string;
+  p_user_id: string;
+  p_reason?: string | null;
+}): { order: Record<string, any>; items: Record<string, any>[] } {
+  const db = getDb();
+  const { p_order_id: orderId, p_tenant_id: tenantId, p_user_id: userId, p_reason: reason } = args;
+  const nowIso = new Date().toISOString();
+  const cleanReason = reason && reason.trim() ? reason.trim() : null;
+
+  setSuppressSave(true);
+  db.run('BEGIN;');
+  try {
+    const order = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ? AND tenant_id = ?`, [orderId, tenantId]);
+    if (!order) throw new Error('ORDER_NOT_FOUND');
+    if (!['pending', 'preparing', 'ready'].includes(String(order.status))) {
+      throw new Error(`INVALID_STATE|${order.status}`);
+    }
+
+    const prevStatus = String(order.status);
+    const items = queryAllSql(db, `SELECT * FROM kitchen_order_items WHERE order_id = ? ORDER BY product_id ASC`, [orderId]);
+
+    for (const item of items) {
+      const prod = queryOneSql(db, `SELECT id, stock FROM products WHERE id = ? AND tenant_id = ?`, [item.product_id, tenantId]);
+      if (prod) {
+        const newStock = Number(prod.stock) + Number(item.quantity);
+        db.run(`UPDATE products SET stock = ?, synced = 0 WHERE id = ? AND tenant_id = ?`, [newStock, prod.id, tenantId]);
+        enqueueSyncInTx(db, 'products', String(prod.id), 'UPDATE', { stock: newStock });
+
+        const logId = crypto.randomUUID();
+        const logReason = `Cancelled kitchen order #${order.order_number}${cleanReason ? ` (${cleanReason})` : ''}`;
+        db.run(
+          `INSERT INTO product_stock_logs (id, product_id, tenant_id, actor_id, change_type, delta, balance_after, reason, created_at, synced)
+           VALUES (?, ?, ?, ?, 'void_order', ?, ?, ?, ?, 0)`,
+          [logId, prod.id, tenantId, userId, Number(item.quantity), newStock, logReason, nowIso]
+        );
+        enqueueSyncInTx(db, 'product_stock_logs', logId, 'INSERT', { product_id: prod.id });
+      }
+    }
+
+    db.run(
+      `UPDATE kitchen_orders
+       SET status = 'cancelled', cancelled_by = ?, cancelled_at = ?, cancel_reason = ?, updated_at = ?, synced = 0
+       WHERE id = ?`,
+      [userId, nowIso, cleanReason, nowIso, orderId]
+    );
+    enqueueSyncInTx(db, 'kitchen_orders', orderId, 'UPDATE', { status: 'cancelled' });
+
+    const auditId = crypto.randomUUID();
+    db.run(
+      `INSERT INTO session_audit_log (id, session_id, edited_by, field_changed, old_value, new_value, edited_at, synced)
+       VALUES (?, ?, ?, 'cancel_kitchen_order', ?, ?, ?, 0)`,
+      [
+        auditId,
+        order.session_id,
+        userId,
+        `#${order.order_number} (${prevStatus}) - ${order.total_amount}`,
+        `cancelled${cleanReason ? `: ${cleanReason}` : ''}`,
+        nowIso,
+      ]
+    );
+    enqueueSyncInTx(db, 'session_audit_log', auditId, 'INSERT', { session_id: order.session_id });
+
+    const updatedOrder = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ?`, [orderId])!;
+    const itemsOrdered = queryAllSql(db, `SELECT * FROM kitchen_order_items WHERE order_id = ? ORDER BY created_at ASC`, [orderId]);
+    db.run('COMMIT;');
+    setSuppressSave(false);
+    saveDatabase();
+    return { order: updatedOrder, items: itemsOrdered };
+  } catch (err) {
+    try { db.run('ROLLBACK;'); } catch { }
+    setSuppressSave(false);
+    throw err;
+  }
+}
+
 // ─── Supabase-compatible wrapper ─────────────────────────────────────────────
 
 /**
@@ -1205,6 +1585,22 @@ class LocalSupabase {
       if (fnName === 'increment_shift_expenses') {
         const updated = incrementShiftExpensesAtomic(args.p_shift_id, args.p_tenant_id, Number(args.p_amount));
         return { data: updated ? [updated] : [], error: null };
+      }
+      if (fnName === 'create_kitchen_order') {
+        const res = createKitchenOrderAtomic(args as any);
+        return { data: res, error: null };
+      }
+      if (fnName === 'transition_kitchen_order') {
+        const res = transitionKitchenOrderAtomic(args as any);
+        return { data: res, error: null };
+      }
+      if (fnName === 'deliver_kitchen_order') {
+        const res = deliverKitchenOrderAtomic(args as any);
+        return { data: res, error: null };
+      }
+      if (fnName === 'cancel_kitchen_order') {
+        const res = cancelKitchenOrderAtomic(args as any);
+        return { data: res, error: null };
       }
       return { data: null, error: { message: `Unknown RPC function: ${fnName}` } };
     } catch (err: any) {

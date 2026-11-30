@@ -3,6 +3,8 @@ import { Layout } from '../components/Layout';
 import { Modal } from '../components/ui/Modal';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
+import { Select } from '../components/ui/Select';
+import { CategoryManagerModal } from '../components/CategoryManagerModal';
 import { LoadingSpinner } from '../components/ui/LoadingSpinner';
 import { EmptyState } from '../components/ui/EmptyState';
 import { StatCard } from '../components/StatCard';
@@ -15,7 +17,7 @@ import { useAuth } from '../context/AuthContext';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { formatCurrency, formatDateTime } from '../utils/format';
-import type { Product, ProductSalesReport, PaymentMethod } from '../types';
+import type { Product, ProductCategory, ProductSalesReport, PaymentMethod } from '../types';
 
 export default function ProductsPage() {
   const isMobile = useIsMobile();
@@ -26,6 +28,10 @@ export default function ProductsPage() {
   const [activeTab, setActiveTab] = useState<'catalog' | 'report'>('catalog');
 
   const { data: products, loading, refetch } = useAsync(() => dataService.listProducts(), []);
+  const { data: categories, refetch: refetchCategories } = useAsync<ProductCategory[]>(
+    () => dataService.listProductCategories(true).catch(() => []),
+    []
+  );
   const { data: salesReport, loading: loadingReport, refetch: refetchReport } = useAsync<ProductSalesReport | null>(
     () => (isAdmin ? dataService.getProductSalesReport() : Promise.resolve(null)),
     [isAdmin]
@@ -34,12 +40,15 @@ export default function ProductsPage() {
   // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
   usePolling(() => {
     refetch();
+    refetchCategories();
     if (isAdmin && activeTab === 'report') {
       refetchReport();
     }
   }, 15000);
 
   const [search, setSearch] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [managingCategories, setManagingCategories] = useState(false);
   const [reportSearch, setReportSearch] = useState('');
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
@@ -49,9 +58,16 @@ export default function ProductsPage() {
   const [standaloneSale, setStandaloneSale] = useState(false);
 
   const allProducts = products ?? [];
-  const filtered = search.trim()
-    ? allProducts.filter((p) => p.name.toLowerCase().includes(search.toLowerCase().trim()))
-    : allProducts;
+  const allCategories = categories ?? [];
+  const uncategorizedCount = allProducts.filter((p) => !p.category_id).length;
+
+  const filtered = allProducts.filter((p) => {
+    const matchesSearch = !search.trim() || p.name.toLowerCase().includes(search.toLowerCase().trim());
+    if (!matchesSearch) return false;
+    if (selectedCategory === 'all') return true;
+    if (selectedCategory === 'uncategorized') return !p.category_id;
+    return p.category_id === selectedCategory;
+  });
 
   const reportItems = salesReport?.items ?? [];
   const filteredReportItems = reportSearch.trim()
@@ -60,7 +76,24 @@ export default function ProductsPage() {
 
   const handleRefreshAll = () => {
     refetch();
+    refetchCategories();
     refetchReport();
+  };
+
+  const handleToggleAvailable = async (product: Product) => {
+    try {
+      const next = product.is_available === false;
+      await dataService.updateProduct(product.id, { is_available: next });
+      toast(
+        next
+          ? (language === 'ar' ? `تم تفعيل "${product.name}" في قائمة الويتر` : `"${product.name}" enabled for waiter menu`)
+          : (language === 'ar' ? `تم إخفاء "${product.name}" من قائمة الويتر` : `"${product.name}" hidden from waiter menu`),
+        'info'
+      );
+      refetch();
+    } catch (err) {
+      toast(apiErrorMessage(err, 'Could not update availability'), 'error');
+    }
   };
 
   return (
@@ -91,20 +124,39 @@ export default function ProductsPage() {
             <span>{language === 'ar' ? 'بيع مباشر' : 'Walk-in Sale'}</span>
           </Button>
           {isAdmin && (
-            <Button
-              onClick={() => setCreating(true)}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px',
-                flex: isMobile ? '1 1 calc(50% - 4px)' : 'none',
-                minHeight: '38px',
-              }}
-            >
-              <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>add</span>
-              <span>{language === 'ar' ? 'إضافة منتج' : 'Add Product'}</span>
-            </Button>
+            <>
+              <Button
+                variant="ghost"
+                onClick={() => setManagingCategories(true)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '6px',
+                  borderColor: 'var(--accent-orange)',
+                  color: 'var(--accent-orange)',
+                  flex: isMobile ? '1 1 calc(50% - 4px)' : 'none',
+                  minHeight: '38px',
+                }}
+              >
+                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>category</span>
+                <span>{language === 'ar' ? 'إدارة التصنيفات' : 'Categories'}</span>
+              </Button>
+              <Button
+                onClick={() => setCreating(true)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '8px',
+                  flex: isMobile ? '1 1 calc(50% - 4px)' : 'none',
+                  minHeight: '38px',
+                }}
+              >
+                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>add</span>
+                <span>{language === 'ar' ? 'إضافة منتج' : 'Add Product'}</span>
+              </Button>
+            </>
           )}
         </div>
       }
@@ -188,18 +240,142 @@ export default function ProductsPage() {
             </div>
           ) : (
             <>
-              {/* Search bar */}
-              <div style={{ marginBottom: '24px', maxWidth: '400px' }}>
-                <Input
-                  placeholder={language === 'ar' ? 'بحث عن منتجات...' : 'Search products…'}
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
+              {/* Uncategorized admin hint */}
+              {isAdmin && uncategorizedCount > 0 && (
+                <div
+                  style={{
+                    marginBottom: '16px',
+                    padding: '10px 14px',
+                    borderRadius: '10px',
+                    background: 'rgba(245, 158, 11, 0.08)',
+                    border: '1px solid rgba(245, 158, 11, 0.3)',
+                    color: 'var(--accent-yellow)',
+                    fontSize: '13px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>info</span>
+                    {language === 'ar'
+                      ? `يوجد ${uncategorizedCount} منتج بدون تصنيف. صنّفها لتظهر بشكل منظم على شاشة الويتر.`
+                      : `${uncategorizedCount} product(s) have no category yet. Categorize them for the waiter menu.`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategory(selectedCategory === 'uncategorized' ? 'all' : 'uncategorized')}
+                    style={{
+                      background: 'rgba(245, 158, 11, 0.16)',
+                      border: '1px solid rgba(245, 158, 11, 0.4)',
+                      color: 'var(--accent-yellow)',
+                      borderRadius: '8px',
+                      padding: '4px 10px',
+                      fontSize: '12px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {selectedCategory === 'uncategorized'
+                      ? (language === 'ar' ? 'عرض الكل' : 'Show All')
+                      : (language === 'ar' ? 'عرض غير المصنفة' : 'Filter Uncategorized')}
+                  </button>
+                </div>
+              )}
+
+              {/* Category Filter Pills + Search */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginBottom: '24px' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategory('all')}
+                    style={{
+                      padding: '7px 14px',
+                      borderRadius: '999px',
+                      border: selectedCategory === 'all' ? '1px solid var(--accent-cyan)' : '1px solid var(--border-default)',
+                      background: selectedCategory === 'all' ? 'rgba(0, 194, 255, 0.12)' : 'var(--bg-surface)',
+                      color: selectedCategory === 'all' ? 'var(--accent-cyan)' : 'var(--text-secondary)',
+                      fontSize: '12px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <span>{language === 'ar' ? 'الكل' : 'All'}</span>
+                    <span style={{ opacity: 0.75 }}>({allProducts.length})</span>
+                  </button>
+
+                  {allCategories.map((cat) => {
+                    const active = selectedCategory === cat.id;
+                    const catColor = cat.color || '#00C2FF';
+                    const count = allProducts.filter((p) => p.category_id === cat.id).length;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setSelectedCategory(cat.id)}
+                        style={{
+                          padding: '7px 14px',
+                          borderRadius: '999px',
+                          border: active ? `1px solid ${catColor}` : '1px solid var(--border-default)',
+                          background: active ? `${catColor}20` : 'var(--bg-surface)',
+                          color: active ? catColor : 'var(--text-secondary)',
+                          fontSize: '12px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                        }}
+                      >
+                        <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>{cat.icon || 'restaurant'}</span>
+                        <span>{cat.name}</span>
+                        <span style={{ opacity: 0.75 }}>({count})</span>
+                      </button>
+                    );
+                  })}
+
+                  {uncategorizedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCategory('uncategorized')}
+                      style={{
+                        padding: '7px 14px',
+                        borderRadius: '999px',
+                        border: selectedCategory === 'uncategorized' ? '1px solid var(--accent-yellow)' : '1px solid var(--border-default)',
+                        background: selectedCategory === 'uncategorized' ? 'rgba(245, 158, 11, 0.14)' : 'var(--bg-surface)',
+                        color: selectedCategory === 'uncategorized' ? 'var(--accent-yellow)' : 'var(--text-secondary)',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                      }}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>label_off</span>
+                      <span>{language === 'ar' ? 'غير مصنف' : 'Uncategorized'}</span>
+                      <span style={{ opacity: 0.75 }}>({uncategorizedCount})</span>
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ maxWidth: '400px' }}>
+                  <Input
+                    placeholder={language === 'ar' ? 'بحث عن منتجات...' : 'Search products…'}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </div>
               </div>
 
               {filtered.length === 0 ? (
                 <div className="ccms-card" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-secondary)' }}>
-                  {language === 'ar' ? `لا توجد منتجات تطابق "${search}"` : `No products matching "${search}"`}
+                  {language === 'ar' ? `لا توجد منتجات مطابقة` : `No matching products found`}
                 </div>
               ) : (
                 <div
@@ -213,10 +389,12 @@ export default function ProductsPage() {
                     <ProductCard
                       key={product.id}
                       product={product}
+                      category={allCategories.find((c) => c.id === product.category_id) ?? product.category ?? null}
                       index={i}
                       isAdmin={isAdmin}
                       onRestock={() => setRestocking(product)}
                       onViewHistory={() => setViewingHistory(product)}
+                      onToggleAvailable={() => handleToggleAvailable(product)}
                       onEdit={() => setEditing(product)}
                       onDelete={() => setDeleting(product)}
                     />
@@ -409,11 +587,22 @@ export default function ProductsPage() {
         />
       )}
 
+      {/* Manage Categories Modal */}
+      {isAdmin && (
+        <CategoryManagerModal
+          open={managingCategories}
+          categories={allCategories}
+          onClose={() => setManagingCategories(false)}
+          onChanged={handleRefreshAll}
+        />
+      )}
+
       {/* Create modal */}
       {creating && (
         <ProductFormModal
           title={language === 'ar' ? 'إضافة منتج جديد وتحديد المخزون' : 'Add New Product & Stock'}
           initial={null}
+          categories={allCategories}
           onClose={() => setCreating(false)}
           onDone={async (payload) => {
             try {
@@ -433,6 +622,7 @@ export default function ProductsPage() {
         <ProductFormModal
           title={language === 'ar' ? `تعديل البيانات والمخزون · ${editing.name}` : `Edit Item & Stock · ${editing.name}`}
           initial={editing}
+          categories={allCategories}
           onClose={() => setEditing(null)}
           onDone={async (payload) => {
             try {
@@ -512,27 +702,33 @@ function getProductIcon(name: string): string {
 
 function ProductCard({
   product,
+  category,
   index,
   isAdmin,
   onRestock,
   onViewHistory,
+  onToggleAvailable,
   onEdit,
   onDelete,
 }: {
   product: Product;
+  category: Pick<ProductCategory, 'id' | 'name' | 'icon' | 'color'> | null;
   index: number;
   isAdmin: boolean;
   onRestock: () => void;
   onViewHistory: () => void;
+  onToggleAvailable: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
-  const icon = getProductIcon(product.name);
+  const icon = category?.icon || getProductIcon(product.name);
   const { language, isRtl } = useLanguage();
 
   const stockNum = Number(product.stock ?? 0);
   const isOutOfStock = stockNum <= 0;
   const isLowStock = stockNum > 0 && stockNum <= 5;
+  const isAvailable = product.is_available !== false;
+  const catColor = category?.color || '#00C2FF';
 
   return (
     <div
@@ -600,6 +796,76 @@ function ProductCard({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Category & Availability Row */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        {category ? (
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              fontSize: '11px',
+              fontWeight: 700,
+              padding: '3px 9px',
+              borderRadius: '999px',
+              background: `${catColor}18`,
+              color: catColor,
+              border: `1px solid ${catColor}38`,
+            }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>{category.icon || 'restaurant'}</span>
+            {category.name}
+          </span>
+        ) : (
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              fontSize: '11px',
+              fontWeight: 600,
+              padding: '3px 9px',
+              borderRadius: '999px',
+              background: 'rgba(255,255,255,0.04)',
+              color: 'var(--text-muted)',
+              border: '1px solid var(--border-default)',
+            }}
+          >
+            {language === 'ar' ? 'غير مصنف' : 'Uncategorized'}
+          </span>
+        )}
+
+        {isAdmin ? (
+          <button
+            type="button"
+            onClick={onToggleAvailable}
+            title={language === 'ar' ? 'تبديل الظهور على شاشة الويتر' : 'Toggle waiter menu visibility'}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              fontSize: '11px',
+              fontWeight: 600,
+              padding: '3px 8px',
+              borderRadius: '999px',
+              background: isAvailable ? 'rgba(34, 197, 94, 0.1)' : 'rgba(239, 68, 68, 0.1)',
+              color: isAvailable ? 'var(--accent-green)' : 'var(--accent-red)',
+              border: isAvailable ? '1px solid rgba(34, 197, 94, 0.25)' : '1px solid rgba(239, 68, 68, 0.25)',
+              cursor: 'pointer',
+            }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>
+              {isAvailable ? 'visibility' : 'visibility_off'}
+            </span>
+            {isAvailable ? (language === 'ar' ? 'ظاهر للويتر' : 'On Menu') : (language === 'ar' ? 'مخفي' : 'Hidden')}
+          </button>
+        ) : !isAvailable ? (
+          <span style={{ fontSize: '11px', color: 'var(--accent-red)' }}>
+            {language === 'ar' ? 'مخفي عن الويتر' : 'Hidden'}
+          </span>
+        ) : null}
       </div>
 
       {/* Stock Status Badge */}
@@ -744,18 +1010,29 @@ function ProductCard({
 function ProductFormModal({
   title,
   initial,
+  categories,
   onClose,
   onDone,
 }: {
   title: string;
   initial: Product | null;
+  categories: ProductCategory[];
   onClose: () => void;
-  onDone: (payload: { name: string; price: number; cost_price?: number | null; stock: number }) => void;
+  onDone: (payload: {
+    name: string;
+    price: number;
+    cost_price?: number | null;
+    stock: number;
+    category_id?: string | null;
+    is_available?: boolean;
+  }) => void;
 }) {
   const [name, setName] = useState(initial?.name ?? '');
   const [price, setPrice] = useState(initial ? String(initial.price) : '');
   const [costPrice, setCostPrice] = useState(initial && initial.cost_price !== null && initial.cost_price !== undefined ? String(initial.cost_price) : '');
   const [stock, setStock] = useState(initial ? String(initial.stock ?? 0) : '0');
+  const [categoryId, setCategoryId] = useState<string>(initial?.category_id ?? '');
+  const [isAvailable, setIsAvailable] = useState<boolean>(initial?.is_available !== false);
   const [loading, setLoading] = useState(false);
   const { t, language } = useLanguage();
 
@@ -776,6 +1053,8 @@ function ProductFormModal({
         price: parseFloat(price),
         cost_price: costPrice.trim() !== '' ? parseFloat(costPrice) : null,
         stock: parseInt(stock, 10),
+        category_id: categoryId || null,
+        is_available: isAvailable,
       });
     } catch {
       // handled by parent
@@ -858,6 +1137,40 @@ function ProductFormModal({
           value={stock}
           onChange={(e) => setStock(e.target.value)}
         />
+        <Select
+          label={language === 'ar' ? 'القسم / التصنيف' : 'Product Category'}
+          value={categoryId}
+          onChange={(e) => setCategoryId(e.target.value)}
+        >
+          <option value="">{language === 'ar' ? '— بدون تصنيف —' : '— Uncategorized —'}</option>
+          {categories.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}{!c.is_active ? (language === 'ar' ? ' (مخفي)' : ' (Hidden)') : ''}
+            </option>
+          ))}
+        </Select>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            background: 'var(--bg-elevated)',
+            border: '1px solid var(--border-default)',
+            cursor: 'pointer',
+            fontSize: '13px',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={isAvailable}
+            onChange={(e) => setIsAvailable(e.target.checked)}
+            style={{ width: '16px', height: '16px', accentColor: 'var(--accent-cyan)' }}
+          />
+          <span>{language === 'ar' ? 'متاح للطلب على شاشة الويتر' : 'Available on waiter menu'}</span>
+        </label>
       </div>
     </Modal>
   );

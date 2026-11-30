@@ -22,6 +22,7 @@ import { verifyJWT, requireRole } from '../middleware/auth';
 const router = Router();
 
 router.use(verifyJWT);
+router.use(requireRole('admin', 'staff'));
 
 router.get('/', asyncHandler(listProducts));
 router.get('/sales-report', requireRole('admin'), asyncHandler(getProductSalesReport));

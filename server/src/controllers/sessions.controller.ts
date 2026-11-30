@@ -9,6 +9,8 @@ import { calculateSessionCost, calculateInvoiceAdjustments } from '../lib/billin
 import { getDb, saveDatabase, setSuppressSave } from '../lib/database';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
 import { assertPeriodNotClosed } from './monthly-closings.controller';
+import { emitTenantEvent } from '../lib/realtime';
+import { resolveDeviceLocation } from './kitchen-orders.controller';
 
 
 /**
@@ -270,6 +272,11 @@ export async function startSession(req: Request, res: Response) {
   if (updErr) throw updErr;
 
   res.status(201).json({ data: session as unknown as DbSession });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', {
+    action: 'started',
+    session_id: session.id,
+    device_id,
+  });
   triggerImmediateSync();
 }
 
@@ -712,6 +719,25 @@ export async function transferSession(req: Request, res: Response) {
     throw err;
   }
 
+  // Update location_label on any open kitchen orders so kitchen & waiter see the new room/device
+  try {
+    const newLoc = await resolveDeviceLocation(req.user!.tenant_id, target_device_id);
+    await supabase
+      .from('kitchen_orders')
+      .update({ location_label: newLoc.label, updated_at: new Date().toISOString() })
+      .eq('session_id', id)
+      .eq('tenant_id', req.user!.tenant_id)
+      .in('status', ['pending', 'preparing', 'ready']);
+  } catch {
+    // Non-critical if kitchen_orders table isn't migrated yet
+  }
+
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', {
+    action: 'transferred',
+    session_id: id,
+    to_device_id: target_device_id,
+  });
+
   res.json({
     data: updatedSession as unknown as DbSession,
     transfer: transferRecord,
@@ -776,6 +802,31 @@ export async function endSession(req: Request, res: Response) {
   if (session.status === 'ended') throw conflict('Session already ended', 'SESSION_ENDED');
   if (session.is_paused) {
     throw badRequest('Please resume the session before ending it', 'SESSION_PAUSED');
+  }
+
+  // 1b. Block ending a session if there are open kitchen orders (pending/preparing/ready)
+  try {
+    const { data: openKitchenOrders, error: koErr } = await supabase
+      .from('kitchen_orders')
+      .select('id, order_number, status, total_amount, location_label, created_at')
+      .eq('session_id', id)
+      .eq('tenant_id', req.user!.tenant_id)
+      .in('status', ['pending', 'preparing', 'ready'])
+      .order('created_at', { ascending: true });
+
+    if (!koErr && openKitchenOrders && openKitchenOrders.length > 0) {
+      throw conflict(
+        'توجد طلبات مطبخ مفتوحة لهذه الجلسة. يرجى تسليمها وإضافتها للفاتورة أو إلغاؤها قبل إنهاء الجلسة.',
+        'KITCHEN_ORDERS_PENDING',
+        { pending_orders: openKitchenOrders }
+      );
+    }
+  } catch (checkErr: any) {
+    if (checkErr?.code === 'KITCHEN_ORDERS_PENDING') throw checkErr;
+    // Ignore if kitchen_orders table doesn't exist yet on an unmigrated DB
+    if (checkErr?.code !== 'PGRST205' && !/no such table|does not exist/i.test(checkErr?.message || '')) {
+      console.warn('[sessions:endSession] Kitchen orders check warning:', checkErr?.message || checkErr);
+    }
   }
 
   // 2. Compute duration and cost for current active segment
@@ -1111,6 +1162,11 @@ export async function endSession(req: Request, res: Response) {
       overtime_minutes: overtimeMinutes,
       overtime_cost: overtimeCost
     },
+  });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', {
+    action: 'ended',
+    session_id: id,
+    device_id: session.device_id,
   });
   triggerImmediateSync();
 }

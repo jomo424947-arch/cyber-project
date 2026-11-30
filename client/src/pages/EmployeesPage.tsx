@@ -14,7 +14,42 @@ import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
-import type { User } from '../types';
+import type { Role, User } from '../types';
+
+const ROLE_META: Record<Role, { labelKey: string; descKey: string; icon: string; bg: string; color: string; border: string }> = {
+  admin: {
+    labelKey: 'administrator',
+    descKey: 'role_desc_admin',
+    icon: 'admin_panel_settings',
+    bg: 'rgba(0, 194, 255, 0.12)',
+    color: 'var(--accent-cyan)',
+    border: 'rgba(0, 194, 255, 0.3)',
+  },
+  staff: {
+    labelKey: 'staff_operator',
+    descKey: 'role_desc_staff',
+    icon: 'point_of_sale',
+    bg: 'rgba(139, 92, 246, 0.12)',
+    color: '#A78BFA',
+    border: 'rgba(139, 92, 246, 0.3)',
+  },
+  waiter: {
+    labelKey: 'waiter_role',
+    descKey: 'role_desc_waiter',
+    icon: 'room_service',
+    bg: 'rgba(34, 197, 94, 0.12)',
+    color: 'var(--accent-green)',
+    border: 'rgba(34, 197, 94, 0.3)',
+  },
+  kitchen: {
+    labelKey: 'kitchen_role',
+    descKey: 'role_desc_kitchen',
+    icon: 'skillet',
+    bg: 'rgba(255, 122, 0, 0.14)',
+    color: 'var(--accent-orange)',
+    border: 'rgba(255, 122, 0, 0.35)',
+  },
+};
 
 export default function EmployeesPage() {
   const { toast } = useToast();
@@ -89,21 +124,28 @@ export default function EmployeesPage() {
                 {
                   key: 'role',
                   header: t('role'),
-                  render: (emp: User) => (
-                    <span 
-                      style={{ 
-                        textTransform: 'uppercase',
-                        fontSize: '11px',
-                        fontWeight: 700,
-                        padding: '4px 8px',
-                        borderRadius: '4px',
-                        background: emp.role === 'admin' ? 'rgba(0, 194, 255, 0.1)' : 'rgba(255, 255, 255, 0.05)',
-                        color: emp.role === 'admin' ? 'var(--accent-cyan)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      {emp.role === 'admin' ? t('administrator') : t('staff_operator')}
-                    </span>
-                  ),
+                  render: (emp: User) => {
+                    const meta = ROLE_META[emp.role] ?? ROLE_META.staff;
+                    return (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          fontSize: '12px',
+                          fontWeight: 700,
+                          padding: '4px 10px',
+                          borderRadius: '999px',
+                          background: meta.bg,
+                          color: meta.color,
+                          border: `1px solid ${meta.border}`,
+                        }}
+                      >
+                        <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>{meta.icon}</span>
+                        {t(meta.labelKey)}
+                      </span>
+                    );
+                  },
                 },
                 {
                   key: 'actions',
@@ -225,7 +267,7 @@ function EmployeeFormModal({
 }) {
   const [email, setEmail] = useState(initial?.email ?? '');
   const [fullName, setFullName] = useState(initial?.full_name ?? '');
-  const [role, setRole] = useState<'admin' | 'staff'>(initial?.role as 'admin' | 'staff' ?? 'staff');
+  const [role, setRole] = useState<Role>((initial?.role as Role) ?? 'staff');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const { t, language } = useLanguage();
@@ -286,14 +328,35 @@ function EmployeeFormModal({
           onChange={(e) => setFullName(e.target.value)}
           autoFocus={!!initial} 
         />
-        <Select 
-          label={t('role')} 
-          value={role} 
-          onChange={(e) => setRole(e.target.value as 'admin' | 'staff')}
+        <Select
+          label={t('role')}
+          value={role}
+          onChange={(e) => setRole(e.target.value as Role)}
         >
           <option value="staff">{t('staff_operator')}</option>
+          <option value="waiter">{t('waiter_role')}</option>
+          <option value="kitchen">{t('kitchen_role')}</option>
           <option value="admin">{t('administrator')}</option>
         </Select>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '10px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            background: ROLE_META[role].bg,
+            border: `1px solid ${ROLE_META[role].border}`,
+            color: 'var(--text-primary)',
+            fontSize: '12px',
+            lineHeight: 1.5,
+          }}
+        >
+          <span className="material-symbols-outlined" style={{ fontSize: '18px', color: ROLE_META[role].color, flexShrink: 0, marginTop: '1px' }}>
+            {ROLE_META[role].icon}
+          </span>
+          <span style={{ color: 'var(--text-secondary)' }}>{t(ROLE_META[role].descKey)}</span>
+        </div>
         <Input 
           label={initial ? t('password_optional') : t('password')} 
           type="password" 

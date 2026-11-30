@@ -8,11 +8,12 @@ import {
 } from '../controllers/cafe-tables.controller';
 import { createCafeTableSchema, updateCafeTableSchema } from '../controllers/schemas';
 import { validate } from '../middleware/validate';
-import { verifyJWT } from '../middleware/auth';
+import { verifyJWT, requireRole } from '../middleware/auth';
 
 const router = Router();
 
 router.use(verifyJWT);
+router.use(requireRole('admin', 'staff'));
 
 router.get('/', asyncHandler(listCafeTables));
 router.post('/', validate(createCafeTableSchema), asyncHandler(createCafeTable));

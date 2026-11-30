@@ -46,6 +46,10 @@ function resolveBaseUrl(): string {
 
 const baseURL = resolveBaseUrl();
 
+export function getApiBaseUrl(): string {
+  return baseURL;
+}
+
 export const http: AxiosInstance = axios.create({
   baseURL,
   headers: { 'Content-Type': 'application/json' },

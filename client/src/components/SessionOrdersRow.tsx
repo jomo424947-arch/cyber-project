@@ -276,9 +276,28 @@ export function SessionOrdersRow({ session, expanded, onEndSession }: Props) {
                             fontWeight: 600,
                             color: 'var(--text-primary)',
                             lineHeight: 1.2,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
                           }}
                         >
-                          {order.product?.name ?? 'Item'}
+                          <span>{order.product?.name ?? 'Item'}</span>
+                          {order.kitchen_order_item_id && (
+                            <span
+                              title="Delivered via Waiter / Kitchen"
+                              style={{
+                                fontSize: '9px',
+                                fontWeight: 700,
+                                padding: '1px 5px',
+                                borderRadius: '999px',
+                                background: 'rgba(34, 197, 94, 0.14)',
+                                color: 'var(--accent-green)',
+                                border: '1px solid rgba(34, 197, 94, 0.3)',
+                              }}
+                            >
+                              Waiter
+                            </span>
+                          )}
                         </span>
                         <span
                           style={{

@@ -22,6 +22,7 @@ module.exports = {
   },
   files: [
     'dist/**/*',
+    '!dist/downloads/**/*',
     'electron/**/*',
     'build/**/*',
   ],

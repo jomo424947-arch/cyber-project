@@ -11,6 +11,7 @@ import { EndSessionModal, TransferSessionModal } from '../components/SessionModa
 import { LiveSessionTimer } from '../components/LiveSessionTimer';
 import { useAsync } from '../hooks/useAsync';
 import { usePolling } from '../hooks/usePolling';
+import { useKitchenEvents } from '../hooks/useKitchenEvents';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
@@ -74,7 +75,7 @@ export default function DashboardPage() {
 
   // Fetch everything in parallel via a single async wrapper.
   const { data, loading, error, refetch } = useAsync(async () => {
-    const [devices, sessions, invoices, reservations, revReport, activeShift, cafeTables] = await Promise.all([
+    const [devices, sessions, invoices, reservations, revReport, activeShift, cafeTables, openKitchenOrders] = await Promise.all([
       dataService.listDevices(),
       dataService.listSessions('active'),
       dataService.listInvoices(),
@@ -82,12 +83,27 @@ export default function DashboardPage() {
       isAdmin ? dataService.revenueReport().catch(() => null) : Promise.resolve(null),
       dataService.getActiveShift().catch(() => null),
       dataService.listCafeTables().catch(() => []),
+      dataService.listKitchenOrders({ status: 'active' }).catch(() => []),
     ]);
-    return { devices, sessions, invoices, reservations, revReport, activeShift, cafeTables: cafeTables || [] };
+    return {
+      devices,
+      sessions,
+      invoices,
+      reservations,
+      revReport,
+      activeShift,
+      cafeTables: cafeTables || [],
+      openKitchenOrders: openKitchenOrders || [],
+    };
   }, [isAdmin]);
 
-  // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
+  // Auto-poll every 15 seconds + live SSE refresh when kitchen orders change or get delivered
   usePolling(refetch, 15000);
+  useKitchenEvents({
+    enabled: true,
+    onRefresh: refetch,
+    fallbackPollMs: 30000,
+  });
 
   const stats = useMemo(() => {
     if (!data) return {
@@ -473,14 +489,56 @@ export default function DashboardPage() {
                       : `${prefix} ${trimmed}`;
                   }
 
+                  const openOrders = (data?.openKitchenOrders ?? []).filter((o) => o.session_id === s.id);
+                  const readyCount = openOrders.filter((o) => o.status === 'ready').length;
+                  const prepCount = openOrders.length - readyCount;
+
                   return (
-                    <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <span style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                       {isTable ? (
                         <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--accent-cyan)' }}>table_restaurant</span>
                       ) : (
                         <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--accent-green)' }}>sports_esports</span>
                       )}
                       <span>{displayName}</span>
+                      {readyCount > 0 && (
+                        <span
+                          style={{
+                            fontSize: '10px',
+                            fontWeight: 800,
+                            padding: '2px 7px',
+                            borderRadius: '999px',
+                            background: 'rgba(34, 197, 94, 0.18)',
+                            color: '#4ADE80',
+                            border: '1px solid rgba(34, 197, 94, 0.4)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                          }}
+                        >
+                          <span className="material-symbols-outlined" style={{ fontSize: '12px' }}>notifications_active</span>
+                          {readyCount} {language === 'ar' ? 'جاهز' : 'Ready'}
+                        </span>
+                      )}
+                      {prepCount > 0 && (
+                        <span
+                          style={{
+                            fontSize: '10px',
+                            fontWeight: 700,
+                            padding: '2px 7px',
+                            borderRadius: '999px',
+                            background: 'rgba(255, 122, 0, 0.16)',
+                            color: 'var(--accent-orange)',
+                            border: '1px solid rgba(255, 122, 0, 0.35)',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                          }}
+                        >
+                          <span className="material-symbols-outlined" style={{ fontSize: '12px' }}>skillet</span>
+                          {prepCount} {language === 'ar' ? 'في المطبخ' : 'Kitchen'}
+                        </span>
+                      )}
                     </span>
                   );
                 },

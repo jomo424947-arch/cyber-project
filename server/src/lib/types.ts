@@ -1,6 +1,61 @@
 // Shared DB / DTO types used across controllers & routes.
 
-export type Role = 'admin' | 'staff';
+export type Role = 'admin' | 'staff' | 'waiter' | 'kitchen';
+
+export type KitchenOrderStatus = 'pending' | 'preparing' | 'ready' | 'delivered' | 'cancelled';
+
+export interface DbProductCategory {
+  id: string;
+  tenant_id: string;
+  name: string;
+  icon: string;
+  color: string | null;
+  sort_order: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DbKitchenOrderItem {
+  id: string;
+  order_id: string;
+  tenant_id: string;
+  product_id: string;
+  product_name: string;
+  category_id: string | null;
+  category_name: string | null;
+  quantity: number;
+  unit_price: number;
+  total_price: number;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface DbKitchenOrder {
+  id: string;
+  tenant_id: string;
+  session_id: string;
+  order_number: number;
+  business_date: string;
+  status: KitchenOrderStatus;
+  location_label: string | null;
+  notes: string | null;
+  total_amount: number;
+  client_request_id: string | null;
+  created_by: string | null;
+  preparing_by: string | null;
+  ready_by: string | null;
+  delivered_by: string | null;
+  cancelled_by: string | null;
+  cancel_reason: string | null;
+  created_at: string;
+  preparing_at: string | null;
+  ready_at: string | null;
+  delivered_at: string | null;
+  cancelled_at: string | null;
+  updated_at: string;
+  items?: DbKitchenOrderItem[];
+}
 
 export interface DbUser {
   id: string;
