@@ -1423,11 +1423,21 @@ export async function cloudActivate(req: Request, res: Response) {
   });
 }
 
+const WAITER_KITCHEN_SYNC_PUSH_TABLES = new Set([
+  'kitchen_orders',
+  'kitchen_order_items',
+  'session_orders',
+  'products',
+  'product_stock_logs',
+]);
+
 /** POST /api/auth/cloud-sync/push — Tenant-scoped push proxy for Desktop sync engine. */
 export async function cloudSyncPush(req: Request, res: Response) {
   if (!cloudSupabase) throw badRequest('Cloud Supabase not configured');
   const tenantId = req.user?.tenant_id;
+  const userRole = req.user?.role;
   if (!tenantId) throw unauthorized('Missing tenant scope');
+  const isStaffOrAdmin = userRole === 'admin' || userRole === 'staff';
 
   const { items } = req.body as {
     items?: Array<{ queueId: number; table_name: string; record_id: string; operation: string; record?: Record<string, any> }>;
@@ -1438,7 +1448,7 @@ export async function cloudSyncPush(req: Request, res: Response) {
 
   for (const item of items.slice(0, 100)) {
     const { queueId, table_name, record_id, operation, record } = item;
-    if (!ALLOWED_SYNC_TABLES.has(table_name)) {
+    if (!ALLOWED_SYNC_TABLES.has(table_name) || (!isStaffOrAdmin && !WAITER_KITCHEN_SYNC_PUSH_TABLES.has(table_name))) {
       results.push({ queueId, success: false, error: `Disallowed table: ${table_name}` });
       continue;
     }
@@ -1478,7 +1488,45 @@ export async function cloudSyncPush(req: Request, res: Response) {
 export async function cloudSyncPull(req: Request, res: Response) {
   if (!cloudSupabase) throw badRequest('Cloud Supabase not configured');
   const tenantId = req.user?.tenant_id;
+  const userRole = req.user?.role;
   if (!tenantId) throw unauthorized('Missing tenant scope');
+  const isStaffOrAdmin = userRole === 'admin' || userRole === 'staff';
+
+  if (!isStaffOrAdmin) {
+    // Waiter & Kitchen terminals pull only operational tables needed for sessions, menu, and kitchen orders
+    const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, sessionsRes, kitchenOrdersRes, kitchenItemsRes] =
+      await Promise.all([
+        cloudSupabase.from('tenants').select('status, plan, expires_at').eq('id', tenantId).maybeSingle(),
+        cloudSupabase.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId),
+        cloudSupabase.from('devices').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('customers').select('id, name, tenant_id, created_at').eq('tenant_id', tenantId),
+        cloudSupabase.from('product_categories').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('products').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('cafe_tables').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).eq('status', 'active'),
+        cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId),
+      ]);
+
+    res.json({
+      success: true,
+      tenant: tenantRes.data || null,
+      data: {
+        users: usersRes.data || [],
+        devices: devicesRes.data || [],
+        customers: customersRes.data || [],
+        product_categories: categoriesRes.data || [],
+        products: productsRes.data || [],
+        rooms: roomsRes.data || [],
+        cafe_tables: tablesRes.data || [],
+        sessions: sessionsRes.data || [],
+        kitchen_orders: kitchenOrdersRes.data || [],
+        kitchen_order_items: kitchenItemsRes.data || [],
+      },
+    });
+    return;
+  }
 
   const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, shiftsRes, sessionsRes, invoicesRes, reservationsRes, expensesRes, kitchenOrdersRes, kitchenItemsRes, ordersRes, standaloneRes, transfersRes, pausesRes, stockLogsRes, closingsRes] =
     await Promise.all([
