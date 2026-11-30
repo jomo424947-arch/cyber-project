@@ -50,6 +50,14 @@ export function signToken(payload: { id: string; email: string; role: string; te
 }
 
 /**
+ * Signs a long-lived desktop sync token (180d) used by packaged Electron clients
+ * to authenticate against /api/auth/cloud-sync/* without bundling service-role keys.
+ */
+export function signSyncToken(payload: { id: string; email: string; role: string; tenant_id?: string | null }): string {
+  return jwt.sign({ ...payload, token_type: 'access' }, getJwtSecret(), { expiresIn: '180d' });
+}
+
+/**
  * Verifies an access token and explicitly rejects refresh tokens used as access tokens.
  */
 export function verifyToken(token: string): AccessTokenPayload {

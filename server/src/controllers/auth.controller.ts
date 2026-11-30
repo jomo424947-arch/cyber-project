@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { supabase, localDb } from '../lib/supabase';
 import { badRequest, unauthorized, conflict } from '../lib/errors';
-import { hashPassword, verifyPassword, signToken, signRefreshToken, verifyRefreshToken, constantTimeEqual } from '../lib/local-auth';
+import { hashPassword, verifyPassword, signToken, signSyncToken, signRefreshToken, verifyRefreshToken, constantTimeEqual } from '../lib/local-auth';
 import crypto from 'crypto';
 import { cloudSupabase, createCloudAuthClient } from '../lib/cloud-supabase';
 import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus } from '../lib/database';
@@ -229,15 +229,83 @@ export async function login(req: Request, res: Response) {
     .from('users')
     .select('*');
 
-  const user = (allUsers || []).find((u: any) => u.email?.trim().toLowerCase() === cleanEmail);
+  let user = (allUsers || []).find((u: any) => u.email?.trim().toLowerCase() === cleanEmail);
+  const localPasswordValid = Boolean(!localErr && user && user.password_hash && verifyPassword(password, user.password_hash));
 
-  if (localErr || !user || !user.password_hash) {
-    throw unauthorized('Invalid email or password');
-  }
+  // Packaged Desktop helper: authenticate or refresh cloud sync_token via CLOUD_API_URL
+  const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+  const tryCloudProxyAuth = async (): Promise<{ tenant: any; user: any; syncToken: string | null } | null> => {
+    if (cloudSupabase || !cloudApiUrl) return null;
+    try {
+      const resp = await fetch(`${cloudApiUrl}/api/auth/cloud-activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, password }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) return null;
+      const body: any = await resp.json().catch(() => null);
+      if (!body?.tenant?.id || !body?.user?.id) return null;
+      return { tenant: body.tenant, user: body.user, syncToken: body.syncToken || null };
+    } catch {
+      return null;
+    }
+  };
 
-  const isMatch = verifyPassword(password, user.password_hash);
-  if (!isMatch) {
-    throw unauthorized('Invalid email or password');
+  if (!localPasswordValid) {
+    // Allow online login on packaged Desktop for newly added cloud employees or changed cloud passwords
+    const proxyRes = await tryCloudProxyAuth();
+    if (
+      proxyRes &&
+      (!localTenantConfig || localTenantConfig.tenant_id === proxyRes.tenant.id)
+    ) {
+      const db = getDb();
+      setActiveTenantConfig({
+        tenant_id: proxyRes.tenant.id,
+        tenant_name: proxyRes.tenant.name || localTenantConfig?.tenant_name || cleanEmail,
+        owner_email: localTenantConfig?.owner_email || cleanEmail,
+        status: proxyRes.tenant.status,
+        plan: proxyRes.tenant.plan || localTenantConfig?.plan || 'monthly_full',
+        expires_at: proxyRes.tenant.expires_at ?? null,
+        sync_token: proxyRes.syncToken,
+      }, db);
+      const localHash = hashPassword(password);
+      db.run(
+        `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))`,
+        [proxyRes.user.id, cleanEmail, proxyRes.user.full_name || cleanEmail.split('@')[0], proxyRes.user.role || 'staff', localHash, proxyRes.tenant.id]
+      );
+      saveDatabase();
+      user = {
+        id: proxyRes.user.id,
+        email: cleanEmail,
+        full_name: proxyRes.user.full_name || cleanEmail.split('@')[0],
+        role: proxyRes.user.role || 'staff',
+        tenant_id: proxyRes.tenant.id,
+      };
+    } else {
+      throw unauthorized('Invalid email or password');
+    }
+  } else if (!cloudSupabase && cloudApiUrl && (!localTenantConfig || !localTenantConfig.sync_token)) {
+    // Existing upgraded Desktop terminal missing sync_token: silently bootstrap sync_token in background
+    void tryCloudProxyAuth().then((proxyRes) => {
+      if (proxyRes?.syncToken && (!localTenantConfig || localTenantConfig.tenant_id === proxyRes.tenant.id)) {
+        const db = getDb();
+        setActiveTenantConfig({
+          tenant_id: proxyRes.tenant.id,
+          tenant_name: proxyRes.tenant.name || localTenantConfig?.tenant_name || cleanEmail,
+          owner_email: localTenantConfig?.owner_email || cleanEmail,
+          status: proxyRes.tenant.status,
+          plan: proxyRes.tenant.plan || localTenantConfig?.plan || 'monthly_full',
+          expires_at: proxyRes.tenant.expires_at ?? null,
+          sync_token: proxyRes.syncToken,
+        }, db);
+        try {
+          const { runSync } = require('../lib/sync-engine');
+          runSync().catch((err: any) => console.warn('[auth] Post-bootstrap sync failed:', err?.message || err));
+        } catch { }
+      }
+    });
   }
 
   // FIX: Include tenant_id in token so each café only sees its own data
@@ -247,8 +315,12 @@ export async function login(req: Request, res: Response) {
 
   if (user.tenant_id) {
     try {
-      const { pullFromCloud } = require('../lib/sync-engine');
-      pullFromCloud(user.tenant_id).catch((err: any) => console.warn('[auth] Local login pull failed:', err.message));
+      const { pullFromCloud, runSync } = require('../lib/sync-engine');
+      if (!cloudSupabase && cloudApiUrl) {
+        runSync().catch((err: any) => console.warn('[auth] Proxy login sync failed:', err?.message || err));
+      } else {
+        pullFromCloud(user.tenant_id).catch((err: any) => console.warn('[auth] Local login pull failed:', err.message));
+      }
     } catch { }
   }
 
@@ -672,13 +744,26 @@ export async function activateTenant(req: Request, res: Response) {
 
   const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
 
-  // Safe packaged Desktop path: delegate authentication & initial seed to Railway Cloud API (NO service-role key bundled on desktop)
+  // Safe packaged Desktop path: delegate authentication & initial seed to Cloud API (NO service-role key bundled on desktop)
   if (!cloudSupabase && cloudApiUrl) {
-    const resp = await fetch(`${cloudApiUrl}/api/auth/cloud-activate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    });
+    let resp: globalThis.Response;
+    try {
+      resp = await fetch(`${cloudApiUrl}/api/auth/cloud-activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (netErr: any) {
+      console.error(`[activate] Cloud API unreachable (${cloudApiUrl}):`, netErr?.message || netErr);
+      res.status(503).json({
+        error: {
+          message: `تعذر الاتصال بالسيرفر السحابي (${cloudApiUrl}). تأكد من الاتصال بالإنترنت وتاريخ ووقت الجهاز.`,
+          code: 'CLOUD_UNREACHABLE',
+        },
+      });
+      return;
+    }
     const body: any = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       res.status(resp.status).json(body?.error ? body : { error: { message: body?.message || 'Cloud activation failed' } });
@@ -1278,7 +1363,7 @@ export async function cloudActivate(req: Request, res: Response) {
     cloudSupabase.from('products').select('*').eq('tenant_id', tenant.id),
   ]);
 
-  const syncToken = signToken({
+  const syncToken = signSyncToken({
     id: cloudUser.id,
     email: cloudUser.email,
     role: cloudUser.role,

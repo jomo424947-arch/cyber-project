@@ -196,6 +196,54 @@ export function isLocalRecordPendingSync(tableName: string, recordId: string): b
   }
 }
 
+const SYNC_TABLE_RANK: Record<string, number> = {
+  tenants: 1,
+  users: 2,
+  customers: 3,
+  devices: 4,
+  rooms: 5,
+  cafe_tables: 5,
+  product_categories: 5.5,
+  products: 6,
+  shifts: 7,
+  sessions: 8,
+  kitchen_orders: 8.5,
+  kitchen_order_items: 8.6,
+  session_orders: 9,
+  session_transfers: 10,
+  session_pauses: 11,
+  invoices: 12,
+  standalone_orders: 13,
+  shift_expenses: 14,
+  product_stock_logs: 15,
+  reservations: 16,
+  session_audit_log: 17,
+  monthly_closings: 18,
+};
+
+interface PulledCloudSnapshot {
+  users?: any[] | null;
+  devices?: any[] | null;
+  customers?: any[] | null;
+  product_categories?: any[] | null;
+  products?: any[] | null;
+  rooms?: any[] | null;
+  cafe_tables?: any[] | null;
+  shifts?: any[] | null;
+  sessions?: any[] | null;
+  invoices?: any[] | null;
+  reservations?: any[] | null;
+  shift_expenses?: any[] | null;
+  kitchen_orders?: any[] | null;
+  kitchen_order_items?: any[] | null;
+  session_orders?: any[] | null;
+  standalone_orders?: any[] | null;
+  session_transfers?: any[] | null;
+  session_pauses?: any[] | null;
+  product_stock_logs?: any[] | null;
+  monthly_closings?: any[] | null;
+}
+
 /** Pull latest records from Supabase Cloud into local SQLite DB using Parallel Incremental Sync. */
 export async function pullFromCloud(tenantId: string): Promise<void> {
   if (!cloudSupabase || !tenantId) return;
@@ -344,6 +392,104 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
         return q;
       }),
     ]);
+
+    applyCloudSnapshotToSqlite(db, tenantId, {
+      users: usersRes.data,
+      devices: devicesRes.data,
+      customers: customersRes.data,
+      product_categories: categoriesRes.data,
+      products: productsRes.data,
+      rooms: roomsRes.data,
+      cafe_tables: cafeTablesRes.data,
+      shifts: shiftsRes.data,
+      sessions: sessionsRes.data,
+      invoices: invoicesRes.data,
+      reservations: reservationsRes.data,
+      shift_expenses: shiftExpensesRes.data,
+      kitchen_orders: kitchenOrdersRes.data,
+      kitchen_order_items: kitchenItemsRes.data,
+      session_orders: sessionOrdersRes.data,
+      standalone_orders: standaloneOrdersRes.data,
+      session_transfers: transfersRes.data,
+      session_pauses: pausesRes.data,
+      product_stock_logs: stockLogsRes.data,
+      monthly_closings: closingsRes.data,
+    }, {
+      users: lastUsersSynced,
+      devices: lastDevicesSynced,
+      customers: lastCustSynced,
+      product_categories: lastCatSynced,
+      rooms: lastRoomSynced,
+      cafe_tables: lastTableSynced,
+      shifts: lastShiftSynced,
+      sessions: lastSessSynced,
+      invoices: lastInvSynced,
+      reservations: lastResSynced,
+      shift_expenses: lastExpSynced,
+      kitchen_orders: lastKitchenOrderSynced,
+      kitchen_order_items: lastKitchenItemSynced,
+      session_orders: lastOrderSynced,
+      standalone_orders: lastStSynced,
+      session_transfers: lastTrSynced,
+      session_pauses: lastPauseSynced,
+      product_stock_logs: lastStockSynced,
+      monthly_closings: lastClosingSynced,
+    });
+
+    saveDatabase();
+    console.log(`[sync] Successfully pulled parallel updates from cloud for tenant: ${tenantId}.`);
+  } catch (err: any) {
+    console.error('[sync] Error pulling from cloud:', err.message);
+  }
+}
+
+/** Applies a pulled cloud dataset (direct Supabase or Cloud Proxy API) into local SQLite safely. */
+function applyCloudSnapshotToSqlite(
+  db: ReturnType<typeof getDb>,
+  tenantId: string,
+  snap: PulledCloudSnapshot,
+  wm: Record<string, string | null> = {}
+): void {
+  const lastUsersSynced = wm.users ?? getLastSyncedAt('users', tenantId);
+  const lastDevicesSynced = wm.devices ?? getLastSyncedAt('devices', tenantId);
+  const lastCustSynced = wm.customers ?? getLastSyncedAt('customers', tenantId);
+  const lastCatSynced = wm.product_categories ?? getLastSyncedAt('product_categories', tenantId);
+  const lastRoomSynced = wm.rooms ?? getLastSyncedAt('rooms', tenantId);
+  const lastTableSynced = wm.cafe_tables ?? getLastSyncedAt('cafe_tables', tenantId);
+  const lastShiftSynced = wm.shifts ?? getLastSyncedAt('shifts', tenantId);
+  const lastSessSynced = wm.sessions ?? getLastSyncedAt('sessions', tenantId);
+  const lastInvSynced = wm.invoices ?? getLastSyncedAt('invoices', tenantId);
+  const lastResSynced = wm.reservations ?? getLastSyncedAt('reservations', tenantId);
+  const lastExpSynced = wm.shift_expenses ?? getLastSyncedAt('shift_expenses', tenantId);
+  const lastKitchenOrderSynced = wm.kitchen_orders ?? getLastSyncedAt('kitchen_orders', tenantId);
+  const lastKitchenItemSynced = wm.kitchen_order_items ?? getLastSyncedAt('kitchen_order_items', tenantId);
+  const lastOrderSynced = wm.session_orders ?? getLastSyncedAt('session_orders', tenantId);
+  const lastStSynced = wm.standalone_orders ?? getLastSyncedAt('standalone_orders', tenantId);
+  const lastTrSynced = wm.session_transfers ?? getLastSyncedAt('session_transfers', tenantId);
+  const lastPauseSynced = wm.session_pauses ?? getLastSyncedAt('session_pauses', tenantId);
+  const lastStockSynced = wm.product_stock_logs ?? getLastSyncedAt('product_stock_logs', tenantId);
+  const lastClosingSynced = wm.monthly_closings ?? getLastSyncedAt('monthly_closings', tenantId);
+
+  const usersRes = { data: snap.users };
+  const devicesRes = { data: snap.devices };
+  const customersRes = { data: snap.customers };
+  const categoriesRes = { data: snap.product_categories };
+  const productsRes = { data: snap.products };
+  const roomsRes = { data: snap.rooms };
+  const cafeTablesRes = { data: snap.cafe_tables };
+  const shiftsRes = { data: snap.shifts };
+  const sessionsRes = { data: snap.sessions };
+  const invoicesRes = { data: snap.invoices };
+  const reservationsRes = { data: snap.reservations };
+  const shiftExpensesRes = { data: snap.shift_expenses };
+  const kitchenOrdersRes = { data: snap.kitchen_orders };
+  const kitchenItemsRes = { data: snap.kitchen_order_items };
+  const sessionOrdersRes = { data: snap.session_orders };
+  const standaloneOrdersRes = { data: snap.standalone_orders };
+  const transfersRes = { data: snap.session_transfers };
+  const pausesRes = { data: snap.session_pauses };
+  const stockLogsRes = { data: snap.product_stock_logs };
+  const closingsRes = { data: snap.monthly_closings };
 
     // 0. Process users
     const users = usersRes.data;
@@ -1201,19 +1347,17 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       }
       if (maxUpdated) setLastSyncedAt('monthly_closings', tenantId, maxUpdated);
     }
-
-    saveDatabase();
-    console.log(`[sync] Successfully pulled parallel updates from cloud for tenant: ${tenantId}.`);
-  } catch (err: any) {
-    console.error('[sync] Error pulling from cloud:', err.message);
-  }
 }
 
 /** Proxy sync path for packaged Desktop clients using CLOUD_API_URL + tenant sync_token (no service-role key). */
 async function runProxySync(cloudApiUrl: string): Promise<void> {
   const db = getDb();
   const cfg = getActiveTenantConfig(db);
-  if (!cfg?.tenant_id || !cfg?.sync_token) return;
+  if (!cfg?.tenant_id) return;
+  if (!cfg.sync_token) {
+    console.warn('[sync] Proxy sync skipped: missing sync_token (sign in once while online to link cloud sync).');
+    return;
+  }
 
   const tenantId = cfg.tenant_id;
   const headers: Record<string, string> = {
@@ -1221,14 +1365,16 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
     Authorization: `Bearer ${cfg.sync_token}`,
   };
 
-  // 1. Push queued local mutations to Railway Cloud API
+  // 1. Push queued local mutations to Cloud API in FK dependency order
   const stmt = db.prepare('SELECT * FROM sync_queue WHERE synced = 0 ORDER BY id ASC LIMIT 100');
   const rawItems: any[] = [];
   while (stmt.step()) rawItems.push(stmt.getAsObject());
   stmt.free();
 
   if (rawItems.length > 0) {
+    rawItems.sort((a, b) => (SYNC_TABLE_RANK[a.table_name] ?? 99) - (SYNC_TABLE_RANK[b.table_name] ?? 99));
     const pushPayload: any[] = [];
+    const itemByQueueId = new Map<number, any>();
     for (const item of rawItems) {
       let record: Record<string, any> | undefined;
       if (item.operation !== 'DELETE') {
@@ -1243,6 +1389,7 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
           continue;
         }
       }
+      itemByQueueId.set(item.id, item);
       pushPayload.push({
         queueId: item.id,
         table_name: item.table_name,
@@ -1257,27 +1404,57 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
         method: 'POST',
         headers,
         body: JSON.stringify({ items: pushPayload }),
+        signal: AbortSignal.timeout(20000),
       });
       if (pushResp.ok) {
         const pushJson: any = await pushResp.json();
+        let okCount = 0;
         for (const r of pushJson.results || []) {
+          const orig = itemByQueueId.get(r.queueId);
           if (r.success) {
+            okCount++;
             db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [r.queueId]);
+            if (orig && orig.operation !== 'DELETE') {
+              try {
+                db.run(`UPDATE "${orig.table_name}" SET synced = 1, synced_at = datetime('now') WHERE "id" = ?`, [orig.record_id]);
+              } catch { }
+            }
           } else {
-            db.run('UPDATE sync_queue SET error = ? WHERE id = ?', [r.error || 'Proxy sync error', r.queueId]);
+            const currentAttempts = (orig?.error && String(orig.error).match(/\[attempt (\d+)\]/))
+              ? parseInt(String(orig.error).match(/\[attempt (\d+)\]/)![1], 10)
+              : 0;
+            const nextAttempt = currentAttempts + 1;
+            const errText = r.error || 'Proxy sync error';
+            if (nextAttempt >= 5) {
+              db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', [`Skipped after ${nextAttempt} attempts: ${errText}`, r.queueId]);
+            } else {
+              db.run('UPDATE sync_queue SET error = ? WHERE id = ?', [`[attempt ${nextAttempt}] ${errText}`, r.queueId]);
+            }
           }
         }
+        console.log(`[sync] Proxy pushed ${okCount}/${pushPayload.length} item(s) to ${cloudApiUrl}.`);
+      } else {
+        console.warn(`[sync] Proxy push failed with HTTP ${pushResp.status} from ${cloudApiUrl}`);
       }
     }
   }
 
-  // 2. Pull tenant status updates from Railway Cloud API
-  const pullResp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/pull`, { headers });
+  // 2. Pull tenant status & latest records from Cloud API
+  const pullResp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/pull`, {
+    headers,
+    signal: AbortSignal.timeout(25000),
+  });
   if (pullResp.ok) {
     const pullJson: any = await pullResp.json();
     if (pullJson?.tenant?.status) {
       updateActiveTenantStatus(pullJson.tenant.status, db, pullJson.tenant.plan, pullJson.tenant.expires_at);
     }
+    if (pullJson?.data && typeof pullJson.data === 'object') {
+      applyCloudSnapshotToSqlite(db, tenantId, pullJson.data);
+    }
+    console.log(`[sync] Proxy sync cycle completed for tenant: ${tenantId}.`);
+  } else {
+    console.warn(`[sync] Proxy pull failed with HTTP ${pullResp.status} from ${cloudApiUrl}`);
   }
   saveDatabase();
 }

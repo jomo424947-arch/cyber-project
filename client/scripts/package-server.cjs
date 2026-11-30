@@ -58,7 +58,7 @@ console.log('✓ Copied package.json');
 // 3b. Generate a SAFE sanitized .env for packaged Electron desktop builds.
 // SECURITY: NEVER copy SUPABASE_SERVICE_ROLE_KEY, SUPER_ADMIN_KEY, or cloud JWT_SECRET into app.asar!
 // Desktop generates its own per-machine JWT_SECRET at runtime in main.cjs and syncs via CLOUD_API_URL.
-const defaultCloudApiUrl = 'https://cyber-project-production-9562.up.railway.app';
+const defaultCloudApiUrl = 'https://www.ccms-cafe.online';
 let cloudApiUrl = process.env.CLOUD_API_URL || defaultCloudApiUrl;
 let reportTimezone = process.env.REPORT_TIMEZONE || 'Africa/Cairo';
 
