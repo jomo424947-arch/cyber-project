@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const url = require('url');
 const crypto = require('crypto');
+const os = require('os');
 
 // Single instance lock to prevent multiple conflicting processes
 const gotTheLock = app.requestSingleInstanceLock();
@@ -103,6 +104,24 @@ function getOrCreateLocalJwtSecret() {
   } catch (err) {
     logError('Failed to persist local JWT secret, falling back to ephemeral secret', err);
     return crypto.randomBytes(48).toString('hex');
+  }
+}
+
+/** Generate or load a persistent non-PII machine fingerprint for desktop installs. */
+function getOrCreateMachineId() {
+  const idPath = path.join(app.getPath('userData'), 'machine-id');
+  try {
+    if (fs.existsSync(idPath)) {
+      const existing = fs.readFileSync(idPath, 'utf8').trim();
+      if (existing.length >= 16) return existing;
+    }
+    const raw = `${crypto.randomUUID()}:${os.platform()}:${os.arch()}`;
+    const hashed = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
+    fs.writeFileSync(idPath, hashed, { mode: 0o600 });
+    return hashed;
+  } catch (err) {
+    logError('Failed to persist machine ID, falling back to deterministic host hash', err);
+    return crypto.createHash('sha256').update(`${os.hostname()}:${os.platform()}:${os.arch()}`).digest('hex').slice(0, 32);
   }
 }
 
@@ -332,6 +351,7 @@ app.on('window-all-closed', () => {
 // IPC communication handlers for desktop-specific native APIs
 ipcMain.handle('get-app-version', () => app.getVersion());
 ipcMain.handle('is-packaged', () => app.isPackaged);
+ipcMain.handle('get-machine-id', () => getOrCreateMachineId());
 
 // Auto-updater configuration and IPC handlers
 function setupAutoUpdater() {

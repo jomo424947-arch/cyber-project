@@ -7,6 +7,7 @@ import {
   verifySignupOtp,
   resendSignupOtp,
   getPublicConfig,
+  getMyLicense,
   logout,
   refresh,
   me,
@@ -108,6 +109,7 @@ router.patch('/tenants/:id/status', authLimiter, asyncHandler(updateTenantStatus
 // ─── Protected routes (JWT required) ──────────────────────────────────────
 
 router.get('/me', verifyJWT, asyncHandler(me));
+router.get('/license', verifyJWT, asyncHandler(getMyLicense));
 router.post('/logout', verifyJWT, asyncHandler(logout));
 router.post('/sync', verifyJWT, requireRole('admin', 'staff'), asyncHandler(triggerSync));
 router.post('/cloud-sync/push', verifyJWT, requireRole('admin', 'staff'), asyncHandler(cloudSyncPush));

@@ -4,7 +4,7 @@ import { badRequest, unauthorized, conflict } from '../lib/errors';
 import { hashPassword, verifyPassword, signToken, signRefreshToken, verifyRefreshToken, constantTimeEqual } from '../lib/local-auth';
 import crypto from 'crypto';
 import { cloudSupabase, createCloudAuthClient } from '../lib/cloud-supabase';
-import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus } from '../lib/database';
+import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus, setCachedSetting } from '../lib/database';
 import { isSubscriptionExpired } from '../middleware/license';
 import { invalidateTenantStatusCache } from '../middleware/auth';
 import { isLicenseEnforcementV2Enabled } from '../lib/env';
@@ -33,6 +33,11 @@ import {
   cleanupStaleUnverifiedSignups,
 } from '../lib/signup-otp';
 import { getLicensingConfig, getCommercialConfig } from '../lib/settings-service';
+import {
+  getPublicKeyMap,
+  issueSignedLicenseForTenant,
+  evaluateLocalOfflineLicense,
+} from '../lib/license-service';
 import '../lib/types';
 
 // ─── Cookie helpers ────────────────────────────────────────────────────────
@@ -371,13 +376,114 @@ export async function login(req: Request, res: Response) {
 
 // ─── GET /api/auth/public-config ─────────────────────────────────────────
 
-/** Returns public commercial config (pricing plans, WhatsApp numbers, trial length) & feature flag state. */
+/** Returns public commercial config (pricing plans, WhatsApp numbers, trial length), public Ed25519 keys, & feature flag state. */
 export async function getPublicConfig(_req: Request, res: Response): Promise<void> {
   const commercial = await getCommercialConfig();
   res.json({
     commercial,
+    publicKeys: getPublicKeyMap(),
     licenseEnforcementV2: isLicenseEnforcementV2Enabled(),
     serverTime: new Date().toISOString(),
+  });
+}
+
+// ─── GET /api/auth/license ───────────────────────────────────────────────
+
+/**
+ * Returns the authenticated tenant's authoritative license state, signed
+ * Ed25519 token (when configured), and public commercial config.
+ */
+export async function getMyLicense(req: Request, res: Response): Promise<void> {
+  const tenantId = req.user?.tenant_id;
+  const commercial = await getCommercialConfig();
+  const licensingCfg = await getLicensingConfig();
+  const v2Enabled = isLicenseEnforcementV2Enabled();
+
+  if (!tenantId) {
+    res.json({
+      license: null,
+      signedLicenseToken: null,
+      licenseKeyId: null,
+      commercial,
+      publicKeys: getPublicKeyMap(),
+      licenseEnforcementV2: v2Enabled,
+      serverTime: new Date().toISOString(),
+    });
+    return;
+  }
+
+  if (process.env.OFFLINE_MODE === 'true' && !cloudSupabase) {
+    const cfg = getActiveTenantConfig();
+    const evaluated = evaluateLocalOfflineLicense(cfg, licensingCfg);
+    res.json({
+      license: {
+        tenant_id: cfg?.tenant_id ?? tenantId,
+        status: evaluated.status,
+        effective_status: evaluated.status,
+        read_only: evaluated.readOnly,
+        blocked_all: evaluated.blockedAll,
+        code: evaluated.code ?? null,
+        message: evaluated.message ?? null,
+        plan: cfg?.plan ?? evaluated.plan ?? 'trial',
+        trial_started_at: cfg?.trial_started_at ?? null,
+        trial_ends_at: cfg?.trial_ends_at ?? null,
+        plan_ends_at: cfg?.plan_ends_at ?? null,
+        effective_ends_at: evaluated.expiresAt ?? cfg?.expires_at ?? null,
+        days_remaining: evaluated.daysRemaining ?? null,
+        max_offline_days: evaluated.maxOfflineDays ?? licensingCfg.max_offline_days,
+        offline_days_used: evaluated.offlineDaysUsed ?? 0,
+        is_grandfathered: Boolean(cfg?.is_grandfathered),
+        tenant_name: cfg?.tenant_name ?? null,
+        owner_email: cfg?.owner_email ?? null,
+        phone: cfg?.phone ?? null,
+      },
+      signedLicenseToken: cfg?.signed_license_token ?? null,
+      licenseKeyId: cfg?.license_key_id ?? null,
+      commercial,
+      publicKeys: getPublicKeyMap(),
+      licenseEnforcementV2: v2Enabled,
+      serverTime: new Date().toISOString(),
+    });
+    return;
+  }
+
+  const issued = await issueSignedLicenseForTenant(tenantId);
+  if (!issued) {
+    res.json({
+      license: null,
+      signedLicenseToken: null,
+      licenseKeyId: null,
+      commercial,
+      publicKeys: getPublicKeyMap(),
+      licenseEnforcementV2: v2Enabled,
+      serverTime: new Date().toISOString(),
+    });
+    return;
+  }
+
+  const { data: tenantInfo } = cloudSupabase
+    ? await cloudSupabase
+        .from('tenants')
+        .select('name, owner_email, phone')
+        .eq('id', tenantId)
+        .maybeSingle()
+    : { data: null };
+
+  res.json({
+    license: {
+      ...issued.license,
+      read_only: issued.license.effective_status === 'expired',
+      blocked_all: issued.license.effective_status === 'blocked',
+      tenant_name: tenantInfo?.name ?? null,
+      owner_email: tenantInfo?.owner_email ?? null,
+      phone: tenantInfo?.phone ?? null,
+    },
+    signedLicenseToken: issued.signedLicenseToken,
+    licenseKeyId: issued.licenseKeyId,
+    commercial,
+    publicKeys: getPublicKeyMap(),
+    licenseEnforcementV2: v2Enabled,
+    serverTime: issued.serverTime,
   });
 }
 
@@ -873,7 +979,8 @@ export async function verifySignupOtp(req: Request, res: Response): Promise<void
   const trialEndsAt = rpcResult.trial_ends_at ?? null;
   const planEndsAt = rpcResult.plan_ends_at ?? null;
   const trialBlocked = Boolean(rpcResult.trial_blocked);
-  const nowIso = new Date().toISOString();
+  const issued = await issueSignedLicenseForTenant(tenantId).catch(() => null);
+  const nowIso = issued?.serverTime || new Date().toISOString();
 
   // If running in local hybrid offline mode with cloudSupabase set, mirror locally too
   if (process.env.OFFLINE_MODE === 'true') {
@@ -891,6 +998,8 @@ export async function verifySignupOtp(req: Request, res: Response): Promise<void
         trial_ends_at: trialEndsAt,
         plan_ends_at: planEndsAt,
         is_grandfathered: false,
+        signed_license_token: issued?.signedLicenseToken ?? null,
+        license_key_id: issued?.licenseKeyId ?? null,
         last_server_time_at: nowIso,
         last_successful_sync_at: nowIso,
       });
@@ -942,6 +1051,8 @@ export async function verifySignupOtp(req: Request, res: Response): Promise<void
       plan_ends_at: planEndsAt,
       is_grandfathered: false,
     },
+    signedLicenseToken: issued?.signedLicenseToken ?? null,
+    licenseKeyId: issued?.licenseKeyId ?? null,
     trialBlocked,
     serverTime: nowIso,
     token: accessToken,
@@ -1406,18 +1517,41 @@ export async function activateTenant(req: Request, res: Response) {
       return;
     }
 
-    const { tenant, user, syncToken, devices: cloudDevices = [], products: cloudProducts = [] } = body;
+    const {
+      tenant,
+      user,
+      syncToken,
+      devices: cloudDevices = [],
+      products: cloudProducts = [],
+      license: cloudLicense = null,
+      signedLicenseToken = null,
+      licenseKeyId = null,
+      serverTime = null,
+      commercial = null,
+    } = body;
     const db = getDb();
 
     setActiveTenantConfig({
       tenant_id: tenant.id,
       tenant_name: tenant.name,
       owner_email: email,
-      status: tenant.status,
-      plan: tenant.plan || 'monthly_full',
-      expires_at: tenant.expires_at || null,
+      phone: tenant.phone ?? null,
+      status: cloudLicense?.effective_status || tenant.status,
+      plan: cloudLicense?.plan || tenant.plan || 'monthly_full',
+      expires_at: cloudLicense?.effective_ends_at ?? tenant.expires_at ?? null,
+      trial_started_at: cloudLicense?.trial_started_at ?? null,
+      trial_ends_at: cloudLicense?.trial_ends_at ?? null,
+      plan_ends_at: cloudLicense?.plan_ends_at ?? null,
+      is_grandfathered: Boolean(cloudLicense?.is_grandfathered),
+      signed_license_token: signedLicenseToken,
+      license_key_id: licenseKeyId,
+      last_server_time_at: serverTime || new Date().toISOString(),
+      last_successful_sync_at: serverTime || new Date().toISOString(),
       sync_token: syncToken || null,
     });
+    if (commercial) {
+      setCachedSetting('commercial_config', commercial, db);
+    }
 
     const localHash = hashPassword(password);
     db.run(
@@ -1994,9 +2128,11 @@ export async function cloudActivate(req: Request, res: Response) {
     return;
   }
 
-  const [devRes, prodRes] = await Promise.all([
+  const [devRes, prodRes, issuedLicense, commercial] = await Promise.all([
     cloudSupabase.from('devices').select('*').eq('tenant_id', tenant.id),
     cloudSupabase.from('products').select('*').eq('tenant_id', tenant.id),
+    issueSignedLicenseForTenant(tenant.id).catch(() => null),
+    getCommercialConfig().catch(() => null),
   ]);
 
   const syncToken = signToken({
@@ -2013,6 +2149,12 @@ export async function cloudActivate(req: Request, res: Response) {
     syncToken,
     devices: devRes.data || [],
     products: prodRes.data || [],
+    // Additive V2 fields (ignored by v1.5.0 desktop clients)
+    license: issuedLicense?.license ?? null,
+    signedLicenseToken: issuedLicense?.signedLicenseToken ?? null,
+    licenseKeyId: issuedLicense?.licenseKeyId ?? null,
+    serverTime: issuedLicense?.serverTime ?? new Date().toISOString(),
+    commercial,
   });
 }
 
