@@ -1744,19 +1744,25 @@ export async function activateTenant(req: Request, res: Response) {
 // ─── SUPER ADMIN TENANT REGISTRATION ────────────────────────────────────────
 
 /** Helper to calculate default expiration date based on subscription plan */
-function calculateDefaultExpiry(plan: string): string {
+function calculateDefaultExpiry(plan: string): string | null {
+  if (plan === 'permanent' || plan === 'lifetime') {
+    return null;
+  }
   const date = new Date();
   switch (plan) {
     case 'trial':
-      date.setDate(date.getDate() + 2); // يومين
+      date.setDate(date.getDate() + 2);
       break;
+    case 'monthly':
     case 'monthly_mobile':
     case 'monthly_full':
       date.setDate(date.getDate() + 30);
       break;
+    case 'quarterly':
     case 'quarterly_full':
       date.setDate(date.getDate() + 90);
       break;
+    case 'yearly':
     case 'yearly_full':
       date.setDate(date.getDate() + 365);
       break;
@@ -1773,8 +1779,9 @@ export async function registerTenant(req: Request, res: Response) {
     ownerFullName,
     ownerEmail,
     ownerPassword,
+    ownerPhone,
     status = 'active',
-    plan = 'monthly_full',
+    plan = 'monthly',
     expires_at,
     secretKey,
   } = req.body;
@@ -1795,13 +1802,17 @@ export async function registerTenant(req: Request, res: Response) {
     throw badRequest('Supabase cloud connection not configured in .env (Requires SUPER_ADMIN keys)');
   }
 
-  const computedExpiry = expires_at || calculateDefaultExpiry(plan);
+  const computedExpiry = plan === 'permanent' ? null : (expires_at || calculateDefaultExpiry(plan));
+  const phoneCheck = ownerPhone ? validateAndNormalizeEgyptianPhone(ownerPhone) : null;
+  const phoneRaw = ownerPhone ? String(ownerPhone).trim() : null;
+  const phoneNormalized = phoneCheck?.valid ? phoneCheck.normalized : null;
 
   // 1. Create User in Supabase Auth
   const { data: authData, error: authErr } = await cloudSupabase.auth.admin.createUser({
     email: ownerEmail,
     password: ownerPassword,
     email_confirm: true,
+    user_metadata: { full_name: ownerFullName },
   });
 
   if (authErr || !authData.user) {
@@ -1810,33 +1821,36 @@ export async function registerTenant(req: Request, res: Response) {
 
   const userId = authData.user.id;
 
-  // 2. Create Tenant (with graceful fallback if plan/expires_at columns are pending)
+  // 2. Create Tenant (with graceful fallback if newer columns are pending)
   const tenantId = crypto.randomUUID();
-  let tenantInsertPayload: any = {
+  const tenantInsertPayload: any = {
     id: tenantId,
     name: tenantName,
-    owner_email: ownerEmail,
+    owner_email: ownerEmail.trim().toLowerCase(),
     status,
     plan,
     expires_at: computedExpiry,
+    phone: phoneRaw,
+    phone_normalized: phoneNormalized,
+    signup_source: 'manual',
   };
 
   let { error: tenantErr } = await cloudSupabase.from('tenants').insert(tenantInsertPayload);
 
   if (tenantErr) {
-    // If Supabase table schema doesn't yet have plan or expires_at columns, retry with base fields
-    console.warn('[SuperAdmin] Insert with plan/expires_at failed, retrying base fields:', tenantErr.message);
+    console.warn('[SuperAdmin] Full tenant insert failed, retrying base fields:', tenantErr.message);
     const retry = await cloudSupabase.from('tenants').insert({
       id: tenantId,
       name: tenantName,
-      owner_email: ownerEmail,
+      owner_email: ownerEmail.trim().toLowerCase(),
       status,
+      plan,
+      expires_at: computedExpiry,
     });
     tenantErr = retry.error;
   }
 
   if (tenantErr) {
-    // Rollback user
     await cloudSupabase.auth.admin.deleteUser(userId);
     throw badRequest(tenantErr.message || 'Failed to create tenant profile');
   }
@@ -1844,17 +1858,56 @@ export async function registerTenant(req: Request, res: Response) {
   // 3. Create User Profile (upsert to handle trigger auto-inserts)
   const { error: userErr } = await cloudSupabase.from('users').upsert({
     id: userId,
-    email: ownerEmail,
+    email: ownerEmail.trim().toLowerCase(),
     full_name: ownerFullName,
     role: 'admin',
     tenant_id: tenantId,
+    ...(phoneRaw ? { phone: phoneRaw } : {}),
   });
 
   if (userErr) {
-    // Rollback
     await cloudSupabase.from('tenants').delete().eq('id', tenantId);
     await cloudSupabase.auth.admin.deleteUser(userId);
     throw badRequest(userErr.message || 'Failed to create user profile');
+  }
+
+  // 4. Create authoritative tenant_licenses + history + activity_logs (best-effort for pre-021 compat)
+  try {
+    const nowIso = new Date().toISOString();
+    const mappedLicStatus = status === 'suspended' ? 'blocked' : status;
+    await cloudSupabase.from('tenants').update({ owner_user_id: userId }).eq('id', tenantId);
+    await cloudSupabase.from('tenant_licenses').upsert(
+      {
+        tenant_id: tenantId,
+        status: mappedLicStatus,
+        plan,
+        trial_started_at: mappedLicStatus === 'trial' ? nowIso : null,
+        trial_ends_at: mappedLicStatus === 'trial' ? computedExpiry : null,
+        plan_started_at: mappedLicStatus === 'active' ? nowIso : null,
+        plan_ends_at: mappedLicStatus !== 'trial' ? computedExpiry : null,
+        is_grandfathered: false,
+        activated_by: 'super_admin',
+      },
+      { onConflict: 'tenant_id' }
+    );
+    await cloudSupabase.from('tenant_license_history').insert({
+      tenant_id: tenantId,
+      action: mappedLicStatus === 'trial' ? 'trial_started' : 'plan_activated',
+      new_status: mappedLicStatus,
+      new_plan: plan,
+      new_ends_at: computedExpiry,
+      actor: 'super_admin',
+      note: 'Manual registration via Super Admin',
+    });
+    void logActivity({
+      tenantId,
+      userId,
+      eventType: mappedLicStatus === 'trial' ? 'trial_started' : 'plan_activated',
+      metadata: { plan, expires_at: computedExpiry, source: 'super_admin_manual' },
+      req,
+    });
+  } catch {
+    // Best-effort if migration 021 is not yet applied
   }
 
   res.status(201).json({
@@ -1864,6 +1917,7 @@ export async function registerTenant(req: Request, res: Response) {
       id: tenantId,
       name: tenantName,
       owner_email: ownerEmail,
+      phone: phoneRaw,
       status,
       plan,
       expires_at: computedExpiry,

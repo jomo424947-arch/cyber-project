@@ -52,6 +52,7 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction) 
 
   const isSuperAdminExempt =
     req.path === '/api/auth/register-tenant' ||
+    req.path.startsWith('/api/super-admin') ||
     (req.path.startsWith('/api/auth/tenants/') && req.path.endsWith('/status'));
 
   if (

@@ -21,8 +21,8 @@ export function licenseCheck(req: Request, res: Response, next: NextFunction) {
     return next();
   }
 
-  // Allow all authentication and tenant routes to be accessed even if unactivated
-  if (req.path.startsWith('/api/auth')) {
+  // Allow all authentication, tenant, and super-admin routes to be accessed even if unactivated
+  if (req.path.startsWith('/api/auth') || req.path.startsWith('/api/super-admin')) {
     return next();
   }
 

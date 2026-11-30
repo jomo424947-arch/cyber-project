@@ -29,6 +29,7 @@ import roomRoutes from './routes/rooms.routes';
 import cafeTableRoutes from './routes/cafe-tables.routes';
 import shiftRoutes from './routes/shifts.routes';
 import monthlyClosingsRoutes from './routes/monthly-closings.routes';
+import superAdminRoutes from './routes/super-admin.routes';
 import { errorHandler, notFoundHandler } from './middleware/error';
 import { supabase } from './lib/supabase';
 import { csrfProtection } from './middleware/csrf';
@@ -162,6 +163,7 @@ app.use('/api/rooms', roomRoutes);
 app.use('/api/cafe-tables', cafeTableRoutes);
 app.use('/api/shifts', shiftRoutes);
 app.use('/api/financial-closings', monthlyClosingsRoutes);
+app.use('/api/super-admin', superAdminRoutes);
 
 // Serve Static Frontend if compiled client/dist exists
 const possibleDistPaths = [
