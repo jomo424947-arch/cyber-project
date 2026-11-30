@@ -144,10 +144,10 @@ export async function deleteDevice(req: Request, res: Response) {
     throw badRequest('Cannot delete or archive device while an active session is in progress. Please end the session first.');
   }
 
-  // 2. Unlink any room pointing to this device
+  // 2. Unlink any room pointing to this device (never delete the room itself)
   await supabase
     .from('rooms')
-    .delete()
+    .update({ device_id: null })
     .eq('device_id', id)
     .eq('tenant_id', req.user!.tenant_id);
 

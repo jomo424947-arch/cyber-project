@@ -8,13 +8,13 @@ import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { useAsync } from '../hooks/useAsync';
 import { usePolling } from '../hooks/usePolling';
-import { useNow } from '../hooks/useNow';
+import { LiveSessionTimer } from '../components/LiveSessionTimer';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
-import { formatElapsed, formatDuration, formatCurrency, formatDateTime } from '../utils/format';
+import { formatDuration, formatCurrency, formatDateTime } from '../utils/format';
 import {
   EndSessionModal,
   EditSessionModal,
@@ -29,7 +29,6 @@ type Tab = 'active' | 'history';
 
 export default function SessionsPage() {
   const [tab, setTab] = useState<Tab>('active');
-  const now = useNow(1000);
   const { toast } = useToast();
   const { t, language, isRtl } = useLanguage();
   const isMobile = useIsMobile();
@@ -169,64 +168,7 @@ export default function SessionsPage() {
                   {
                     key: 'elapsed',
                     header: language === 'ar' ? 'حالة الوقت' : 'Time Status',
-                    render: (s: Session) => {
-                      if (s.is_paused) {
-                        return (
-                          <span style={{ color: 'var(--accent-yellow)', fontWeight: 'bold', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-                            <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>pause</span>
-                            <span>{language === 'ar' ? 'معلّقة' : 'Paused'}</span>
-                          </span>
-                        );
-                      }
-
-                      if (s.session_type === 'fixed' && s.scheduled_end) {
-                        const endTime = new Date(s.scheduled_end).getTime();
-                        const graceMins = s.grace_period_minutes || 0;
-                        const graceTime = endTime + graceMins * 60000;
-                        const isGrace = now >= endTime && now < graceTime;
-                        const isOvertime = now >= graceTime;
-
-                        if (isGrace) {
-                          const remainingGrace = Math.max(0, Math.floor((graceTime - now) / 1000));
-                          const mins = Math.floor(remainingGrace / 60);
-                          const secs = remainingGrace % 60;
-                          return (
-                            <span style={{ color: 'var(--accent-yellow)', fontWeight: 'bold', fontFamily: 'JetBrains Mono, monospace' }}>
-                              {language === 'ar' ? 'فترة سماح' : 'Grace'} {mins}:{secs.toString().padStart(2, '0')}
-                            </span>
-                          );
-                        }
-
-                        if (isOvertime) {
-                          const overtimeElapsed = Math.floor((now - endTime) / 1000);
-                          const hrs = Math.floor(overtimeElapsed / 3600);
-                          const mins = Math.floor((overtimeElapsed % 3600) / 60);
-                          const secs = overtimeElapsed % 60;
-                          return (
-                            <span style={{ color: 'var(--accent-red)', fontWeight: 'bold', fontFamily: 'JetBrains Mono, monospace' }}>
-                              {language === 'ar' ? 'وقت إضافي +' : 'Overtime +'}{hrs > 0 ? hrs + ':' : ''}{mins.toString().padStart(2, '0')}:{secs.toString().padStart(2, '0')}
-                            </span>
-                          );
-                        }
-
-                        const remainingSeconds = Math.max(0, Math.floor((endTime - now) / 1000));
-                        const hrs = Math.floor(remainingSeconds / 3600);
-                        const mins = Math.floor((remainingSeconds % 3600) / 60);
-                        const secs = remainingSeconds % 60;
-                        return (
-                          <span style={{ color: 'var(--accent-cyan)', fontFamily: 'JetBrains Mono, monospace', fontWeight: 600 }}>
-                            {hrs > 0 ? hrs + ':' : ''}{mins.toString().padStart(2, '0')}:{secs.toString().padStart(2, '0')}
-                          </span>
-                        );
-                      }
-
-                      // Open (Pay-As-You-Go) Timer
-                      return (
-                        <span style={{ color: 'var(--accent-green)', fontFamily: 'JetBrains Mono, monospace', fontWeight: 600 }}>
-                          {formatElapsed(s.started_at, now, s.total_paused_minutes)}
-                        </span>
-                      );
-                    },
+                    render: (s: Session) => <LiveSessionTimer session={s} language={language} mode="detailed" />,
                   },
                   {
                     key: 'rate',

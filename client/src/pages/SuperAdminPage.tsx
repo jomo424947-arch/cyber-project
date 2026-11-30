@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import ccmsLogo from '../assets/ccms-logo.png';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 
@@ -549,8 +550,7 @@ export default function SuperAdminPage() {
         <header className="ccms-admin-header">
           <div className="header-brand-side">
             <div className="brand-logo-badge">
-              <span className="material-symbols-outlined brand-icon">sports_esports</span>
-              <span className="ccms-badge-pill">CCMS</span>
+              <img src={ccmsLogo} alt="CCMS Logo" className="brand-logo-img" />
             </div>
             <div className="brand-titles">
               <h1 className="main-brand-title">Italiano <span className="sub-tag">لوحة تحكم المسؤول</span></h1>
@@ -1691,22 +1691,18 @@ export default function SuperAdminPage() {
           width: 46px;
           height: 46px;
           border-radius: 12px;
-          background: rgba(0, 194, 255, 0.1);
-          border: 1px solid rgba(0, 194, 255, 0.3);
+          background: #06080a;
+          border: 1px solid rgba(0, 194, 255, 0.35);
           display: flex;
-          flex-direction: column;
           align-items: center;
           justify-content: center;
-          color: var(--accent-cyan, #00c2ff);
+          overflow: hidden;
+          flex-shrink: 0;
         }
-        .brand-logo-badge .brand-icon {
-          font-size: 20px;
-        }
-        .brand-logo-badge .ccms-badge-pill {
-          font-size: 9px;
-          font-weight: 800;
-          letter-spacing: 0.5px;
-          line-height: 1;
+        .brand-logo-badge .brand-logo-img {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
         }
 
         .brand-titles .main-brand-title {

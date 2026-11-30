@@ -8,25 +8,26 @@ import { EmptyState } from '../components/ui/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
 import { SessionOrdersRow } from '../components/SessionOrdersRow';
 import { EndSessionModal, TransferSessionModal } from '../components/SessionModals';
-import { useNow } from '../hooks/useNow';
+import { LiveSessionTimer } from '../components/LiveSessionTimer';
 import { useAsync } from '../hooks/useAsync';
 import { usePolling } from '../hooks/usePolling';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
+import { useAuth } from '../context/AuthContext';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
-import { formatElapsed, formatCurrency, formatDateTime } from '../utils/format';
+import { formatCurrency, formatDateTime } from '../utils/format';
 import { AddCafeModal } from '../components/AddCafeModal';
 import { StartShiftModal, CloseShiftModal, ExpenseModal, ShiftDetailsModal } from '../components/ShiftModals';
 import type { Session } from '../types';
 
 export default function DashboardPage() {
   const isMobile = useIsMobile();
-  const now = useNow(1000);
   const navigate = useNavigate();
   const { toast } = useToast();
   const { t, language, isRtl } = useLanguage();
+  const { isAdmin } = useAuth();
   const [cafeTarget, setCafeTarget] = useState<Session | null>(null);
   const [endTarget, setEndTarget] = useState<Session | null>(null);
   const [transferTarget, setTransferTarget] = useState<Session | null>(null);
@@ -78,12 +79,12 @@ export default function DashboardPage() {
       dataService.listSessions('active'),
       dataService.listInvoices(),
       dataService.listReservations(),
-      dataService.revenueReport().catch(() => null),
+      isAdmin ? dataService.revenueReport().catch(() => null) : Promise.resolve(null),
       dataService.getActiveShift().catch(() => null),
       dataService.listCafeTables().catch(() => []),
     ]);
     return { devices, sessions, invoices, reservations, revReport, activeShift, cafeTables: cafeTables || [] };
-  }, []);
+  }, [isAdmin]);
 
   // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
   usePolling(refetch, 15000);
@@ -503,27 +504,7 @@ export default function DashboardPage() {
               {
                 key: 'elapsed',
                 header: language === 'ar' ? 'الوقت المنقضي' : 'Elapsed',
-                render: (s) => {
-                  if (s.is_paused) {
-                    return (
-                      <span style={{ color: 'var(--accent-yellow)', fontWeight: 'bold', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-                        <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>pause</span>
-                        <span>{language === 'ar' ? 'معلّقة' : 'Paused'}</span>
-                      </span>
-                    );
-                  }
-                  return (
-                    <span
-                      style={{
-                        fontFamily: 'JetBrains Mono, monospace',
-                        color: 'var(--accent-cyan)',
-                        fontWeight: 600,
-                      }}
-                    >
-                      {formatElapsed(s.started_at, now, s.total_paused_minutes)}
-                    </span>
-                  );
-                },
+                render: (s) => <LiveSessionTimer session={s} language={language} mode="elapsed" />,
               },
               {
                 key: 'rate',

@@ -13,33 +13,26 @@ import axios, { AxiosInstance, InternalAxiosRequestConfig, AxiosError } from 'ax
  *                             and retries the original request once.
  */
 
+function isElectronDesktop(): boolean {
+  return typeof window !== 'undefined' && (!!(window as any).electronAPI || window.location.protocol === 'file:');
+}
+
 function resolveBaseUrl(): string {
   const envUrl = import.meta.env.VITE_API_URL;
   if (typeof window !== 'undefined') {
     const { hostname, port, protocol } = window.location;
 
-    // 1. Check if custom server URL stored in localStorage
-    try {
-      const storedUrl = localStorage.getItem('ccms_server_url');
-      if (storedUrl && storedUrl.trim()) {
-        return storedUrl.trim().replace(/\/+$/, '');
-      }
-    } catch {
-      // Ignore storage error
-    }
-
-    // 2. Desktop Electron application (uses local embedded Express server)
-    const isElectron = !!(window as any).electronAPI || protocol === 'file:';
-    if (isElectron) {
+    // 1. Desktop Electron application (always uses local embedded Express server)
+    if (isElectronDesktop()) {
       return 'http://localhost:5000';
     }
 
-    // 3. If explicit backend URL is provided via Vite env (e.g. Railway URL)
+    // 2. If explicit backend URL is provided via Vite env (e.g. Railway URL)
     if (envUrl && envUrl.trim() && !envUrl.includes('localhost')) {
       return envUrl.trim().replace(/\/+$/, '');
     }
 
-    // 4. If running in browser or mobile on a remote host / LAN IP without explicit env
+    // 3. If running in browser or mobile on a remote host / LAN IP without explicit env
     if (hostname && hostname !== 'localhost' && hostname !== '127.0.0.1') {
       // If served directly or via Vercel proxy rewrite, relative '' works seamlessly
       if (port === '5000' || !port || port === '80' || port === '443') {
@@ -57,7 +50,7 @@ export const http: AxiosInstance = axios.create({
   baseURL,
   headers: { 'Content-Type': 'application/json' },
   withCredentials: true, // Send cookies on every request
-  timeout: 8000, // Fail fast when backend is unreachable
+  timeout: 15000, // Balanced timeout for standard API requests
 });
 
 // ─── CSRF & Auth Token Storage ─────────────────────────────────────────────
@@ -82,15 +75,24 @@ function getCookie(name: string): string | null {
 }
 
 export function getStoredAuthToken(): string | null {
-  return authTokenInMemory || (typeof localStorage !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : null);
+  if (authTokenInMemory) return authTokenInMemory;
+  // Persist to localStorage ONLY in Electron file:// mode where SameSite cookies are unavailable;
+  // Web browsers rely on HttpOnly cookies + in-memory access token only (XSS protection).
+  if (isElectronDesktop() && typeof localStorage !== 'undefined') {
+    return localStorage.getItem(AUTH_TOKEN_KEY);
+  }
+  return null;
 }
 
 export function setStoredAuthToken(token: string | null) {
   authTokenInMemory = token || '';
   try {
     if (typeof localStorage !== 'undefined') {
-      if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
-      else localStorage.removeItem(AUTH_TOKEN_KEY);
+      if (isElectronDesktop() && token) {
+        localStorage.setItem(AUTH_TOKEN_KEY, token);
+      } else {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+      }
     }
   } catch {
     // Ignore storage errors in restricted contexts
@@ -98,15 +100,22 @@ export function setStoredAuthToken(token: string | null) {
 }
 
 export function getStoredRefreshToken(): string | null {
-  return refreshTokenInMemory || (typeof localStorage !== 'undefined' ? localStorage.getItem(REFRESH_TOKEN_KEY) : null);
+  if (refreshTokenInMemory) return refreshTokenInMemory;
+  if (isElectronDesktop() && typeof localStorage !== 'undefined') {
+    return localStorage.getItem(REFRESH_TOKEN_KEY);
+  }
+  return null;
 }
 
 export function setStoredRefreshToken(token: string | null) {
   refreshTokenInMemory = token || '';
   try {
     if (typeof localStorage !== 'undefined') {
-      if (token) localStorage.setItem(REFRESH_TOKEN_KEY, token);
-      else localStorage.removeItem(REFRESH_TOKEN_KEY);
+      if (isElectronDesktop() && token) {
+        localStorage.setItem(REFRESH_TOKEN_KEY, token);
+      } else {
+        localStorage.removeItem(REFRESH_TOKEN_KEY);
+      }
     }
   } catch {
     // Ignore storage errors in restricted contexts

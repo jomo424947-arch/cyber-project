@@ -26,8 +26,17 @@ export function setSuppressSave(value: boolean): void {
   _suppressSave = value;
 }
 
-/** Resolve the data directory.  On Windows → %APPDATA%/ccms */
+/** Resolve the data directory.  On Windows → %APPDATA%/ccms (isolated temp dir during tests). */
 function getDataDir(): string {
+  if (process.env.CCMS_DB_DIR) {
+    if (!fs.existsSync(process.env.CCMS_DB_DIR)) fs.mkdirSync(process.env.CCMS_DB_DIR, { recursive: true });
+    return process.env.CCMS_DB_DIR;
+  }
+  if (process.env.VITEST === 'true' || process.env.NODE_ENV === 'test') {
+    const testDir = path.join(os.tmpdir(), 'ccms-vitest', `pid-${process.pid}`);
+    if (!fs.existsSync(testDir)) fs.mkdirSync(testDir, { recursive: true });
+    return testDir;
+  }
   const base =
     process.env.APPDATA ||
     (process.platform === 'win32'
@@ -55,6 +64,7 @@ CREATE TABLE IF NOT EXISTS tenant_config (
   status TEXT NOT NULL DEFAULT 'active',
   plan TEXT NOT NULL DEFAULT 'monthly_full',
   expires_at TEXT,
+  sync_token TEXT,
   activated_at TEXT,
   last_checked_at TEXT
 );
@@ -582,7 +592,7 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): void {
         const endMs = new Date(endedAt).getTime();
         const rawMins = Math.max(1, Math.round((endMs - startMs) / 60000));
         const durationMinutes = Math.min(1440, isNaN(rawMins) ? 60 : rawMins);
-        
+
         const totalCost = invAmount !== null ? invAmount : Math.round((durationMinutes / 60) * rate * 100) / 100;
 
         db.run(`
@@ -777,7 +787,7 @@ export async function initDatabase(): Promise<SqlJsDatabase> {
         try {
           fs.copyFileSync(dbPath, quarantinePath);
           console.log(`[database] Preserved original malformed database at: ${quarantinePath}`);
-        } catch {}
+        } catch { }
         // Write the clean salvaged database to disk immediately
         saveDatabaseSync();
         console.log('✓ Successfully saved salvaged database to disk!');
@@ -791,7 +801,7 @@ export async function initDatabase(): Promise<SqlJsDatabase> {
         try {
           fs.renameSync(dbPath, quarantinePath);
           console.warn(`[database] Unrecoverable database quarantined to: ${quarantinePath}`);
-        } catch {}
+        } catch { }
       }
       console.log('[database] Initializing fresh SQLite database...');
       _db = new SQL.Database();
@@ -805,7 +815,7 @@ export async function initDatabase(): Promise<SqlJsDatabase> {
   // Turn foreign keys OFF during schema setup and migrations
   try {
     _db.run('PRAGMA foreign_keys = OFF;');
-  } catch {}
+  } catch { }
 
   // Create all tables safely statement-by-statement
   executeSchemaSafe(_db, SCHEMA);
@@ -836,6 +846,9 @@ export async function initDatabase(): Promise<SqlJsDatabase> {
       }
       if (!tcCols.includes('expires_at')) {
         _db.run("ALTER TABLE tenant_config ADD COLUMN expires_at TEXT;");
+      }
+      if (!tcCols.includes('sync_token')) {
+        _db.run("ALTER TABLE tenant_config ADD COLUMN sync_token TEXT;");
       }
     } catch (e: any) {
       console.warn('[database] tenant_config column migration check:', e.message);
@@ -1003,11 +1016,11 @@ export async function initDatabase(): Promise<SqlJsDatabase> {
     // Auto-sync table name and backing device name to table_number safely
     try {
       _db.run(`UPDATE cafe_tables SET name = table_number WHERE table_number IS NOT NULL AND name != table_number;`);
-    } catch {}
+    } catch { }
     try {
       _db.run(`UPDATE devices SET name = (SELECT ct.table_number FROM cafe_tables ct WHERE ct.device_id = devices.id)
         WHERE type = 'table' AND id IN (SELECT device_id FROM cafe_tables WHERE device_id IS NOT NULL);`);
-    } catch {}
+    } catch { }
   } catch (tErr: any) {
     console.error('[database] Cafe tables table creation/migration failed:', tErr.message);
   }
@@ -1152,8 +1165,8 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
     }
     try {
       _db.run('CREATE INDEX IF NOT EXISTS idx_standalone_orders_shift ON standalone_orders(shift_id);');
-    } catch {}
-    
+    } catch { }
+
     // Auto-migration for sync_state table
     executeSchemaSafe(_db, `
       CREATE TABLE IF NOT EXISTS sync_state (
@@ -1325,6 +1338,7 @@ export interface TenantConfig {
   status: string;
   plan?: string;
   expires_at?: string | null;
+  sync_token?: string | null;
   activated_at: string | null;
   last_checked_at: string | null;
 }
@@ -1336,6 +1350,7 @@ export interface TenantConfigInput {
   status?: string;
   plan?: string;
   expires_at?: string | null;
+  sync_token?: string | null;
 }
 
 /**
@@ -1421,12 +1436,16 @@ export function setActiveTenantConfig(config: TenantConfigInput, database?: SqlJ
   const status = config.status || 'active';
   const plan = config.plan || 'monthly_full';
   const expiresAt = config.expires_at || null;
+  const existing = getActiveTenantConfig(db);
+  const syncToken = config.sync_token !== undefined
+    ? config.sync_token
+    : (existing?.tenant_id === config.tenant_id ? (existing.sync_token || null) : null);
 
   db.run('DELETE FROM tenant_config');
   db.run(
-    `INSERT INTO tenant_config (tenant_id, tenant_name, owner_email, status, plan, expires_at, activated_at, last_checked_at)
-     VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
-    [config.tenant_id, config.tenant_name, config.owner_email, status, plan, expiresAt]
+    `INSERT INTO tenant_config (tenant_id, tenant_name, owner_email, status, plan, expires_at, sync_token, activated_at, last_checked_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+    [config.tenant_id, config.tenant_name, config.owner_email, status, plan, expiresAt, syncToken]
   );
   saveDatabase();
 }

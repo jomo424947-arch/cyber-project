@@ -19,7 +19,13 @@ export async function listProducts(req: Request, res: Response) {
     }
     throw error;
   }
-  res.json({ data: data ?? [] });
+  const products = data ?? [];
+  if (req.user?.role !== 'admin') {
+    const sanitized = products.map(({ cost_price: _costPrice, ...rest }: any) => rest);
+    res.json({ data: sanitized });
+    return;
+  }
+  res.json({ data: products });
 }
 
 /** POST /api/products — add a new café product. */

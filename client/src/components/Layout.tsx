@@ -48,7 +48,9 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
 
   useEffect(() => {
     let mounted = true;
+    const shouldManageShift = currentShift === undefined;
     const fetchShift = () => {
+      if (!shouldManageShift) return;
       dataService.getActiveShift()
         .then((s) => {
           if (mounted) setActiveShift(s);
@@ -56,13 +58,15 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
         .catch(() => { });
     };
 
+    const handleFocus = () => {
+      fetchShift();
+      refreshActivationStatus();
+    };
+
     fetchShift();
     refreshActivationStatus();
     window.addEventListener('shift-changed', fetchShift);
-    window.addEventListener('focus', () => {
-      fetchShift();
-      refreshActivationStatus();
-    });
+    window.addEventListener('focus', handleFocus);
 
     const interval = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
@@ -73,9 +77,10 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
     return () => {
       mounted = false;
       window.removeEventListener('shift-changed', fetchShift);
+      window.removeEventListener('focus', handleFocus);
       clearInterval(interval);
     };
-  }, [refreshActivationStatus]);
+  }, [refreshActivationStatus, currentShift]);
 
   const handleLogout = async () => {
     setShowMoreMenu(false);
@@ -307,14 +312,17 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
               >
                 <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>notifications</span>
               </button>
-              <button
-                onClick={() => navigate('/settings')}
-                style={{ color: 'var(--text-secondary)', padding: '8px', display: 'flex', transition: 'color 0.2s' }}
-                onMouseEnter={(e) => e.currentTarget.style.color = 'var(--accent-cyan)'}
-                onMouseLeave={(e) => e.currentTarget.style.color = 'var(--text-secondary)'}
-              >
-                <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>settings</span>
-              </button>
+              {isAdmin && (
+                <button
+                  onClick={() => navigate('/settings')}
+                  style={{ color: 'var(--text-secondary)', padding: '8px', display: 'flex', transition: 'color 0.2s' }}
+                  onMouseEnter={(e) => e.currentTarget.style.color = 'var(--accent-cyan)'}
+                  onMouseLeave={(e) => e.currentTarget.style.color = 'var(--text-secondary)'}
+                  title={t('settings')}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>settings</span>
+                </button>
+              )}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
@@ -338,7 +346,7 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
                     letterSpacing: '0.05em',
                   }}
                 >
-                  {user?.full_name ? user.full_name : 'Admin'}
+                  {user?.full_name || (isAdmin ? 'Admin' : 'Staff')}
                 </p>
               </div>
             </div>
@@ -792,6 +800,27 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
                     {language === 'ar' ? 'العمليات والخدمات' : 'Operations & Services'}
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                    <NavLink
+                      to="/cafe-tables"
+                      onClick={() => setShowMoreMenu(false)}
+                      style={({ isActive }) => ({
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '12px',
+                        padding: '10px 14px',
+                        borderRadius: '8px',
+                        color: isActive ? 'var(--accent-cyan)' : 'var(--text-primary)',
+                        background: isActive ? 'var(--accent-cyan-dim)' : 'transparent',
+                        textDecoration: 'none',
+                        fontSize: '13px',
+                        fontWeight: 500,
+                        minHeight: '42px',
+                      })}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--accent-yellow)' }}>table_restaurant</span>
+                      <span>{language === 'ar' ? 'طاولات الكافيه' : 'Café Tables'}</span>
+                    </NavLink>
+
                     <NavLink
                       to="/products"
                       onClick={() => setShowMoreMenu(false)}

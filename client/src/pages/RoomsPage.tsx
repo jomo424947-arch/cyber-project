@@ -10,11 +10,10 @@ import { AddCafeModal } from '../components/AddCafeModal';
 import { useAsync } from '../hooks/useAsync';
 import { usePolling } from '../hooks/usePolling';
 import { useIsMobile } from '../hooks/useIsMobile';
-import { useNow } from '../hooks/useNow';
+import { LiveSessionTimer } from '../components/LiveSessionTimer';
 import { useToast } from '../context/ToastContext';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
-import { formatElapsed } from '../utils/format';
 import {
   StartSessionModal,
   EndSessionModal,
@@ -39,7 +38,6 @@ type PlayMode = 'single' | 'multiplayer';
 
 export default function RoomsPage() {
   const isMobile = useIsMobile();
-  const now = useNow(1000);
   const { toast } = useToast();
   const { t, language, isRtl } = useLanguage();
   const { isAdmin } = useAuth();
@@ -301,13 +299,13 @@ export default function RoomsPage() {
 
             const hourlyRate = (isActive && session)
               ? (session.hourly_rate_override !== null && session.hourly_rate_override !== undefined
-                  ? Number(session.hourly_rate_override)
-                  : (currentPlayMode === 'multiplayer'
-                      ? Number(device?.hourly_rate_multi || device?.hourly_rate || 30)
-                      : Number(device?.hourly_rate || 20)))
-              : (currentPlayMode === 'multiplayer'
+                ? Number(session.hourly_rate_override)
+                : (currentPlayMode === 'multiplayer'
                   ? Number(device?.hourly_rate_multi || device?.hourly_rate || 30)
-                  : Number(device?.hourly_rate || 20));
+                  : Number(device?.hourly_rate || 20)))
+              : (currentPlayMode === 'multiplayer'
+                ? Number(device?.hourly_rate_multi || device?.hourly_rate || 30)
+                : Number(device?.hourly_rate || 20));
 
             return (
               <div
@@ -666,23 +664,7 @@ export default function RoomsPage() {
                               color: '#FFFFFF',
                             }}
                           >
-                            {session.is_paused ? (
-                              <span style={{ color: 'var(--accent-yellow)', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-                                <span className="material-symbols-outlined" style={{ fontSize: '13px' }}>pause</span>
-                                <span>{language === 'ar' ? 'معلّقة' : 'Paused'}</span>
-                              </span>
-                            ) : session.session_type === 'fixed' && session.scheduled_end ? (
-                              (() => {
-                                const endTime = new Date(session.scheduled_end).getTime();
-                                const remaining = Math.max(0, Math.floor((endTime - now) / 1000));
-                                const hrs = Math.floor(remaining / 3600);
-                                const mins = Math.floor((remaining % 3600) / 60);
-                                const secs = remaining % 60;
-                                return `${hrs.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-                              })()
-                            ) : (
-                              formatElapsed(session.started_at, now, session.total_paused_minutes)
-                            )}
+                            <LiveSessionTimer session={session} language={language} mode="room-countdown" />
                           </span>
                         </div>
                       </div>

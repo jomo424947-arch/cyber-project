@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState } from 'react';
+import defaultCcmsLogo from '../assets/ccms-logo.png';
 
 interface SystemSettingsContextType {
   systemName: string;
@@ -18,7 +19,7 @@ const STORAGE_WALLET_PHONE_KEY = 'ccms_wallet_phone';
 const STORAGE_BANK_DETAILS_KEY = 'ccms_bank_details';
 
 const DEFAULT_SYSTEM_NAME = 'CCMS';
-const DEFAULT_SYSTEM_LOGO = './logo.png';
+export const DEFAULT_SYSTEM_LOGO = defaultCcmsLogo;
 
 const SystemSettingsContext = createContext<SystemSettingsContextType | undefined>(undefined);
 
@@ -28,7 +29,11 @@ export const SystemSettingsProvider: React.FC<{ children: React.ReactNode }> = (
   });
 
   const [systemLogoUrl, setSystemLogoUrl] = useState<string>(() => {
-    return localStorage.getItem(STORAGE_LOGO_KEY) || DEFAULT_SYSTEM_LOGO;
+    const saved = localStorage.getItem(STORAGE_LOGO_KEY);
+    if (!saved || saved === './logo.png' || saved === '/logo.png') {
+      return DEFAULT_SYSTEM_LOGO;
+    }
+    return saved;
   });
 
   const [walletQrUrl, setWalletQrUrl] = useState<string>(() => {
@@ -72,13 +77,19 @@ export const SystemSettingsProvider: React.FC<{ children: React.ReactNode }> = (
   const updateSystemSettings = (name: string, logoUrl: string) => {
     const trimmedName = name.trim();
     const trimmedLogo = logoUrl.trim();
-    
+    const isDefaultLogo = trimmedLogo === DEFAULT_SYSTEM_LOGO || trimmedLogo === './logo.png' || trimmedLogo === '/logo.png';
+    const nextLogo = isDefaultLogo ? DEFAULT_SYSTEM_LOGO : trimmedLogo;
+
     setSystemName(trimmedName);
-    setSystemLogoUrl(trimmedLogo);
+    setSystemLogoUrl(nextLogo);
     setHasConfiguredSettings(true);
 
     localStorage.setItem(STORAGE_NAME_KEY, trimmedName);
-    localStorage.setItem(STORAGE_LOGO_KEY, trimmedLogo);
+    if (isDefaultLogo) {
+      localStorage.removeItem(STORAGE_LOGO_KEY);
+    } else {
+      localStorage.setItem(STORAGE_LOGO_KEY, nextLogo);
+    }
   };
 
   const updatePaymentSettings = (qrUrl: string, phone: string, bank: string) => {

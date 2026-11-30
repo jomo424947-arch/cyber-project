@@ -28,7 +28,7 @@ export default function DevicesPage() {
   const { t, language } = useLanguage();
   const { isAdmin } = useAuth();
 
-  const { data, loading, refetch } = useAsync(async () => {
+  const { data, loading, error, refetch } = useAsync(async () => {
     const [devices, sessions, rooms, tables] = await Promise.all([
       dataService.listDevices(),
       dataService.listSessions('active'),
@@ -135,6 +135,18 @@ export default function DevicesPage() {
       setDeletingLoading(false);
     }
   };
+
+  if (!data && error) {
+    return (
+      <Layout title={t('devices')} subtitle={language === 'ar' ? 'تعذر تحميل الأجهزة' : 'Failed to load devices'}>
+        <div className="ccms-card" style={{ padding: '40px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '16px' }}>
+          <span className="material-symbols-outlined" style={{ fontSize: '40px', color: 'var(--accent-red)' }}>error_outline</span>
+          <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '14px' }}>{error}</p>
+          <Button onClick={refetch}>{language === 'ar' ? 'إعادة المحاولة' : 'Retry'}</Button>
+        </div>
+      </Layout>
+    );
+  }
 
   if (loading || !data) {
     return (

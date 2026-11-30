@@ -13,6 +13,7 @@ import { verifyJWT, requireRole } from '../middleware/auth';
 const router = Router();
 
 router.use(verifyJWT);
+router.use(requireRole('admin'));
 
 // List of available financial months & status
 router.get('/', asyncHandler(listMonths));

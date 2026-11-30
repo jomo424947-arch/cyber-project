@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useLanguage } from '../context/LanguageContext';
+import ccmsLogo from '../assets/ccms-logo.png';
 import './LandingPage.css';
 
 /**
@@ -186,7 +187,7 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
             className="lp-brand"
             onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
           >
-            <img src="./logo.png" alt={brandName} className="lp-brand-logo" />
+            <img src={ccmsLogo} alt={brandName} className="lp-brand-logo" />
             <span className="lp-brand-name">
               {brandName === 'CCMS' ? (
                 <>
@@ -683,7 +684,7 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
           <div className="lp-footer-grid">
             <div>
               <div className="lp-brand" style={{ marginBottom: '14px' }}>
-                <img src="./logo.png" alt={brandName} className="lp-brand-logo" />
+                <img src={ccmsLogo} alt={brandName} className="lp-brand-logo" />
                 <span className="lp-brand-name">
                   CC<span className="lp-brand-accent">MS</span>
                 </span>

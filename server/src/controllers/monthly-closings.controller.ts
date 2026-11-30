@@ -1,15 +1,11 @@
 import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
-import { toZonedTime, format } from 'date-fns-tz';
+import { toZonedTime, fromZonedTime } from 'date-fns-tz';
 import {
-  startOfMonth,
-  endOfMonth,
   subMonths,
-  eachDayOfInterval,
-  isSameDay,
   getDaysInMonth,
 } from 'date-fns';
-import { badRequest, notFound } from '../lib/errors';
+import { ApiError, badRequest, notFound } from '../lib/errors';
 import crypto from 'crypto';
 
 function parseDateUtc(val: any): Date {
@@ -23,15 +19,13 @@ function parseDateUtc(val: any): Date {
 }
 
 /**
- * Helper to compute month boundaries in the local reporting timezone.
+ * Helper to compute exact UTC instants for month boundaries in the local reporting timezone
+ * (e.g. Africa/Cairo midnight-to-midnight instead of raw UTC midnight).
  */
-function getMonthBoundaries(year: number, month: number, tz: string) {
-  // Construct UTC date for 1st of month at midnight UTC
+export function getMonthBoundaries(year: number, month: number, tz: string) {
   const padMonth = String(month).padStart(2, '0');
-  const startIso = `${year}-${padMonth}-01T00:00:00.000Z`;
-  const startDate = new Date(startIso);
+  const startDate = fromZonedTime(`${year}-${padMonth}-01 00:00:00.000`, tz);
 
-  // Next month boundary
   let nextYear = year;
   let nextMonth = month + 1;
   if (nextMonth > 12) {
@@ -39,10 +33,53 @@ function getMonthBoundaries(year: number, month: number, tz: string) {
     nextYear += 1;
   }
   const padNextMonth = String(nextMonth).padStart(2, '0');
-  const endIso = `${nextYear}-${padNextMonth}-01T00:00:00.000Z`;
-  const endDate = new Date(endIso);
+  const endDate = fromZonedTime(`${nextYear}-${padNextMonth}-01 00:00:00.000`, tz);
 
-  return { startIso, endIso, startDate, endDate };
+  return {
+    startIso: startDate.toISOString(),
+    endIso: endDate.toISOString(),
+    startDate,
+    endDate,
+  };
+}
+
+/**
+ * Guard: rejects financial mutations targeting a year/month that has already been closed
+ * in `monthly_closings` for this tenant (evaluated in REPORT_TIMEZONE).
+ */
+export async function assertPeriodNotClosed(tenantId: string, date: Date | string): Promise<void> {
+  if (!tenantId) return;
+  const tz = process.env.REPORT_TIMEZONE || 'Africa/Cairo';
+  const d = date instanceof Date ? date : parseDateUtc(date);
+  if (Number.isNaN(d.getTime())) return;
+
+  const zoned = toZonedTime(d, tz);
+  const year = zoned.getFullYear();
+  const month = zoned.getMonth() + 1;
+
+  try {
+    const queryBuilder = supabase.from('monthly_closings');
+    if (!queryBuilder || typeof queryBuilder.select !== 'function') return;
+
+    const { data, error } = await queryBuilder
+      .select('status')
+      .eq('tenant_id', tenantId)
+      .eq('year', year)
+      .eq('month', month)
+      .maybeSingle();
+
+    if (error) {
+      return;
+    }
+    if (data?.status === 'closed') {
+      throw badRequest(
+        `Financial period ${year}-${String(month).padStart(2, '0')} is closed. Reopen it before adding or modifying transactions in this month.`,
+        'MONTH_CLOSED'
+      );
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+  }
 }
 
 /**
@@ -131,7 +168,7 @@ export async function getMonthDetails(req: Request, res: Response) {
   }
 
   const tz = process.env.REPORT_TIMEZONE || 'Africa/Cairo';
-  const { startIso, endIso, startDate } = getMonthBoundaries(year, month, tz);
+  const { startIso, endIso, endDate } = getMonthBoundaries(year, month, tz);
 
   // Fetch closing record if it exists
   const { data: closingRecord } = await supabase
@@ -166,9 +203,9 @@ export async function getMonthDetails(req: Request, res: Response) {
   const [sessionOrdersRes, standaloneOrdersRes, expensesRes, shiftsRes] = await Promise.all([
     sessionIds.length > 0
       ? supabase
-          .from('session_orders')
-          .select('id, session_id, total_price, created_at')
-          .in('session_id', sessionIds)
+        .from('session_orders')
+        .select('id, session_id, total_price, created_at')
+        .in('session_id', sessionIds)
       : Promise.resolve({ data: [], error: null }),
     supabase
       .from('standalone_orders')
@@ -266,15 +303,18 @@ export async function getMonthDetails(req: Request, res: Response) {
     }
   }
 
-  // Daily Ledger Breakdown (day 1 to last day of month)
+  // Daily Ledger Breakdown (day 1 to last day of month in reporting timezone)
   const daysCount = getDaysInMonth(new Date(year, month - 1, 1));
   const dailyLedger = [];
+  const padM = String(month).padStart(2, '0');
 
   for (let d = 1; d <= daysCount; d++) {
-    const dayDate = new Date(Date.UTC(year, month - 1, d, 0, 0, 0));
-    const nextDayDate = new Date(Date.UTC(year, month - 1, d + 1, 0, 0, 0));
-    const dayStartIso = dayDate.toISOString();
-    const dayEndIso = nextDayDate.toISOString();
+    const padD = String(d).padStart(2, '0');
+    const dayDate = fromZonedTime(`${year}-${padM}-${padD} 00:00:00.000`, tz);
+    const nextDayDate =
+      d < daysCount
+        ? fromZonedTime(`${year}-${padM}-${String(d + 1).padStart(2, '0')} 00:00:00.000`, tz)
+        : endDate;
 
     // Day invoices
     const dayInvoices = invoices.filter((inv: any) => {
@@ -431,15 +471,14 @@ export async function closeMonth(req: Request, res: Response) {
   const tz = process.env.REPORT_TIMEZONE || 'Africa/Cairo';
   const { startIso, endIso } = getMonthBoundaries(year, month, tz);
 
-  // Calculate snapshot of financials
+  // Calculate snapshot of financials (consistent with getMonthDetails)
   const [invoicesRes, standaloneRes, expensesRes, shiftsRes] = await Promise.all([
     supabase
       .from('invoices')
-      .select('amount, session_id')
+      .select('amount, session_id, paid_at, issued_at')
       .eq('tenant_id', tenantId)
       .eq('paid', true)
-      .gte('paid_at', startIso)
-      .lt('paid_at', endIso),
+      .or(`paid_at.gte.${startIso},issued_at.gte.${startIso}`),
     supabase
       .from('standalone_orders')
       .select('total_price')
@@ -460,14 +499,49 @@ export async function closeMonth(req: Request, res: Response) {
       .lt('started_at', endIso),
   ]);
 
-  const invoices = invoicesRes.data || [];
+  const startMs = new Date(startIso);
+  const endMs = new Date(endIso);
+  const invoices = (invoicesRes.data || []).filter((inv: any) => {
+    const pDate = parseDateUtc(inv.paid_at || inv.issued_at);
+    return pDate >= startMs && pDate < endMs;
+  });
   const standaloneOrders = standaloneRes.data || [];
   const expenses = expensesRes.data || [];
   const shifts = shiftsRes.data || [];
 
-  const invoiceRev = invoices.reduce((s: number, i: any) => s + Number(i.amount || 0), 0);
+  // Split device revenue vs café revenue accurately using session_orders
+  const sessionIds = invoices.map((inv: any) => inv.session_id).filter(Boolean);
+  const sessionOrdersRes = sessionIds.length > 0
+    ? await supabase
+      .from('session_orders')
+      .select('session_id, total_price')
+      .in('session_id', sessionIds)
+    : { data: [], error: null };
+
+  const sessionOrdersMap = new Map<string, number>();
+  for (const ord of sessionOrdersRes.data || []) {
+    if (ord.session_id) {
+      sessionOrdersMap.set(
+        ord.session_id,
+        (sessionOrdersMap.get(ord.session_id) ?? 0) + Number(ord.total_price || 0)
+      );
+    }
+  }
+
+  let deviceRevRaw = 0;
+  let sessionCafeRevRaw = 0;
+  for (const inv of invoices) {
+    const cafeTotalForSession = sessionOrdersMap.get(inv.session_id) ?? 0;
+    const totalInvoiceAmount = Number(inv.amount || 0);
+    const cafePortion = Math.min(totalInvoiceAmount, cafeTotalForSession);
+    deviceRevRaw += Math.max(0, totalInvoiceAmount - cafePortion);
+    sessionCafeRevRaw += cafePortion;
+  }
+
   const standaloneRev = standaloneOrders.reduce((s: number, o: any) => s + Number(o.total_price || 0), 0);
-  const totalRev = Number((invoiceRev + standaloneRev).toFixed(2));
+  const deviceRev = Number(deviceRevRaw.toFixed(2));
+  const cafeRev = Number((sessionCafeRevRaw + standaloneRev).toFixed(2));
+  const totalRev = Number((deviceRev + cafeRev).toFixed(2));
   const totalExp = Number(expenses.reduce((s: number, e: any) => s + Number(e.amount || 0), 0).toFixed(2));
   const netProf = Number((totalRev - totalExp).toFixed(2));
 
@@ -497,6 +571,8 @@ export async function closeMonth(req: Request, res: Response) {
       .update({
         status: 'closed',
         total_revenue: totalRev,
+        device_revenue: deviceRev,
+        cafe_revenue: cafeRev,
         total_expenses: totalExp,
         net_profit: netProf,
         shifts_count: shifts.length,
@@ -520,8 +596,8 @@ export async function closeMonth(req: Request, res: Response) {
         month,
         status: 'closed',
         total_revenue: totalRev,
-        device_revenue: invoiceRev,
-        cafe_revenue: standaloneRev,
+        device_revenue: deviceRev,
+        cafe_revenue: cafeRev,
         total_expenses: totalExp,
         net_profit: netProf,
         shifts_count: shifts.length,

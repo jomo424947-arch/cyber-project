@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Layout } from '../components/Layout';
 import { LoadingSpinner } from '../components/ui/LoadingSpinner';
+import { Button } from '../components/ui/Button';
 import { Select } from '../components/ui/Select';
 import { Table } from '../components/ui/Table';
 import { StatCard } from '../components/StatCard';
@@ -17,13 +18,25 @@ import type { RevenueReport, UsageReport, LeaderboardEntry } from '../types';
 
 export default function ReportsPage() {
   const { t, language } = useLanguage();
-  const { data, loading } = useAsync(async () => {
+  const { data, loading, error, refetch } = useAsync(async () => {
     const [revenue, usage] = await Promise.all([
       dataService.revenueReport(),
       dataService.usageReport(),
     ]);
     return { revenue, usage } as { revenue: RevenueReport; usage: UsageReport };
   }, []);
+
+  if (!data && error) {
+    return (
+      <Layout title={t('reports')} subtitle={language === 'ar' ? 'تعذر تحميل التقارير' : 'Failed to load reports'}>
+        <div className="ccms-card" style={{ padding: '40px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '16px' }}>
+          <span className="material-symbols-outlined" style={{ fontSize: '40px', color: 'var(--accent-red)' }}>error_outline</span>
+          <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '14px' }}>{error}</p>
+          <Button onClick={refetch}>{language === 'ar' ? 'إعادة المحاولة' : 'Retry'}</Button>
+        </div>
+      </Layout>
+    );
+  }
 
   if (loading || !data) {
     return (
@@ -206,8 +219,8 @@ function LeaderboardWidget() {
           </p>
         </div>
         <div style={{ minWidth: '180px' }}>
-          <Select 
-            value={month} 
+          <Select
+            value={month}
             onChange={(e) => setMonth(e.target.value)}
           >
             {monthOptions.map((opt) => (
@@ -233,15 +246,15 @@ function LeaderboardWidget() {
               header: language === 'ar' ? 'الترتيب' : 'Rank',
               width: '80px',
               render: (_, index) => (
-                <strong 
-                  style={{ 
-                    color: index === 0 
-                      ? 'var(--accent-yellow)' 
-                      : index === 1 
-                        ? 'var(--text-secondary)' 
-                        : index === 2 
-                          ? '#cd7f32' 
-                          : 'var(--text-muted)' 
+                <strong
+                  style={{
+                    color: index === 0
+                      ? 'var(--accent-yellow)'
+                      : index === 1
+                        ? 'var(--text-secondary)'
+                        : index === 2
+                          ? '#cd7f32'
+                          : 'var(--text-muted)'
                   }}
                 >
                   #{index + 1}
@@ -252,8 +265,8 @@ function LeaderboardWidget() {
               key: 'username',
               header: language === 'ar' ? 'اسم المستخدم' : 'Username',
               render: (row) => (
-                <Link 
-                  to={`/customers/${row.customer_id}`} 
+                <Link
+                  to={`/customers/${row.customer_id}`}
                   style={{ color: 'var(--accent-cyan)', textDecoration: 'none', fontWeight: 600 }}
                 >
                   @{row.username}

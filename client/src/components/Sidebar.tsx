@@ -86,8 +86,9 @@ export function Sidebar() {
                 height: '40px',
                 borderRadius: '8px',
                 objectFit: 'contain',
-                background: 'rgba(0, 194, 255, 0.1)',
+                background: '#06080a',
                 border: '1px solid rgba(0, 194, 255, 0.3)',
+                overflow: 'hidden',
               }}
             />
           ) : null}

@@ -33,16 +33,36 @@ import monthlyClosingsRoutes from './routes/monthly-closings.routes';
 import { errorHandler, notFoundHandler } from './middleware/error';
 import { supabase } from './lib/supabase';
 import { csrfProtection } from './middleware/csrf';
+import { cloudSupabase } from './lib/cloud-supabase';
 import { initDatabase, startAutoSave } from './lib/database';
-import { hashPassword } from './lib/local-auth';
 import { startSyncEngine } from './lib/sync-engine';
 import { licenseCheck } from './middleware/license';
 
 const app = express();
 app.set('trust proxy', 1);
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT) || 5000;
+const isOfflineMode = process.env.OFFLINE_MODE === 'true' || !cloudSupabase;
+const HOST = process.env.HOST || (isOfflineMode ? '127.0.0.1' : '0.0.0.0');
 const origin = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
-const allowedOrigins = [origin, 'http://localhost:5173', 'http://localhost:3000', 'http://localhost:5000', 'file://', 'null'];
+const extraOrigins = (process.env.EXTRA_ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const allowedOrigins = new Set([
+  origin,
+  'https://www.ccms-cafe.online',
+  'https://ccms-cafe.online',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:3000',
+  'http://localhost:5000',
+  'http://127.0.0.1:5000',
+  'capacitor://localhost',
+  'https://localhost',
+  'file://',
+  'null',
+  ...extraOrigins,
+]);
 
 // General API Rate Limiting to prevent DOS/brute-force
 const apiLimiter = rateLimit({
@@ -91,8 +111,24 @@ app.use(helmet({
 }));
 app.use(cors({
   origin: (requestOrigin, callback) => {
-    // Dynamically allow requests from any client IP (mobile, tablet, desktop, electron, LAN, remote VPS)
-    callback(null, true);
+    // Allow non-browser / same-origin / Electron file:// requests with no Origin header
+    if (!requestOrigin) {
+      callback(null, true);
+      return;
+    }
+    if (allowedOrigins.has(requestOrigin)) {
+      callback(null, true);
+      return;
+    }
+    // In offline desktop/LAN mode, also permit local private network origins
+    if (
+      isOfflineMode &&
+      /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/i.test(requestOrigin)
+    ) {
+      callback(null, true);
+      return;
+    }
+    callback(new Error(`CORS origin not allowed: ${requestOrigin}`));
   },
   credentials: true,
 }));
@@ -149,13 +185,15 @@ app.use(notFoundHandler);
 app.use(errorHandler);
 
 async function startServer() {
-  // Initialize offline SQLite DB
-  await initDatabase();
-  startAutoSave(5000); // Save to disk every 5 seconds
-  startSyncEngine(60000); // Run background Sync Engine every 60 seconds (1 minute)
+  // Only initialize local SQLite + background sync engine in Offline / Desktop mode
+  if (isOfflineMode) {
+    await initDatabase();
+    startAutoSave(5000); // Save to disk every 5 seconds
+    startSyncEngine(60000); // Run background Sync Engine every 60 seconds (1 minute)
+  }
 
-  const server = app.listen(PORT, () => {
-    console.log(`\n  ⬡ CCMS Offline API running → http://localhost:${PORT}`);
+  const server = app.listen(PORT, HOST, () => {
+    console.log(`\n  ⬡ CCMS ${isOfflineMode ? 'Offline' : 'Cloud'} API running → http://${HOST}:${PORT}`);
     console.log(`  CORS origin → ${origin}\n`);
   });
 

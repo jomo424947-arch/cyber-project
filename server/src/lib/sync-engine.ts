@@ -1,9 +1,34 @@
 import { cloudSupabase } from './cloud-supabase';
-import { getDb, saveDatabase, getActiveTenantId, updateActiveTenantStatus } from './database';
+import { getDb, saveDatabase, getActiveTenantId, getActiveTenantConfig, updateActiveTenantStatus } from './database';
 
 let _syncInterval: ReturnType<typeof setInterval> | null = null;
 let _isSyncing = false;
 let _immediateSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Fetches all rows from a Supabase query using .range() pagination so tables
+ * with >1,000 rows are never silently truncated. Falls back cleanly for simple mocks.
+ */
+async function fetchAllPages(buildQuery: () => any, pageSize = 1000): Promise<{ data: any[] | null; error: any }> {
+  const probe = buildQuery();
+  if (typeof probe?.range !== 'function') {
+    const res = await probe;
+    return { data: res?.data ?? [], error: res?.error ?? null };
+  }
+
+  const allRows: any[] = [];
+  let offset = 0;
+  while (true) {
+    const q = buildQuery().range(offset, offset + pageSize - 1);
+    const { data, error } = await q;
+    if (error) return { data: allRows.length > 0 ? allRows : null, error };
+    if (!data || data.length === 0) break;
+    allRows.push(...data);
+    if (data.length < pageSize) break;
+    offset += pageSize;
+  }
+  return { data: allRows, error: null };
+}
 
 /** Check if we can connect to the Supabase cloud. */
 async function checkOnline(): Promise<boolean> {
@@ -108,87 +133,36 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
   console.log(`[sync] Parallel pull from cloud for tenant: ${tenantId}...`);
 
   try {
-    // Build all queries concurrently
+    // Capture incremental watermarks concurrently before paginated cloud fetch
     const lastUsersSynced = getLastSyncedAt('users', tenantId);
-    let usersQuery = cloudSupabase
-      .from('users')
-      .select('id, email, full_name, role, tenant_id, created_at, updated_at')
-      .eq('tenant_id', tenantId);
-    if (lastUsersSynced) usersQuery = usersQuery.gt('updated_at', lastUsersSynced);
-
     const lastDevicesSynced = getLastSyncedAt('devices', tenantId);
-    let devQuery = cloudSupabase.from('devices').select('*').eq('tenant_id', tenantId);
-    if (lastDevicesSynced) devQuery = devQuery.gt('updated_at', lastDevicesSynced);
-
     const lastCustSynced = getLastSyncedAt('customers', tenantId);
-    let custQuery = cloudSupabase.from('customers').select('*').eq('tenant_id', tenantId);
-    if (lastCustSynced) custQuery = custQuery.gt('created_at', lastCustSynced);
-
-    // For products, always pull full catalogue for tenant so price/stock updates are instantly synced
-    const prodQuery = cloudSupabase.from('products').select('*').eq('tenant_id', tenantId);
-
     const lastSessSynced = getLastSyncedAt('sessions', tenantId);
-    let sessQuery = cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId);
-    if (lastSessSynced) {
-      sessQuery = sessQuery.or(`status.eq.active,created_at.gt.${lastSessSynced},ended_at.gt.${lastSessSynced}`);
-    }
-
     const lastInvSynced = getLastSyncedAt('invoices', tenantId);
-    let invQuery = cloudSupabase.from('invoices').select('*').eq('tenant_id', tenantId);
-    if (lastInvSynced) {
-      invQuery = invQuery.or(`issued_at.gt.${lastInvSynced},paid_at.gt.${lastInvSynced}`);
-    }
-
     const lastResSynced = getLastSyncedAt('reservations', tenantId);
-    let resQuery = cloudSupabase.from('reservations').select('*').eq('tenant_id', tenantId);
-    if (lastResSynced) {
-      resQuery = resQuery.or(`status.in.(pending,active),created_at.gt.${lastResSynced}`);
-    }
-
     const lastRoomSynced = getLastSyncedAt('rooms', tenantId);
-    let roomQuery = cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId);
-    if (lastRoomSynced) roomQuery = roomQuery.gt('updated_at', lastRoomSynced);
-
     const lastTableSynced = getLastSyncedAt('cafe_tables', tenantId);
-    let tableQuery = cloudSupabase.from('cafe_tables').select('*').eq('tenant_id', tenantId);
-    if (lastTableSynced) tableQuery = tableQuery.gt('updated_at', lastTableSynced);
-
     const lastShiftSynced = getLastSyncedAt('shifts', tenantId);
-    let shiftQuery = cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId);
-    if (lastShiftSynced) {
-      shiftQuery = shiftQuery.or(`status.eq.active,created_at.gt.${lastShiftSynced},ended_at.gt.${lastShiftSynced}`);
-    }
-
     const lastExpSynced = getLastSyncedAt('shift_expenses', tenantId);
-    let expQuery = cloudSupabase.from('shift_expenses').select('*').eq('tenant_id', tenantId);
-    if (lastExpSynced) expQuery = expQuery.gt('created_at', lastExpSynced);
-
     const lastOrderSynced = getLastSyncedAt('session_orders', tenantId);
-    let orderQuery = cloudSupabase
-      .from('session_orders')
-      .select('*, session:sessions!inner(tenant_id)')
-      .eq('session.tenant_id', tenantId);
-    if (lastOrderSynced) orderQuery = orderQuery.gt('created_at', lastOrderSynced);
-
     const lastStSynced = getLastSyncedAt('standalone_orders', tenantId);
-    let stQuery = cloudSupabase.from('standalone_orders').select('*').eq('tenant_id', tenantId);
-    if (lastStSynced) stQuery = stQuery.gt('created_at', lastStSynced);
-
     const lastTrSynced = getLastSyncedAt('session_transfers', tenantId);
-    let trQuery = cloudSupabase.from('session_transfers').select('*').eq('tenant_id', tenantId);
-    if (lastTrSynced) trQuery = trQuery.gt('created_at', lastTrSynced);
-
     const lastPauseSynced = getLastSyncedAt('session_pauses', tenantId);
-    let pauseQuery = cloudSupabase.from('session_pauses').select('*').eq('tenant_id', tenantId);
-    if (lastPauseSynced) {
-      pauseQuery = pauseQuery.or(`paused_at.gt.${lastPauseSynced},resumed_at.gt.${lastPauseSynced}`);
-    }
-
     const lastStockSynced = getLastSyncedAt('product_stock_logs', tenantId);
-    let stockQuery = cloudSupabase.from('product_stock_logs').select('*').eq('tenant_id', tenantId);
-    if (lastStockSynced) stockQuery = stockQuery.gt('created_at', lastStockSynced);
+    const buildStockQuery = () => {
+      let q = cloudSupabase!.from('product_stock_logs').select('*').eq('tenant_id', tenantId);
+      if (lastStockSynced) q = q.gt('created_at', lastStockSynced);
+      return q;
+    };
 
-    // Execute all 15 queries concurrently
+    const lastClosingSynced = getLastSyncedAt('monthly_closings', tenantId);
+    const buildClosingQuery = () => {
+      let q = cloudSupabase!.from('monthly_closings').select('*').eq('tenant_id', tenantId);
+      if (lastClosingSynced) q = q.gt('updated_at', lastClosingSynced);
+      return q;
+    };
+
+    // Execute all queries concurrently with 1000+ row pagination support
     const [
       usersRes,
       devicesRes,
@@ -206,23 +180,81 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       transfersRes,
       pausesRes,
       stockLogsRes,
+      closingsRes,
     ] = await Promise.all([
-      usersQuery,
-      devQuery,
-      custQuery,
-      prodQuery,
-      sessQuery,
-      invQuery,
-      resQuery,
-      roomQuery,
-      tableQuery,
-      shiftQuery,
-      expQuery,
-      orderQuery,
-      stQuery,
-      trQuery,
-      pauseQuery,
-      stockQuery,
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId);
+        if (lastUsersSynced) q = q.gt('updated_at', lastUsersSynced);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('devices').select('*').eq('tenant_id', tenantId);
+        if (lastDevicesSynced) q = q.gt('updated_at', lastDevicesSynced);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('customers').select('*').eq('tenant_id', tenantId);
+        if (lastCustSynced) q = q.gt('created_at', lastCustSynced);
+        return q;
+      }),
+      fetchAllPages(() => cloudSupabase!.from('products').select('*').eq('tenant_id', tenantId)),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('sessions').select('*').eq('tenant_id', tenantId);
+        if (lastSessSynced) q = q.or(`status.eq.active,created_at.gt.${lastSessSynced},ended_at.gt.${lastSessSynced}`);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('invoices').select('*').eq('tenant_id', tenantId);
+        if (lastInvSynced) q = q.or(`issued_at.gt.${lastInvSynced},paid_at.gt.${lastInvSynced}`);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('reservations').select('*').eq('tenant_id', tenantId);
+        if (lastResSynced) q = q.or(`status.in.(pending,active),created_at.gt.${lastResSynced}`);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('rooms').select('*').eq('tenant_id', tenantId);
+        if (lastRoomSynced) q = q.gt('updated_at', lastRoomSynced);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('cafe_tables').select('*').eq('tenant_id', tenantId);
+        if (lastTableSynced) q = q.gt('updated_at', lastTableSynced);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('shifts').select('*').eq('tenant_id', tenantId);
+        if (lastShiftSynced) q = q.or(`status.eq.active,created_at.gt.${lastShiftSynced},ended_at.gt.${lastShiftSynced}`);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('shift_expenses').select('*').eq('tenant_id', tenantId);
+        if (lastExpSynced) q = q.gt('created_at', lastExpSynced);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('session_orders').select('*, session:sessions!inner(tenant_id)').eq('session.tenant_id', tenantId);
+        if (lastOrderSynced) q = q.gt('created_at', lastOrderSynced);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('standalone_orders').select('*').eq('tenant_id', tenantId);
+        if (lastStSynced) q = q.gt('created_at', lastStSynced);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('session_transfers').select('*').eq('tenant_id', tenantId);
+        if (lastTrSynced) q = q.gt('created_at', lastTrSynced);
+        return q;
+      }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('session_pauses').select('*').eq('tenant_id', tenantId);
+        if (lastPauseSynced) q = q.or(`paused_at.gt.${lastPauseSynced},resumed_at.gt.${lastPauseSynced}`);
+        return q;
+      }),
+      fetchAllPages(buildStockQuery),
+      fetchAllPages(buildClosingQuery),
     ]);
 
     // 0. Process users
@@ -900,6 +932,63 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       if (maxCreated) setLastSyncedAt('product_stock_logs', tenantId, maxCreated);
     }
 
+    // 15. Process monthly_closings
+    const closings = closingsRes.data;
+    if (closings && closings.length > 0) {
+      let maxUpdated = lastClosingSynced || '';
+      for (const mc of closings) {
+        if (isLocalRecordPendingSync('monthly_closings', mc.id)) continue;
+        db.run(
+          `INSERT INTO monthly_closings (
+            id, tenant_id, year, month, status, total_revenue, device_revenue, cafe_revenue,
+            total_expenses, net_profit, shifts_count, cash_discrepancy, opening_balance,
+            closing_balance, closing_notes, closed_by, closed_at, created_at, updated_at, synced, synced_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+          ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            total_revenue = excluded.total_revenue,
+            device_revenue = excluded.device_revenue,
+            cafe_revenue = excluded.cafe_revenue,
+            total_expenses = excluded.total_expenses,
+            net_profit = excluded.net_profit,
+            shifts_count = excluded.shifts_count,
+            cash_discrepancy = excluded.cash_discrepancy,
+            opening_balance = excluded.opening_balance,
+            closing_balance = excluded.closing_balance,
+            closing_notes = excluded.closing_notes,
+            closed_by = excluded.closed_by,
+            closed_at = excluded.closed_at,
+            updated_at = excluded.updated_at,
+            synced = 1,
+            synced_at = datetime('now')`,
+          [
+            mc.id,
+            tenantId,
+            Number(mc.year),
+            Number(mc.month),
+            mc.status || 'open',
+            Number(mc.total_revenue) || 0,
+            Number(mc.device_revenue) || 0,
+            Number(mc.cafe_revenue) || 0,
+            Number(mc.total_expenses) || 0,
+            Number(mc.net_profit) || 0,
+            Number(mc.shifts_count) || 0,
+            Number(mc.cash_discrepancy) || 0,
+            Number(mc.opening_balance) || 0,
+            Number(mc.closing_balance) || 0,
+            mc.closing_notes || null,
+            mc.closed_by || null,
+            mc.closed_at || null,
+            mc.created_at || new Date().toISOString(),
+            mc.updated_at || new Date().toISOString(),
+          ]
+        );
+        if (mc.updated_at && mc.updated_at > maxUpdated) maxUpdated = mc.updated_at;
+      }
+      if (maxUpdated) setLastSyncedAt('monthly_closings', tenantId, maxUpdated);
+    }
+
     saveDatabase();
     console.log(`[sync] Successfully pulled parallel updates from cloud for tenant: ${tenantId}.`);
   } catch (err: any) {
@@ -907,10 +996,97 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
   }
 }
 
+/** Proxy sync path for packaged Desktop clients using CLOUD_API_URL + tenant sync_token (no service-role key). */
+async function runProxySync(cloudApiUrl: string): Promise<void> {
+  const db = getDb();
+  const cfg = getActiveTenantConfig(db);
+  if (!cfg?.tenant_id || !cfg?.sync_token) return;
+
+  const tenantId = cfg.tenant_id;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${cfg.sync_token}`,
+  };
+
+  // 1. Push queued local mutations to Railway Cloud API
+  const stmt = db.prepare('SELECT * FROM sync_queue WHERE synced = 0 ORDER BY id ASC LIMIT 100');
+  const rawItems: any[] = [];
+  while (stmt.step()) rawItems.push(stmt.getAsObject());
+  stmt.free();
+
+  if (rawItems.length > 0) {
+    const pushPayload: any[] = [];
+    for (const item of rawItems) {
+      let record: Record<string, any> | undefined;
+      if (item.operation !== 'DELETE') {
+        const rowStmt = db.prepare(`SELECT * FROM "${item.table_name}" WHERE "id" = ?`);
+        rowStmt.bind([item.record_id]);
+        if (rowStmt.step()) {
+          record = cleanForCloud(item.table_name, rowStmt.getAsObject());
+        }
+        rowStmt.free();
+        if (record?.tenant_id && record.tenant_id !== tenantId) {
+          db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', ['[quarantine:tenant_mismatch]', item.id]);
+          continue;
+        }
+      }
+      pushPayload.push({
+        queueId: item.id,
+        table_name: item.table_name,
+        record_id: item.record_id,
+        operation: item.operation,
+        record,
+      });
+    }
+
+    if (pushPayload.length > 0) {
+      const pushResp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/push`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ items: pushPayload }),
+      });
+      if (pushResp.ok) {
+        const pushJson: any = await pushResp.json();
+        for (const r of pushJson.results || []) {
+          if (r.success) {
+            db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [r.queueId]);
+          } else {
+            db.run('UPDATE sync_queue SET error = ? WHERE id = ?', [r.error || 'Proxy sync error', r.queueId]);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Pull tenant status updates from Railway Cloud API
+  const pullResp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/pull`, { headers });
+  if (pullResp.ok) {
+    const pullJson: any = await pullResp.json();
+    if (pullJson?.tenant?.status) {
+      updateActiveTenantStatus(pullJson.tenant.status, db, pullJson.tenant.plan, pullJson.tenant.expires_at);
+    }
+  }
+  saveDatabase();
+}
+
 /** Processes outstanding items in the SQLite sync queue. */
 export async function runSync(): Promise<void> {
   if (_isSyncing) return;
-  if (!cloudSupabase) return;
+
+  // Packaged Desktop mode: sync securely through Railway Cloud API if cloudSupabase is unavailable
+  const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+  if (!cloudSupabase) {
+    if (!cloudApiUrl) return;
+    _isSyncing = true;
+    try {
+      await runProxySync(cloudApiUrl);
+    } catch (err: any) {
+      console.warn('[sync] Proxy sync cycle skipped:', err?.message || err);
+    } finally {
+      _isSyncing = false;
+    }
+    return;
+  }
 
   const isOnline = await checkOnline();
   if (!isOnline) {
@@ -1012,7 +1188,7 @@ export async function runSync(): Promise<void> {
                   isQuarantined = true;
                   continue;
                 }
-              } catch {}
+              } catch { }
             }
 
             let deleteQuery = cloudSupabase.from(tableName).delete().eq('id', recordId);
@@ -1043,7 +1219,7 @@ export async function runSync(): Promise<void> {
                     recordTenantId = sessStmt.getAsObject().tenant_id as string;
                   }
                   sessStmt.free();
-                } catch {}
+                } catch { }
               }
 
               // SYNC SAFETY GUARD: Mismatched tenant records must never be pushed to cloud
@@ -1092,7 +1268,7 @@ export async function runSync(): Promise<void> {
             ? parseInt(item.error.match(/\[attempt (\d+)\]/)![1], 10)
             : 0;
           const nextAttempt = currentAttempts + 1;
-          
+
           if (nextAttempt >= 5) {
             db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', [`Skipped after ${nextAttempt} attempts: ${errorMsg}`, queueId]);
             console.warn(`[sync] Item ${queueId} (${tableName}:${recordId}) permanently skipped after ${nextAttempt} attempts.`);

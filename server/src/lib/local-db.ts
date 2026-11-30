@@ -102,6 +102,16 @@ const NESTED_FK_MAP: Record<string, Record<string, string>> = {
   },
 };
 
+const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
+function assertSafeIdentifier(ident: string, kind = 'identifier'): string {
+  const clean = ident.trim();
+  if (!SAFE_IDENT_RE.test(clean)) {
+    throw new Error(`Invalid SQL ${kind}: ${ident}`);
+  }
+  return clean;
+}
+
 // ─── Query Builder ───────────────────────────────────────────────────────────
 
 class QueryBuilder {
@@ -126,7 +136,7 @@ class QueryBuilder {
   private _maybeSingle = false;
 
   constructor(table: string) {
-    this._table = table;
+    this._table = assertSafeIdentifier(table, 'table');
   }
 
   // ─── SELECT ──────────────────────────────────────────────────────────────
@@ -393,8 +403,8 @@ class QueryBuilder {
       }
       stmt.free();
 
-      // Post-process: resolve joins
-      const processed = rows.map(row => this._resolveJoins(row));
+      // Post-process: batch-resolve joins in O(joins) queries instead of N+1
+      const processed = this._resolveJoinsBatch(rows);
 
       // Convert SQLite integers to booleans for known boolean columns
       const result = processed.map(row => this._convertTypes(row));
@@ -415,11 +425,40 @@ class QueryBuilder {
   }
 
   private _buildSelectSql(): { sql: string; params: any[] } {
-    const cols = this._selectCols === '*' ? `"${this._table}".*` : this._selectCols.split(',').map(c => {
-      const ct = c.trim();
-      if (ct === '*') return `"${this._table}".*`;
-      return `"${this._table}"."${ct}"`;
-    }).join(', ');
+    let cols: string;
+    if (this._selectCols === '*') {
+      cols = `"${this._table}".*`;
+    } else {
+      const colList = this._selectCols.split(',').map(c => c.trim()).filter(Boolean);
+      const hasStar = colList.includes('*');
+      if (!hasStar && this._joins.length > 0) {
+        const fkMap = FK_MAP[this._table];
+        for (const join of this._joins) {
+          let fkCol: string | null = join.fkCol || null;
+          if (!fkCol) {
+            if (join.alias === 'transferrer') fkCol = 'transferred_by';
+            else if (join.alias === 'creator') fkCol = 'created_by';
+            else if (join.alias === 'closer') fkCol = 'closed_by';
+            else if (fkMap) {
+              for (const [col, tbl] of Object.entries(fkMap)) {
+                if (tbl === join.table) {
+                  fkCol = col;
+                  break;
+                }
+              }
+            }
+            if (!fkCol) fkCol = `${join.alias}_id`;
+          }
+          if (fkCol && !colList.includes(fkCol)) {
+            colList.push(fkCol);
+          }
+        }
+      }
+      cols = colList.map(ct => {
+        if (ct === '*') return `"${this._table}".*`;
+        return `"${this._table}"."${assertSafeIdentifier(ct, 'column')}"`;
+      }).join(', ');
+    }
 
     let sql = `SELECT ${cols} FROM "${this._table}"`;
     const params: any[] = [];
@@ -431,7 +470,7 @@ class QueryBuilder {
     }
 
     if (this._orderBy.length) {
-      const orders = this._orderBy.map(o => `"${this._table}"."${o.col}" ${o.asc ? 'ASC' : 'DESC'}`);
+      const orders = this._orderBy.map(o => `"${this._table}"."${assertSafeIdentifier(o.col, 'order column')}" ${o.asc ? 'ASC' : 'DESC'}`);
       sql += ` ORDER BY ${orders.join(', ')}`;
     }
 
@@ -461,11 +500,17 @@ class QueryBuilder {
     const params: any[] = [];
 
     for (const w of this._where) {
-      const qualifiedCol = `"${this._table}"."${w.col}"`;
+      const safeCol = assertSafeIdentifier(w.col, 'where column');
+      const qualifiedCol = `"${this._table}"."${safeCol}"`;
       if (w.op === 'IN') {
-        const placeholders = (w.val as any[]).map(() => '?').join(',');
-        clauses.push(`${qualifiedCol} IN (${placeholders})`);
-        params.push(...w.val);
+        const vals = Array.isArray(w.val) ? w.val : [];
+        if (vals.length === 0) {
+          clauses.push('1 = 0');
+        } else {
+          const placeholders = vals.map(() => '?').join(',');
+          clauses.push(`${qualifiedCol} IN (${placeholders})`);
+          params.push(...vals);
+        }
       } else if (w.op === 'IS' || w.op === 'IS NOT') {
         clauses.push(`${qualifiedCol} ${w.op} NULL`);
       } else {
@@ -474,20 +519,16 @@ class QueryBuilder {
       }
     }
 
-    // FIX: Apply OR clauses. Each clause is a Supabase-style string like:
-    //   "name.ilike.%foo%,phone.ilike.%foo%,email.eq.bar@test.com"
-    // We parse each filter and combine them with OR.
+    // Apply OR clauses with strict column identifier validation (SQL injection prevention)
     if (this._orClauses.length > 0) {
       const orParts: string[] = [];
       for (const orClause of this._orClauses) {
-        // Split on commas that are NOT inside parentheses
         const filters = orClause.split(',');
         for (const filter of filters) {
           const trimmed = filter.trim();
-          // Format: column.operator.value  or  column.operator
           const dotIdx1 = trimmed.indexOf('.');
           if (dotIdx1 === -1) continue;
-          const col = trimmed.substring(0, dotIdx1);
+          const col = assertSafeIdentifier(trimmed.substring(0, dotIdx1).trim(), 'or column');
           const rest = trimmed.substring(dotIdx1 + 1);
           const dotIdx2 = rest.indexOf('.');
           if (dotIdx2 === -1) continue;
@@ -530,39 +571,89 @@ class QueryBuilder {
     return { whereClause: clauses.join(' AND '), whereParams: params };
   }
 
-  /** Resolve join data by fetching related rows. */
-  private _resolveJoins(row: Record<string, any>): Record<string, any> {
+  /** Fetch rows by a batch of IDs using chunked IN clauses (prevents SQLite 999-param limit & N+1 queries). */
+  private _fetchRowsByIds(table: string, columns: string[], ids: string[]): Map<string, Record<string, any>> {
+    const map = new Map<string, Record<string, any>>();
+    if (ids.length === 0) return map;
+
+    const safeTable = assertSafeIdentifier(table, 'join table');
     const db = getDb();
-    const result = { ...row };
+    const hasWildcard = columns.length === 0 || columns.includes('*');
+    const selectList = hasWildcard
+      ? `"${safeTable}".*`
+      : Array.from(new Set(['id', ...columns])).map((c) => `"${assertSafeIdentifier(c, 'join column')}"`).join(', ');
+
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const stmt = db.prepare(`SELECT ${selectList} FROM "${safeTable}" WHERE "id" IN (${placeholders})`);
+      try {
+        stmt.bind(chunk);
+        while (stmt.step()) {
+          const obj = stmt.getAsObject();
+          if (obj.id !== undefined && obj.id !== null) {
+            map.set(String(obj.id), obj);
+          }
+        }
+      } finally {
+        stmt.free();
+      }
+    }
+    return map;
+  }
+
+  /** Batch-resolve join and nested-join data in O(joins) queries instead of N+1. */
+  private _resolveJoinsBatch(rows: Record<string, any>[]): Record<string, any>[] {
+    if (this._joins.length === 0 || rows.length === 0) {
+      return rows.map((row) => ({ ...row }));
+    }
+
+    const results = rows.map((row) => ({ ...row }));
+    const fkMap = FK_MAP[this._table];
 
     for (const join of this._joins) {
-      const fkMap = FK_MAP[this._table];
+      // Determine fkCol for each row and collect unique foreign key IDs
+      const rowFkVals: Array<string | null> = new Array(rows.length).fill(null);
+      const uniqueIds = new Set<string>();
 
-      // Find the FK column that points to the join table
-      let fkCol: string | null = join.fkCol || null;
-      if (!fkCol) {
-        if (row[`${join.alias}_id`] !== undefined) {
-          fkCol = `${join.alias}_id`;
-        } else if (join.alias === 'transferrer' && row['transferred_by'] !== undefined) {
-          fkCol = 'transferred_by';
-        } else if (join.alias === 'creator' && row['created_by'] !== undefined) {
-          fkCol = 'created_by';
-        } else if (fkMap) {
-          for (const [col, tbl] of Object.entries(fkMap)) {
-            if (tbl === join.table) {
-              fkCol = col;
-              break;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        let fkCol: string | null = join.fkCol || null;
+        if (!fkCol) {
+          if (row[`${join.alias}_id`] !== undefined) {
+            fkCol = `${join.alias}_id`;
+          } else if (join.alias === 'transferrer' && row['transferred_by'] !== undefined) {
+            fkCol = 'transferred_by';
+          } else if (join.alias === 'creator' && row['created_by'] !== undefined) {
+            fkCol = 'created_by';
+          } else if (join.alias === 'closer' && row['closed_by'] !== undefined) {
+            fkCol = 'closed_by';
+          } else if (fkMap) {
+            for (const [col, tbl] of Object.entries(fkMap)) {
+              if (tbl === join.table) {
+                fkCol = col;
+                break;
+              }
             }
           }
         }
+        const val = fkCol ? row[fkCol] : null;
+        if (val !== null && val !== undefined) {
+          const strVal = String(val);
+          rowFkVals[i] = strVal;
+          uniqueIds.add(strVal);
+        }
       }
 
-      if (!fkCol || row[fkCol] === null || row[fkCol] === undefined) {
-        result[join.alias] = null;
+      if (uniqueIds.size === 0) {
+        for (let i = 0; i < results.length; i++) {
+          results[i][join.alias] = null;
+        }
         continue;
       }
 
-      // Ensure all foreign key columns required by nested joins are included in SELECT
+      // Ensure FK columns needed by nested joins are included
       const nestedJoins = this._nestedJoins.get(join.alias);
       const queryColumns = [...join.columns];
       if (nestedJoins) {
@@ -579,52 +670,48 @@ class QueryBuilder {
         }
       }
 
-      const cols = queryColumns.length > 0 ? queryColumns.map(c => `"${c}"`).join(', ') : `"${join.table}".*`;
-      // Wrap in try/finally to guarantee stmt.free() is always called
-      const stmt = db.prepare(`SELECT ${cols} FROM "${join.table}" WHERE "id" = ?`);
-      try {
-        stmt.bind([row[fkCol]]);
+      const joinMap = this._fetchRowsByIds(join.table, queryColumns, Array.from(uniqueIds));
 
-        if (stmt.step()) {
-          const joinRow = stmt.getAsObject();
-          // Resolve nested joins if any
-          const nestedJoins = this._nestedJoins.get(join.alias);
-          if (nestedJoins) {
-            for (const nested of nestedJoins) {
-              const nestedFkMap = FK_MAP[join.table] || NESTED_FK_MAP[join.table];
-              if (!nestedFkMap) continue;
-              let nestedFkCol: string | null = null;
+      // Batch-resolve nested joins for all fetched parent rows
+      if (nestedJoins && joinMap.size > 0) {
+        const nestedFkMap = FK_MAP[join.table] || NESTED_FK_MAP[join.table];
+        if (nestedFkMap) {
+          for (const nested of nestedJoins) {
+            let nestedFkCol: string | null = nested.fkCol || null;
+            if (!nestedFkCol) {
               for (const [col, tbl] of Object.entries(nestedFkMap)) {
-                if (tbl === nested.table) { nestedFkCol = col; break; }
-              }
-              if (nestedFkCol && joinRow[nestedFkCol]) {
-                const nestedCols = nested.columns.map(c => `"${c}"`).join(', ');
-                const nestedStmt = db.prepare(`SELECT ${nestedCols} FROM "${nested.table}" WHERE "id" = ?`);
-                try {
-                  nestedStmt.bind([joinRow[nestedFkCol]]);
-                  if (nestedStmt.step()) {
-                    (joinRow as any)[nested.alias] = this._convertTypes(nestedStmt.getAsObject());
-                  } else {
-                    (joinRow as any)[nested.alias] = null;
-                  }
-                } finally {
-                  nestedStmt.free();
+                if (tbl === nested.table) {
+                  nestedFkCol = col;
+                  break;
                 }
-              } else {
-                (joinRow as any)[nested.alias] = null;
               }
             }
+            if (!nestedFkCol) continue;
+
+            const nestedIds = new Set<string>();
+            for (const joinRow of joinMap.values()) {
+              if (joinRow[nestedFkCol]) nestedIds.add(String(joinRow[nestedFkCol]));
+            }
+            const nestedMap = this._fetchRowsByIds(nested.table, nested.columns, Array.from(nestedIds));
+
+            for (const joinRow of joinMap.values()) {
+              const fkVal = joinRow[nestedFkCol];
+              const found = fkVal ? nestedMap.get(String(fkVal)) : undefined;
+              (joinRow as any)[nested.alias] = found ? this._convertTypes({ ...found }) : null;
+            }
           }
-          result[join.alias] = this._convertTypes(joinRow);
-        } else {
-          result[join.alias] = null;
         }
-      } finally {
-        stmt.free();
+      }
+
+      // Attach resolved join objects onto each result row
+      for (let i = 0; i < results.length; i++) {
+        const fkVal = rowFkVals[i];
+        const found = fkVal ? joinMap.get(fkVal) : undefined;
+        results[i][join.alias] = found ? this._convertTypes({ ...found }) : null;
       }
     }
 
-    return result;
+    return results;
   }
 
   /** Convert SQLite types to JS types matching Supabase output. */
@@ -678,6 +765,7 @@ class QueryBuilder {
       'standalone_orders',
       'session_transfers',
       'product_stock_logs',
+      'monthly_closings',
     ];
     if (multiTenantTables.includes(this._table) && !data.tenant_id) {
       const activeTenantId = getActiveTenantId(db);

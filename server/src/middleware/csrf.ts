@@ -15,11 +15,8 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction) 
   const cookieToken = req.cookies?.['csrf-token'];
   const headerToken = req.headers['x-csrf-token'] as string | undefined;
 
-  // Initialize or maintain CSRF cookie
-  let activeToken = cookieToken || headerToken;
-  if (!activeToken) {
-    activeToken = crypto.randomBytes(32).toString('hex');
-  }
+  // Initialize or maintain CSRF cookie (never trust client-supplied header to seed the cookie)
+  const activeToken = cookieToken || crypto.randomBytes(32).toString('hex');
 
   // Ensure csrf-token cookie is set for same-site browser contexts
   if (!cookieToken) {

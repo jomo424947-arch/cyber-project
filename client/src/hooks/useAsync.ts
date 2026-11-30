@@ -14,6 +14,7 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
   fnRef.current = fn;
 
   const isMountedRef = useRef(true);
+  const requestIdRef = useRef(0);
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
@@ -23,6 +24,7 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
 
   const run = useCallback(async () => {
     if (!isMountedRef.current) return;
+    const reqId = ++requestIdRef.current;
     // Only show full loading state if we don't have data yet
     if (dataRef.current === null) {
       setLoading(true);
@@ -32,11 +34,11 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
     setError(null);
     try {
       const result = await fnRef.current();
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== requestIdRef.current) return;
       dataRef.current = result;
       setData(result);
     } catch (err) {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== requestIdRef.current) return;
       const msg =
         err instanceof Error
           ? err.message
@@ -45,7 +47,7 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
             : 'Failed to load data';
       setError(msg);
     } finally {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && reqId === requestIdRef.current) {
         setLoading(false);
         setIsRefetching(false);
       }

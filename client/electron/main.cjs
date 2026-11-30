@@ -3,6 +3,7 @@ const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const fs = require('fs');
 const url = require('url');
+const crypto = require('crypto');
 
 // Single instance lock to prevent multiple conflicting processes
 const gotTheLock = app.requestSingleInstanceLock();
@@ -18,14 +19,25 @@ const origConsoleLog = console.log;
 const origConsoleErr = console.error;
 let _isLogging = false;
 
+const MAX_LOG_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB log rotation threshold
+
+function appendLogSafe(line) {
+  try {
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size >= MAX_LOG_SIZE_BYTES) {
+      const rotated = `${logPath}.old`;
+      try { fs.unlinkSync(rotated); } catch {}
+      fs.renameSync(logPath, rotated);
+    }
+    fs.appendFileSync(logPath, line);
+  } catch {
+    // ignore
+  }
+}
+
 // Log errors to a local file safely without recursive loops
 function logError(message, err) {
   const errMsg = `${new Date().toISOString()} - ${message}: ${err?.stack || err || ''}\n`;
-  try {
-    fs.appendFileSync(logPath, errMsg);
-  } catch (e) {
-    // ignore
-  }
+  appendLogSafe(errMsg);
   origConsoleErr.call(console, message, err || '');
 }
 
@@ -59,7 +71,7 @@ console.log = function (...args) {
   _isLogging = true;
   try {
     const text = args.map(formatLogArg).join(' ');
-    fs.appendFileSync(logPath, `${new Date().toISOString()} - [Server Log] ${text}\n`);
+    appendLogSafe(`${new Date().toISOString()} - [Server Log] ${text}\n`);
   } catch (e) {} finally {
     _isLogging = false;
   }
@@ -71,11 +83,28 @@ console.error = function (...args) {
   _isLogging = true;
   try {
     const text = args.map(formatLogArg).join(' ');
-    fs.appendFileSync(logPath, `${new Date().toISOString()} - [Server Error] ${text}\n`);
+    appendLogSafe(`${new Date().toISOString()} - [Server Error] ${text}\n`);
   } catch (e) {} finally {
     _isLogging = false;
   }
 };
+
+/** Generate or load a unique per-machine JWT secret stored in userData. */
+function getOrCreateLocalJwtSecret() {
+  const secretPath = path.join(app.getPath('userData'), 'local-jwt.secret');
+  try {
+    if (fs.existsSync(secretPath)) {
+      const existing = fs.readFileSync(secretPath, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(48).toString('hex');
+    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    return generated;
+  } catch (err) {
+    logError('Failed to persist local JWT secret, falling back to ephemeral secret', err);
+    return crypto.randomBytes(48).toString('hex');
+  }
+}
 
 // Start the embedded Express server in production
 function startServer() {
@@ -83,14 +112,19 @@ function startServer() {
     const serverPath = path.join(__dirname, 'server', 'index.js');
     if (fs.existsSync(serverPath)) {
       logError('🚀 Starting embedded Express server...', '');
-      
+
       // Set production variables
       process.env.PORT = '5000';
+      process.env.HOST = process.env.HOST || '127.0.0.1';
       process.env.NODE_ENV = 'production';
-      
+      process.env.OFFLINE_MODE = 'true';
+      if (!process.env.JWT_SECRET) {
+        process.env.JWT_SECRET = getOrCreateLocalJwtSecret();
+      }
+
       // Ensure the SQLite database uses the app data directory
       process.env.APPDATA = app.getPath('appData');
-      
+
       // Load the server
       require(serverPath);
       logError('✓ Embedded server module loaded.', '');
@@ -149,17 +183,19 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
+      sandbox: true,
       backgroundThrottling: false, // Prevent timer throttling when app is minimized/in background
     },
   });
 
-  // Enable F12 / Ctrl+Shift+I to toggle DevTools for diagnostics
-  mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
-      mainWindow.webContents.toggleDevTools();
-    }
-  });
+  // Enable F12 / Ctrl+Shift+I only in development builds (disabled in packaged production builds)
+  if (!app.isPackaged) {
+    mainWindow.webContents.on('before-input-event', (event, input) => {
+      if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
+        mainWindow.webContents.toggleDevTools();
+      }
+    });
+  }
 
   // Log renderer console messages to diagnostic log
   mainWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {

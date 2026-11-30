@@ -8,6 +8,7 @@ import type { DbSession } from '../lib/types';
 import { calculateSessionCost, calculateInvoiceAdjustments } from '../lib/billing';
 import { getDb, saveDatabase, setSuppressSave } from '../lib/database';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
+import { assertPeriodNotClosed } from './monthly-closings.controller';
 
 
 /**
@@ -53,11 +54,11 @@ export async function listSessions(req: Request, res: Response) {
 
 /** POST /api/sessions/start — start a session, set device to in_use. */
 export async function startSession(req: Request, res: Response) {
-  const { 
-    device_id, 
-    customer_id, 
-    customer_username, 
-    customer_name, 
+  const {
+    device_id,
+    customer_id,
+    customer_username,
+    customer_name,
     customer_phone,
     session_type = 'open',
     play_mode = 'single',
@@ -94,9 +95,9 @@ export async function startSession(req: Request, res: Response) {
       // Create new customer with username
       const { data: newCustomer, error: cInsErr } = await supabase
         .from('customers')
-        .insert({ 
+        .insert({
           username: customer_username,
-          name: customer_name || customer_username, 
+          name: customer_name || customer_username,
           phone: customer_phone ?? null,
           tenant_id: req.user!.tenant_id
         })
@@ -121,9 +122,9 @@ export async function startSession(req: Request, res: Response) {
 
     const { data: newCustomer, error: cErr } = await supabase
       .from('customers')
-      .insert({ 
+      .insert({
         username: generatedUsername,
-        name: nameToUse, 
+        name: nameToUse,
         phone: customer_phone ?? null,
         tenant_id: req.user!.tenant_id
       })
@@ -195,10 +196,15 @@ export async function startSession(req: Request, res: Response) {
 
   const isBackdated = started_at && (now.getTime() - sessionStart.getTime() > 60000);
   if (isBackdated) {
+    if (req.user?.role !== 'admin') {
+      throw forbidden('Only admins can backdate session start times');
+    }
     if (now.getTime() - sessionStart.getTime() > 30 * 86400000) {
       throw badRequest('Session start time cannot be backdated by more than 30 days');
     }
   }
+
+  await assertPeriodNotClosed(req.user!.tenant_id, sessionStart);
 
   if (session_type === 'fixed') {
     if (!scheduled_end) {
@@ -308,6 +314,9 @@ export async function editSession(req: Request, res: Response) {
     const oldVal = session.started_at;
     const newVal = newStart.toISOString();
     if (oldVal !== newVal) {
+      if (req.user?.role !== 'admin') {
+        throw forbidden('Only admins can backdate session start times');
+      }
       updates.started_at = newVal;
       updates.edited_start_at = true;
       auditEntries.push({
@@ -583,6 +592,17 @@ export async function transferSession(req: Request, res: Response) {
     }
 
     // 5. Update session: switch device_id, set started_at to now for new segment, update play_mode, session_type and scheduled_end
+    const targetBaseRate = newPlayMode === 'multiplayer'
+      ? Number(targetDevice?.hourly_rate_multi ?? 0)
+      : Number(targetDevice?.hourly_rate ?? 0);
+
+    if (hourly_rate_override !== undefined && hourly_rate_override !== null) {
+      const overrideNum = Number(hourly_rate_override);
+      if (overrideNum !== targetBaseRate && req.user?.role !== 'admin') {
+        throw forbidden('Only admins can override the hourly rate');
+      }
+    }
+
     const newOverride = hourly_rate_override !== undefined
       ? hourly_rate_override
       : (session.hourly_rate_override ?? null);
@@ -654,7 +674,7 @@ export async function transferSession(req: Request, res: Response) {
 
     // 8. Audit log
     const auditField = isSameDevice ? 'switch_play_mode' : 'transfer_device';
-    const auditOldVal = isSameDevice 
+    const auditOldVal = isSameDevice
       ? `نمط ${session.play_mode === 'multiplayer' ? 'جماعي' : 'فردي'} (${rawMinutes} دقيقة - ${segmentCost} ج)`
       : `${session.device?.name ?? 'Device'} (${rawMinutes} دقيقة - ${segmentCost} ج)`;
     const auditNewVal = isSameDevice
@@ -732,9 +752,9 @@ export async function listSessionTransfers(req: Request, res: Response) {
 /** POST /api/sessions/:id/end — end a session, compute duration + cost, generate invoice. */
 export async function endSession(req: Request, res: Response) {
   const { id } = req.params;
-  const { 
-    payment_method = 'cash', 
-    mark_paid = false, 
+  const {
+    payment_method = 'cash',
+    mark_paid = false,
     ended_at,
     discount_type = 'none',
     discount_value = 0,
@@ -777,14 +797,25 @@ export async function endSession(req: Request, res: Response) {
     throw badRequest('Session end time cannot be in the future');
   }
 
-  // Check backdate bounds BEFORE any DB writes
+  // Check backdate & discount authorization BEFORE any DB writes
   const isEndBackdated = ended_at && (new Date().getTime() - effectiveSessionEnd.getTime() > 60000);
-  if (isEndBackdated && (new Date().getTime() - effectiveSessionEnd.getTime() > 30 * 86400000)) {
-    throw badRequest('Session end time cannot be backdated by more than 30 days');
+  if (isEndBackdated) {
+    if (req.user?.role !== 'admin') {
+      throw forbidden('Only admins can backdate session end times');
+    }
+    if (new Date().getTime() - effectiveSessionEnd.getTime() > 30 * 86400000) {
+      throw badRequest('Session end time cannot be backdated by more than 30 days');
+    }
   }
 
-  const deviceHourlyRate = session.play_mode === 'multiplayer' 
-    ? Number(session.device?.hourly_rate_multi ?? 0) 
+  if (discount_type !== 'none' && Number(discount_value || 0) > 0 && req.user?.role !== 'admin') {
+    throw forbidden('Only admins can apply discounts');
+  }
+
+  await assertPeriodNotClosed(req.user!.tenant_id, effectiveSessionEnd);
+
+  const deviceHourlyRate = session.play_mode === 'multiplayer'
+    ? Number(session.device?.hourly_rate_multi ?? 0)
     : Number(session.device?.hourly_rate ?? 0);
 
   // Fetch prior transfer segments
@@ -1063,11 +1094,11 @@ export async function endSession(req: Request, res: Response) {
   res.json({
     data: ended as unknown as DbSession,
     invoice,
-    billing: { 
-      raw_minutes: rawMinutes, 
+    billing: {
+      raw_minutes: rawMinutes,
       paused_minutes: session.total_paused_minutes || 0,
       effective_minutes: effectiveMinutes,
-      billed_minutes: totalBilledMinutes, 
+      billed_minutes: totalBilledMinutes,
       device_cost: totalDeviceCost,
       current_segment_cost: currentSegmentCost,
       transfers_cost: previousTransfersCost,
@@ -1076,9 +1107,9 @@ export async function endSession(req: Request, res: Response) {
       discount_amount: adj.discountAmount,
       service_fee: adj.serviceFee,
       rounding_delta: adj.roundingDelta,
-      total_cost: finalTotalCost, 
-      overtime_minutes: overtimeMinutes, 
-      overtime_cost: overtimeCost 
+      total_cost: finalTotalCost,
+      overtime_minutes: overtimeMinutes,
+      overtime_cost: overtimeCost
     },
   });
   triggerImmediateSync();
@@ -1577,11 +1608,11 @@ export async function getSessionSummary(req: Request, res: Response) {
       },
       invoice: invoice
         ? {
-            id: invoice.id,
-            paid: !!invoice.paid,
-            payment_method: invoice.payment_method,
-            notes: invoice.notes ?? null,
-          }
+          id: invoice.id,
+          paid: !!invoice.paid,
+          payment_method: invoice.payment_method,
+          notes: invoice.notes ?? null,
+        }
         : null,
       subtotal,
       discount_amount: discountAmount,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePolling } from '../hooks/usePolling';
 import { Layout } from '../components/Layout';
 import { Table } from '../components/ui/Table';
@@ -36,6 +36,9 @@ export default function ShiftsPage() {
   // Modals state
   const [showStartModal, setShowStartModal] = useState(false);
   const [showCloseModal, setShowCloseModal] = useState(false);
+  const [closingTargetShift, setClosingTargetShift] = useState<Shift | null>(null);
+  const [closingCashInput, setClosingCashInput] = useState<string>('');
+  const [closeNotes, setCloseNotes] = useState<string>('');
   const [showExpenseModal, setShowExpenseModal] = useState(false);
   const [summaryShiftId, setSummaryShiftId] = useState<string | null>(null);
   const [summaryData, setSummaryData] = useState<ShiftSummary | null>(null);
@@ -52,29 +55,49 @@ export default function ShiftsPage() {
   const [expenseCategory, setExpenseCategory] = useState<string>('');
   const [expenseDescription, setExpenseDescription] = useState<string>('');
 
-  const fetchShiftsData = async () => {
+  const hasLoadedRef = useRef(false);
+
+  const openCloseModalFor = (target: Shift) => {
+    const expected = Math.max(
+      0,
+      Math.round(
+        (Number(target.opening_cash || 0) + Number(target.total_revenue || 0) - Number(target.total_expenses || 0)) * 100
+      ) / 100
+    );
+    setClosingTargetShift(target);
+    setClosingCashInput(String(expected));
+    setCloseNotes('');
+    setShowCloseModal(true);
+  };
+
+  const fetchShiftsData = async (isBackground = false) => {
     try {
-      setLoading(true);
+      if (!hasLoadedRef.current && !isBackground) {
+        setLoading(true);
+      }
       const [allShifts, currentActive] = await Promise.all([
         dataService.listShifts(),
         dataService.getActiveShift(),
       ]);
       setShifts(allShifts || []);
       setActiveShift(currentActive || null);
+      hasLoadedRef.current = true;
     } catch (err) {
       console.error('Failed to load shifts:', err);
-      toast(apiErrorMessage(err, 'Failed to load shifts data'), 'error');
+      if (!isBackground) {
+        toast(apiErrorMessage(err, 'Failed to load shifts data'), 'error');
+      }
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchShiftsData();
+    fetchShiftsData(false);
   }, []);
 
-  // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
-  usePolling(fetchShiftsData, 15000);
+  // Auto-poll every 15 seconds silently for cross-instance sync (Desktop ↔ Web ↔ Mobile)
+  usePolling(() => fetchShiftsData(true), 15000);
 
   // Live timer for active shift
   useEffect(() => {
@@ -123,18 +146,31 @@ export default function ShiftsPage() {
     }
   };
 
-  // Handle Close Shift & Automatic Logout
+  // Handle Close Shift (only auto-logout when closing the current user's own shift)
   const handleCloseShift = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeShift) return;
+    const targetShift = closingTargetShift || activeShift;
+    if (!targetShift) return;
+
+    const isOwnShift = targetShift.user_id === user?.id;
+    const parsedCash = closingCashInput.trim() === '' ? undefined : Number(closingCashInput);
 
     setSubmitting(true);
     try {
-      await dataService.closeShift(activeShift.id);
-      toast(language === 'ar' ? 'تم إغلاق الوردية وتسجيل الخروج بنجاح' : 'Shift closed. Logged out successfully.', 'success');
+      await dataService.closeShift(targetShift.id, {
+        closing_cash: parsedCash !== undefined && !Number.isNaN(parsedCash) ? Math.max(0, parsedCash) : undefined,
+        notes: closeNotes.trim() || undefined,
+      });
       setShowCloseModal(false);
-      // Auto logout from account upon shift closure
-      await logout();
+      setClosingTargetShift(null);
+      setCloseNotes('');
+      if (isOwnShift) {
+        toast(language === 'ar' ? 'تم إغلاق الوردية وتسجيل الخروج بنجاح' : 'Shift closed. Logged out successfully.', 'success');
+        await logout();
+      } else {
+        toast(language === 'ar' ? 'تم إغلاق وردية الموظف بنجاح' : 'Staff shift closed successfully.', 'success');
+        fetchShiftsData(false);
+      }
     } catch (err) {
       toast(apiErrorMessage(err, 'Could not close shift'), 'error');
     } finally {
@@ -254,7 +290,7 @@ export default function ShiftsPage() {
               </Button>
               <Button
                 variant="danger"
-                onClick={() => setShowCloseModal(true)}
+                onClick={() => openCloseModalFor(activeShift)}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -573,272 +609,246 @@ export default function ShiftsPage() {
         <div
           style={{
             background: 'var(--bg-surface)',
-          border: '1px solid var(--border-default)',
-          borderRadius: '16px',
-          padding: '20px',
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '14px',
-            marginBottom: '18px',
+            border: '1px solid var(--border-default)',
+            borderRadius: '16px',
+            padding: '20px',
           }}
         >
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            <button
-              className={`ccms-filter-btn ${filter === 'all' ? 'active' : ''}`}
-              onClick={() => setFilter('all')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: '8px',
-                border: '1px solid var(--border-default)',
-                background: filter === 'all' ? 'var(--accent-cyan)' : 'transparent',
-                color: filter === 'all' ? '#000' : 'var(--text-secondary)',
-                fontWeight: 600,
-                fontSize: '13px',
-                cursor: 'pointer',
-              }}
-            >
-              {language === 'ar' ? 'الكل' : 'All Shifts'} ({shifts.length})
-            </button>
-            <button
-              className={`ccms-filter-btn ${filter === 'active' ? 'active' : ''}`}
-              onClick={() => setFilter('active')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: '8px',
-                border: '1px solid var(--border-default)',
-                background: filter === 'active' ? 'var(--accent-green)' : 'transparent',
-                color: filter === 'active' ? '#000' : 'var(--text-secondary)',
-                fontWeight: 600,
-                fontSize: '13px',
-                cursor: 'pointer',
-              }}
-            >
-              {language === 'ar' ? 'النشطة حالياً' : 'Active'} ({shifts.filter((s) => s.status === 'active').length})
-            </button>
-            <button
-              className={`ccms-filter-btn ${filter === 'closed' ? 'active' : ''}`}
-              onClick={() => setFilter('closed')}
-              style={{
-                padding: '6px 14px',
-                borderRadius: '8px',
-                border: '1px solid var(--border-default)',
-                background: filter === 'closed' ? 'var(--text-secondary)' : 'transparent',
-                color: filter === 'closed' ? '#000' : 'var(--text-secondary)',
-                fontWeight: 600,
-                fontSize: '13px',
-                cursor: 'pointer',
-              }}
-            >
-              {language === 'ar' ? 'المغلقة' : 'Closed'} ({shifts.filter((s) => s.status === 'closed').length})
-            </button>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '14px',
+              marginBottom: '18px',
+            }}
+          >
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                className={`ccms-filter-btn ${filter === 'all' ? 'active' : ''}`}
+                onClick={() => setFilter('all')}
+                style={{
+                  padding: '6px 14px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--border-default)',
+                  background: filter === 'all' ? 'var(--accent-cyan)' : 'transparent',
+                  color: filter === 'all' ? '#000' : 'var(--text-secondary)',
+                  fontWeight: 600,
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                }}
+              >
+                {language === 'ar' ? 'الكل' : 'All Shifts'} ({shifts.length})
+              </button>
+              <button
+                className={`ccms-filter-btn ${filter === 'active' ? 'active' : ''}`}
+                onClick={() => setFilter('active')}
+                style={{
+                  padding: '6px 14px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--border-default)',
+                  background: filter === 'active' ? 'var(--accent-green)' : 'transparent',
+                  color: filter === 'active' ? '#000' : 'var(--text-secondary)',
+                  fontWeight: 600,
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                }}
+              >
+                {language === 'ar' ? 'النشطة حالياً' : 'Active'} ({shifts.filter((s) => s.status === 'active').length})
+              </button>
+              <button
+                className={`ccms-filter-btn ${filter === 'closed' ? 'active' : ''}`}
+                onClick={() => setFilter('closed')}
+                style={{
+                  padding: '6px 14px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--border-default)',
+                  background: filter === 'closed' ? 'var(--text-secondary)' : 'transparent',
+                  color: filter === 'closed' ? '#000' : 'var(--text-secondary)',
+                  fontWeight: 600,
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                }}
+              >
+                {language === 'ar' ? 'المغلقة' : 'Closed'} ({shifts.filter((s) => s.status === 'closed').length})
+              </button>
+            </div>
+
+            {/* Search */}
+            <div style={{ position: 'relative', width: '260px' }}>
+              <input
+                type="text"
+                placeholder={language === 'ar' ? 'بحث بالموظف أو الملاحظات...' : 'Search by staff or notes...'}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                style={{
+                  width: '100%',
+                  padding: '8px 12px 8px 36px',
+                  background: 'var(--bg-input)',
+                  border: '1px solid var(--border-default)',
+                  borderRadius: '8px',
+                  color: 'var(--text-primary)',
+                  fontSize: '13px',
+                }}
+              />
+              <span
+                className="material-symbols-outlined"
+                style={{
+                  position: 'absolute',
+                  left: isRtl ? 'auto' : '10px',
+                  right: isRtl ? '10px' : 'auto',
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  fontSize: '18px',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                search
+              </span>
+            </div>
           </div>
 
-          {/* Search */}
-          <div style={{ position: 'relative', width: '260px' }}>
-            <input
-              type="text"
-              placeholder={language === 'ar' ? 'بحث بالموظف أو الملاحظات...' : 'Search by staff or notes...'}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{
-                width: '100%',
-                padding: '8px 12px 8px 36px',
-                background: 'var(--bg-input)',
-                border: '1px solid var(--border-default)',
-                borderRadius: '8px',
-                color: 'var(--text-primary)',
-                fontSize: '13px',
-              }}
+          {loading ? (
+            <div style={{ padding: '40px', display: 'flex', justifyContent: 'center' }}>
+              <LoadingSpinner />
+            </div>
+          ) : filteredShifts.length === 0 ? (
+            <EmptyState
+              icon="schedule"
+              title={language === 'ar' ? 'لا توجد ورديات مسجلة' : 'No shifts found'}
+              description={
+                language === 'ar'
+                  ? 'لم يتم تسجيل أي ورديات تطابق الفلتر الحالي.'
+                  : 'No shift records match your current search or filter criteria.'
+              }
             />
-            <span
-              className="material-symbols-outlined"
-              style={{
-                position: 'absolute',
-                left: isRtl ? 'auto' : '10px',
-                right: isRtl ? '10px' : 'auto',
-                top: '50%',
-                transform: 'translateY(-50%)',
-                fontSize: '18px',
-                color: 'var(--text-muted)',
-              }}
-            >
-              search
-            </span>
-          </div>
-        </div>
-
-        {loading ? (
-          <div style={{ padding: '40px', display: 'flex', justifyContent: 'center' }}>
-            <LoadingSpinner />
-          </div>
-        ) : filteredShifts.length === 0 ? (
-          <EmptyState
-            icon="schedule"
-            title={language === 'ar' ? 'لا توجد ورديات مسجلة' : 'No shifts found'}
-            description={
-              language === 'ar'
-                ? 'لم يتم تسجيل أي ورديات تطابق الفلتر الحالي.'
-                : 'No shift records match your current search or filter criteria.'
-            }
-          />
-        ) : (
-          <Table<Shift>
-            data={filteredShifts}
-            rowKey={(s) => s.id}
-            columns={[
-              {
-                key: 'staff',
-                header: language === 'ar' ? 'الموظف' : 'Staff Member',
-                render: (s) => (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <div
-                      style={{
-                        width: '32px',
-                        height: '32px',
-                        borderRadius: '8px',
-                        background: 'rgba(0, 194, 255, 0.1)',
-                        border: '1px solid rgba(0, 194, 255, 0.25)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        color: 'var(--accent-cyan)',
-                        fontSize: '12px',
-                        fontWeight: 700,
-                      }}
-                    >
-                      {(s.user?.full_name || s.user?.email || 'U').charAt(0).toUpperCase()}
-                    </div>
-                    <div>
-                      <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '13px' }}>
-                        {s.user?.full_name || s.user?.email?.split('@')[0] || 'Staff'}
-                      </div>
-                      <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{s.user?.email || ''}</div>
-                    </div>
-                  </div>
-                ),
-              },
-              {
-                key: 'started_at',
-                header: language === 'ar' ? 'وقت البدء' : 'Started At',
-                render: (s) => {
-                  const d = new Date(s.started_at);
-                  return (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                      <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '13px', fontWeight: 600, color: 'var(--accent-cyan)' }}>
-                        {d.toLocaleTimeString(language === 'ar' ? 'ar-EG' : undefined, { hour: '2-digit', minute: '2-digit' })}
-                      </span>
-                      <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                        {d.toLocaleDateString(language === 'ar' ? 'ar-EG' : undefined, { day: 'numeric', month: 'short' })}
-                      </span>
-                    </div>
-                  );
-                },
-              },
-              {
-                key: 'ended_at',
-                header: language === 'ar' ? 'وقت الإغلاق' : 'Ended At',
-                render: (s) => {
-                  if (!s.ended_at) {
-                    return (
-                      <span style={{ color: 'var(--accent-green)', fontWeight: 600, fontSize: '12px' }}>
-                        {language === 'ar' ? 'نشط حالياً' : 'In Progress'}
-                      </span>
-                    );
-                  }
-                  const d = new Date(s.ended_at);
-                  return (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                      <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
-                        {d.toLocaleTimeString(language === 'ar' ? 'ar-EG' : undefined, { hour: '2-digit', minute: '2-digit' })}
-                      </span>
-                      <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                        {d.toLocaleDateString(language === 'ar' ? 'ar-EG' : undefined, { day: 'numeric', month: 'short' })}
-                      </span>
-                    </div>
-                  );
-                },
-              },
-              {
-                key: 'opening_cash',
-                header: language === 'ar' ? 'العهدة' : 'Opening Cash',
-                align: 'right',
-                render: (s) => formatCurrency(s.opening_cash),
-              },
-              {
-                key: 'revenue',
-                header: language === 'ar' ? 'الإيرادات' : 'Revenue',
-                align: 'right',
-                render: (s) => (
-                  <span style={{ color: 'var(--accent-green)', fontWeight: 600, fontFamily: 'JetBrains Mono, monospace' }}>
-                    +{formatCurrency(s.total_revenue)}
-                  </span>
-                ),
-              },
-              {
-                key: 'expenses',
-                header: language === 'ar' ? 'المصروفات' : 'Expenses',
-                align: 'right',
-                render: (s) => (
-                  <span style={{ color: 'var(--accent-red)', fontWeight: 600, fontFamily: 'JetBrains Mono, monospace' }}>
-                    -{formatCurrency(s.total_expenses)}
-                  </span>
-                ),
-              },
-              {
-                key: 'status',
-                header: language === 'ar' ? 'الحالة' : 'Status',
-                render: (s) =>
-                  s.status === 'active' ? (
-                    <Badge label={language === 'ar' ? 'نشطة' : 'Active'} color="var(--accent-green)" bg="rgba(34, 197, 94, 0.15)" />
-                  ) : (
-                    <Badge label={language === 'ar' ? 'مغلقة' : 'Closed'} color="var(--text-secondary)" bg="rgba(255, 255, 255, 0.05)" />
-                  ),
-              },
-              {
-                key: 'actions',
-                header: '',
-                align: 'right',
-                render: (s) => (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', justifyContent: 'flex-end' }}>
-                    <button
-                      title={language === 'ar' ? 'عرض ملخص الوردية' : 'View Shift Summary'}
-                      onClick={() => handleViewSummary(s.id)}
-                      style={{
-                        background: 'rgba(0, 194, 255, 0.1)',
-                        border: '1px solid rgba(0, 194, 255, 0.2)',
-                        color: 'var(--accent-cyan)',
-                        padding: '6px 10px',
-                        borderRadius: '6px',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                        fontSize: '12px',
-                        fontWeight: 600,
-                      }}
-                    >
-                      <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
-                        receipt
-                      </span>
-                      {language === 'ar' ? 'الملخص' : 'Report'}
-                    </button>
-                    {s.status === 'active' && (
-                      <button
-                        title={language === 'ar' ? 'إغلاق الوردية' : 'Close Shift'}
-                        onClick={() => {
-                          setActiveShift(s);
-                          setShowCloseModal(true);
-                        }}
+          ) : (
+            <Table<Shift>
+              data={filteredShifts}
+              rowKey={(s) => s.id}
+              columns={[
+                {
+                  key: 'staff',
+                  header: language === 'ar' ? 'الموظف' : 'Staff Member',
+                  render: (s) => (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <div
                         style={{
-                          background: 'rgba(239, 68, 68, 0.1)',
-                          border: '1px solid rgba(239, 68, 68, 0.2)',
-                          color: 'var(--accent-red)',
+                          width: '32px',
+                          height: '32px',
+                          borderRadius: '8px',
+                          background: 'rgba(0, 194, 255, 0.1)',
+                          border: '1px solid rgba(0, 194, 255, 0.25)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: 'var(--accent-cyan)',
+                          fontSize: '12px',
+                          fontWeight: 700,
+                        }}
+                      >
+                        {(s.user?.full_name || s.user?.email || 'U').charAt(0).toUpperCase()}
+                      </div>
+                      <div>
+                        <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '13px' }}>
+                          {s.user?.full_name || s.user?.email?.split('@')[0] || 'Staff'}
+                        </div>
+                        <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{s.user?.email || ''}</div>
+                      </div>
+                    </div>
+                  ),
+                },
+                {
+                  key: 'started_at',
+                  header: language === 'ar' ? 'وقت البدء' : 'Started At',
+                  render: (s) => {
+                    const d = new Date(s.started_at);
+                    return (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                        <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '13px', fontWeight: 600, color: 'var(--accent-cyan)' }}>
+                          {d.toLocaleTimeString(language === 'ar' ? 'ar-EG' : undefined, { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                        <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                          {d.toLocaleDateString(language === 'ar' ? 'ar-EG' : undefined, { day: 'numeric', month: 'short' })}
+                        </span>
+                      </div>
+                    );
+                  },
+                },
+                {
+                  key: 'ended_at',
+                  header: language === 'ar' ? 'وقت الإغلاق' : 'Ended At',
+                  render: (s) => {
+                    if (!s.ended_at) {
+                      return (
+                        <span style={{ color: 'var(--accent-green)', fontWeight: 600, fontSize: '12px' }}>
+                          {language === 'ar' ? 'نشط حالياً' : 'In Progress'}
+                        </span>
+                      );
+                    }
+                    const d = new Date(s.ended_at);
+                    return (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                        <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                          {d.toLocaleTimeString(language === 'ar' ? 'ar-EG' : undefined, { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                        <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                          {d.toLocaleDateString(language === 'ar' ? 'ar-EG' : undefined, { day: 'numeric', month: 'short' })}
+                        </span>
+                      </div>
+                    );
+                  },
+                },
+                {
+                  key: 'opening_cash',
+                  header: language === 'ar' ? 'العهدة' : 'Opening Cash',
+                  align: 'right',
+                  render: (s) => formatCurrency(s.opening_cash),
+                },
+                {
+                  key: 'revenue',
+                  header: language === 'ar' ? 'الإيرادات' : 'Revenue',
+                  align: 'right',
+                  render: (s) => (
+                    <span style={{ color: 'var(--accent-green)', fontWeight: 600, fontFamily: 'JetBrains Mono, monospace' }}>
+                      +{formatCurrency(s.total_revenue)}
+                    </span>
+                  ),
+                },
+                {
+                  key: 'expenses',
+                  header: language === 'ar' ? 'المصروفات' : 'Expenses',
+                  align: 'right',
+                  render: (s) => (
+                    <span style={{ color: 'var(--accent-red)', fontWeight: 600, fontFamily: 'JetBrains Mono, monospace' }}>
+                      -{formatCurrency(s.total_expenses)}
+                    </span>
+                  ),
+                },
+                {
+                  key: 'status',
+                  header: language === 'ar' ? 'الحالة' : 'Status',
+                  render: (s) =>
+                    s.status === 'active' ? (
+                      <Badge label={language === 'ar' ? 'نشطة' : 'Active'} color="var(--accent-green)" bg="rgba(34, 197, 94, 0.15)" />
+                    ) : (
+                      <Badge label={language === 'ar' ? 'مغلقة' : 'Closed'} color="var(--text-secondary)" bg="rgba(255, 255, 255, 0.05)" />
+                    ),
+                },
+                {
+                  key: 'actions',
+                  header: '',
+                  align: 'right',
+                  render: (s) => (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', justifyContent: 'flex-end' }}>
+                      <button
+                        title={language === 'ar' ? 'عرض ملخص الوردية' : 'View Shift Summary'}
+                        onClick={() => handleViewSummary(s.id)}
+                        style={{
+                          background: 'rgba(0, 194, 255, 0.1)',
+                          border: '1px solid rgba(0, 194, 255, 0.2)',
+                          color: 'var(--accent-cyan)',
                           padding: '6px 10px',
                           borderRadius: '6px',
                           cursor: 'pointer',
@@ -850,18 +860,41 @@ export default function ShiftsPage() {
                         }}
                       >
                         <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
-                          lock_clock
+                          receipt
                         </span>
-                        {language === 'ar' ? 'إغلاق' : 'Close'}
+                        {language === 'ar' ? 'الملخص' : 'Report'}
                       </button>
-                    )}
-                  </div>
-                ),
-              },
-            ]}
-          />
-        )}
-      </div>
+                      {s.status === 'active' && (isAdmin || s.user_id === user?.id) && (
+                        <button
+                          title={language === 'ar' ? 'إغلاق الوردية' : 'Close Shift'}
+                          onClick={() => openCloseModalFor(s)}
+                          style={{
+                            background: 'rgba(239, 68, 68, 0.1)',
+                            border: '1px solid rgba(239, 68, 68, 0.2)',
+                            color: 'var(--accent-red)',
+                            padding: '6px 10px',
+                            borderRadius: '6px',
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            fontSize: '12px',
+                            fontWeight: 600,
+                          }}
+                        >
+                          <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>
+                            lock_clock
+                          </span>
+                          {language === 'ar' ? 'إغلاق' : 'Close'}
+                        </button>
+                      )}
+                    </div>
+                  ),
+                },
+              ]}
+            />
+          )}
+        </div>
       )}
 
       {/* MODAL 1: START SHIFT */}
@@ -943,87 +976,169 @@ export default function ShiftsPage() {
       </Modal>
 
       {/* MODAL 2: CLOSE SHIFT / CLOSE CYBER RECONCILIATION */}
-      <Modal
-        open={showCloseModal}
-        onClose={() => setShowCloseModal(false)}
-        title={
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span className="material-symbols-outlined" style={{ color: 'var(--accent-red)', fontSize: '22px' }}>
-              lock_clock
-            </span>
-            <span>{language === 'ar' ? 'إغلاق السايبر وإنهاء الوردية' : 'End Shift & Close Cyber'}</span>
-          </div>
-        }
-      >
-        <form onSubmit={handleCloseShift} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          {/* Live calculation breakdown */}
-          <div
-            style={{
-              background: 'rgba(0, 0, 0, 0.3)',
-              borderRadius: '12px',
-              padding: '16px',
-              border: '1px solid var(--border-default)',
-              fontSize: '13px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px',
+      {(() => {
+        const targetShift = closingTargetShift || activeShift;
+        const targetOpening = Number(targetShift?.opening_cash || 0);
+        const targetRev = Number(targetShift?.total_revenue || 0);
+        const targetExp = Number(targetShift?.total_expenses || 0);
+        const targetExpected = Math.max(0, Math.round((targetOpening + targetRev - targetExp) * 100) / 100);
+        const enteredCash = closingCashInput.trim() === '' ? targetExpected : Number(closingCashInput);
+        const cashDiff = !Number.isNaN(enteredCash) ? Math.round((enteredCash - targetExpected) * 100) / 100 : 0;
+        const isOwnClosingShift = targetShift?.user_id === user?.id;
+
+        return (
+          <Modal
+            open={showCloseModal}
+            onClose={() => {
+              setShowCloseModal(false);
+              setClosingTargetShift(null);
             }}
+            title={
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span className="material-symbols-outlined" style={{ color: 'var(--accent-red)', fontSize: '22px' }}>
+                  lock_clock
+                </span>
+                <span>
+                  {isOwnClosingShift
+                    ? (language === 'ar' ? 'إغلاق السايبر وإنهاء الوردية' : 'End Shift & Close Cyber')
+                    : (language === 'ar'
+                      ? `إغلاق وردية: ${targetShift?.user?.full_name || targetShift?.user?.email || ''}`
+                      : `Close Shift: ${targetShift?.user?.full_name || targetShift?.user?.email || ''}`)}
+                </span>
+              </div>
+            }
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--text-secondary)' }}>{language === 'ar' ? 'العهدة الافتتاحية:' : 'Opening Float:'}</span>
-              <span style={{ fontWeight: 600, fontFamily: 'JetBrains Mono, monospace' }}>{formatCurrency(activeOpening)}</span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--accent-green)' }}>{language === 'ar' ? '+ إجمالي الفواتير المحصلة:' : '+ Invoiced Revenue:'}</span>
-              <span style={{ fontWeight: 600, color: 'var(--accent-green)', fontFamily: 'JetBrains Mono, monospace' }}>
-                +{formatCurrency(activeRev)}
-              </span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--accent-red)' }}>{language === 'ar' ? '- إجمالي المصروفات المنفقة:' : '- Shift Expenses:'}</span>
-              <span style={{ fontWeight: 600, color: 'var(--accent-red)', fontFamily: 'JetBrains Mono, monospace' }}>
-                -{formatCurrency(activeExp)}
-              </span>
-            </div>
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                borderTop: '1px solid var(--border-default)',
-                paddingTop: '8px',
-                marginTop: '4px',
-                fontSize: '14px',
-                fontWeight: 700,
-              }}
-            >
-              <span style={{ color: 'var(--accent-cyan)' }}>{language === 'ar' ? 'المبلغ المفترض بالدرج:' : 'Expected Drawer Cash:'}</span>
-              <span style={{ color: 'var(--accent-cyan)', fontFamily: 'JetBrains Mono, monospace' }}>
-                {formatCurrency(activeExpectedCash)}
-              </span>
-            </div>
-          </div>
+            <form onSubmit={handleCloseShift} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              {/* Live calculation breakdown */}
+              <div
+                style={{
+                  background: 'rgba(0, 0, 0, 0.3)',
+                  borderRadius: '12px',
+                  padding: '16px',
+                  border: '1px solid var(--border-default)',
+                  fontSize: '13px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: 'var(--text-secondary)' }}>{language === 'ar' ? 'العهدة الافتتاحية:' : 'Opening Float:'}</span>
+                  <span style={{ fontWeight: 600, fontFamily: 'JetBrains Mono, monospace' }}>{formatCurrency(targetOpening)}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: 'var(--accent-green)' }}>{language === 'ar' ? '+ إجمالي الفواتير المحصلة:' : '+ Invoiced Revenue:'}</span>
+                  <span style={{ fontWeight: 600, color: 'var(--accent-green)', fontFamily: 'JetBrains Mono, monospace' }}>
+                    +{formatCurrency(targetRev)}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: 'var(--accent-red)' }}>{language === 'ar' ? '- إجمالي المصروفات المنفقة:' : '- Shift Expenses:'}</span>
+                  <span style={{ fontWeight: 600, color: 'var(--accent-red)', fontFamily: 'JetBrains Mono, monospace' }}>
+                    -{formatCurrency(targetExp)}
+                  </span>
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    borderTop: '1px solid var(--border-default)',
+                    paddingTop: '8px',
+                    marginTop: '4px',
+                    fontSize: '14px',
+                    fontWeight: 700,
+                  }}
+                >
+                  <span style={{ color: 'var(--accent-cyan)' }}>{language === 'ar' ? 'المبلغ المفترض بالدرج:' : 'Expected Drawer Cash:'}</span>
+                  <span style={{ color: 'var(--accent-cyan)', fontFamily: 'JetBrains Mono, monospace' }}>
+                    {formatCurrency(targetExpected)}
+                  </span>
+                </div>
+              </div>
 
-          <div style={{ fontSize: '12px', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '6px', background: 'rgba(0, 194, 255, 0.06)', border: '1px solid rgba(0, 194, 255, 0.2)', padding: '10px 14px', borderRadius: '8px' }}>
-            <span className="material-symbols-outlined" style={{ fontSize: '18px', color: 'var(--accent-cyan)' }}>
-              info
-            </span>
-            <span>
-              {language === 'ar'
-                ? 'سيتم اعتماد المبلغ المفترض بالدرج وإغلاق الوردية وتوثيق كل العمليات تلقائياً.'
-                : 'Expected cash will be recorded and the shift will be closed successfully.'}
-            </span>
-          </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '6px' }}>
+                  {language === 'ar' ? 'النقد الفعلي المعدود في الدرج' : 'Actual Counted Cash in Drawer'}
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  value={closingCashInput}
+                  onChange={(e) => setClosingCashInput(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '10px 14px',
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-default)',
+                    borderRadius: '8px',
+                    color: 'var(--text-primary)',
+                    fontSize: '16px',
+                    fontWeight: 700,
+                    fontFamily: 'JetBrains Mono, monospace',
+                  }}
+                />
+                {cashDiff !== 0 && (
+                  <div
+                    style={{
+                      marginTop: '6px',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      color: cashDiff < 0 ? 'var(--accent-red)' : 'var(--accent-green)',
+                    }}
+                  >
+                    {cashDiff < 0
+                      ? (language === 'ar' ? `عجز في الدرج: ${formatCurrency(cashDiff)}` : `Drawer Shortage: ${formatCurrency(cashDiff)}`)
+                      : (language === 'ar' ? `فائض في الدرج: +${formatCurrency(cashDiff)}` : `Drawer Overage: +${formatCurrency(cashDiff)}`)}
+                  </div>
+                )}
+              </div>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '10px' }}>
-            <Button variant="ghost" type="button" onClick={() => setShowCloseModal(false)}>
-              {language === 'ar' ? 'إلغاء' : 'Cancel'}
-            </Button>
-            <Button variant="danger" type="submit" disabled={submitting}>
-              {submitting ? (language === 'ar' ? 'جارٍ الإغلاق...' : 'Closing...') : language === 'ar' ? 'تأكيد إغلاق الوردية وتسجيل الخروج' : 'Confirm Close Shift & Logout'}
-            </Button>
-          </div>
-        </form>
-      </Modal>
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '6px' }}>
+                  {language === 'ar' ? 'ملاحظات الإغلاق (اختياري)' : 'Closing Notes (Optional)'}
+                </label>
+                <textarea
+                  rows={2}
+                  value={closeNotes}
+                  onChange={(e) => setCloseNotes(e.target.value)}
+                  placeholder={language === 'ar' ? 'سبب العجز أو الفائض أو أي ملاحظات للتسليم...' : 'Discrepancy reason or handover notes...'}
+                  style={{
+                    width: '100%',
+                    padding: '10px 14px',
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-default)',
+                    borderRadius: '8px',
+                    color: 'var(--text-primary)',
+                    fontSize: '13px',
+                    resize: 'none',
+                  }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px' }}>
+                <Button
+                  variant="ghost"
+                  type="button"
+                  onClick={() => {
+                    setShowCloseModal(false);
+                    setClosingTargetShift(null);
+                  }}
+                >
+                  {language === 'ar' ? 'إلغاء' : 'Cancel'}
+                </Button>
+                <Button variant="danger" type="submit" disabled={submitting}>
+                  {submitting
+                    ? (language === 'ar' ? 'جارٍ الإغلاق...' : 'Closing...')
+                    : isOwnClosingShift
+                      ? (language === 'ar' ? 'تأكيد إغلاق الوردية وتسجيل الخروج' : 'Confirm Close Shift & Logout')
+                      : (language === 'ar' ? 'تأكيد إغلاق وردية الموظف' : 'Confirm Close Staff Shift')}
+                </Button>
+              </div>
+            </form>
+          </Modal>
+        );
+      })()}
 
       {/* MODAL 3: RECORD EXPENSE */}
       <Modal
@@ -1380,7 +1495,7 @@ export default function ShiftsPage() {
                             {inv.session?.device?.name || 'Device'}
                           </td>
                           <td style={{ padding: '8px 12px', color: 'var(--text-secondary)' }}>
-                            {inv.session?.customer?.name || (language === 'ar' ? 'مستغل خارجي' : 'Walk-in')}
+                            {inv.session?.customer?.name || (language === 'ar' ? 'عميل عابر' : 'Walk-in')}
                           </td>
                           <td style={{ padding: '8px 12px', fontFamily: 'JetBrains Mono, monospace', color: 'var(--text-muted)' }}>
                             {new Date(inv.issued_at).toLocaleTimeString(language === 'ar' ? 'ar-EG' : undefined, { hour: '2-digit', minute: '2-digit' })}

@@ -107,11 +107,20 @@ describe('Café Table Management & Billing Integrity Suite', () => {
               data: null, // No active session!
               error: null,
             }),
+            limit: vi.fn().mockResolvedValue({
+              data: [], // No historical sessions either -> hard delete device
+              error: null,
+            }),
           };
         }
         if (table === 'devices') {
           return {
             delete: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                eq: vi.fn().mockResolvedValue({ error: null }),
+              }),
+            }),
+            update: vi.fn().mockReturnValue({
               eq: vi.fn().mockReturnValue({
                 eq: vi.fn().mockResolvedValue({ error: null }),
               }),
@@ -125,6 +134,65 @@ describe('Café Table Management & Billing Integrity Suite', () => {
 
       await deleteCafeTable(req as Request, res as Response);
       expect(res.status).toHaveBeenCalledWith(204);
+
+      (supabase as any).from = originalFrom;
+    });
+
+    it('archives backing device instead of hard-deleting when historical sessions exist', async () => {
+      const originalFrom = supabase.from;
+      const updateSpy = vi.fn().mockReturnValue({
+        eq: vi.fn().mockReturnValue({
+          eq: vi.fn().mockResolvedValue({ error: null }),
+        }),
+      });
+      const deleteSpy = vi.fn().mockReturnValue({
+        eq: vi.fn().mockReturnValue({
+          eq: vi.fn().mockResolvedValue({ error: null }),
+        }),
+      });
+
+      (supabase as any).from = vi.fn((table: string) => {
+        if (table === 'cafe_tables') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({
+              data: { id: 'table-hist', name: 'Table History', device_id: 'dev-table-hist' },
+              error: null,
+            }),
+            delete: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                eq: vi.fn().mockResolvedValue({ error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'sessions') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+            limit: vi.fn().mockResolvedValue({
+              data: [{ id: 'old-session-1' }],
+              error: null,
+            }),
+          };
+        }
+        if (table === 'devices') {
+          return {
+            update: updateSpy,
+            delete: deleteSpy,
+          };
+        }
+        return originalFrom.call(supabase, table);
+      });
+
+      req.params = { id: 'table-hist' };
+      await deleteCafeTable(req as Request, res as Response);
+
+      expect(res.status).toHaveBeenCalledWith(204);
+      expect(updateSpy).toHaveBeenCalledWith({ archived: true, status: 'offline' });
+      expect(deleteSpy).not.toHaveBeenCalled();
 
       (supabase as any).from = originalFrom;
     });

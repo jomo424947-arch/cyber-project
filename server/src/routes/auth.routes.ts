@@ -18,6 +18,9 @@ import {
   getTenants,
   updateTenantStatus,
   triggerSync,
+  cloudActivate,
+  cloudSyncPush,
+  cloudSyncPull,
 } from '../controllers/auth.controller';
 import {
   loginSchema,
@@ -55,27 +58,30 @@ const authLimiter = rateLimit({
 router.get('/status', asyncHandler(getActivationStatus));
 router.get('/employees-public', asyncHandler(listEmployeesPublic));
 router.post('/activate', authLimiter, asyncHandler(activateTenant));
+router.post('/cloud-activate', authLimiter, asyncHandler(cloudActivate));
 router.post('/login', authLimiter, validate(loginSchema), asyncHandler(login));
 router.post('/signup', authLimiter, validate(signupSchema), asyncHandler(signup));
-router.post('/refresh', asyncHandler(refresh));
+router.post('/refresh', authLimiter, asyncHandler(refresh));
 router.post('/forgot-password', authLimiter, validate(forgotPasswordSchema), asyncHandler(forgotPassword));
-router.post('/reset-password', validate(resetPasswordSchema), asyncHandler(resetPassword));
-router.post('/verify-email', validate(verifyEmailSchema), asyncHandler(verifyEmail));
+router.post('/reset-password', authLimiter, validate(resetPasswordSchema), asyncHandler(resetPassword));
+router.post('/verify-email', authLimiter, validate(verifyEmailSchema), asyncHandler(verifyEmail));
 
 // Google OAuth — GET endpoints are CSRF-exempt (no state mutation)
 router.get('/oauth/google', asyncHandler(googleLogin));
 router.get('/callback/google', asyncHandler(googleCallback));
 
-// ─── Super Admin routes (protected by SUPER_ADMIN_KEY) ─────────────────────
+// ─── Super Admin routes (protected by SUPER_ADMIN_KEY + rate limiter) ──────
 
-router.post('/register-tenant', asyncHandler(registerTenant));
-router.get('/tenants', asyncHandler(getTenants));
-router.patch('/tenants/:id/status', asyncHandler(updateTenantStatus));
+router.post('/register-tenant', authLimiter, asyncHandler(registerTenant));
+router.get('/tenants', authLimiter, asyncHandler(getTenants));
+router.patch('/tenants/:id/status', authLimiter, asyncHandler(updateTenantStatus));
 
 // ─── Protected routes (JWT required) ──────────────────────────────────────
 
 router.get('/me', verifyJWT, asyncHandler(me));
 router.post('/logout', verifyJWT, asyncHandler(logout));
 router.post('/sync', verifyJWT, asyncHandler(triggerSync));
+router.post('/cloud-sync/push', verifyJWT, asyncHandler(cloudSyncPush));
+router.get('/cloud-sync/pull', verifyJWT, asyncHandler(cloudSyncPull));
 
 export default router;

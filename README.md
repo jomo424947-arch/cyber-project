@@ -19,7 +19,7 @@ A full-stack web application for managing cyber café and gaming lounge operatio
 
 - **Device Management** — Real-time status grid (available / in use / reserved / offline)
 - **Session Tracking** — Start/end sessions with live elapsed timers
-- **Automated Billing** — Cost = duration × hourly rate (min 30 min billing), auto-generated invoices
+- **Automated Billing** — Cost = exact elapsed minutes × hourly rate (actual-minute billing, `MIN_BILLING_MINUTES = 0`), auto-generated invoices
 - **Reservation System** — Book devices with conflict detection (409 on overlap)
 - **Reports & Analytics** — Revenue summaries, device utilization, peak-hours heat map
 - **Role-Based Access** — Admin (full) / Staff (sessions, billing, reservations)

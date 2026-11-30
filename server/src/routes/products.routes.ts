@@ -24,12 +24,12 @@ const router = Router();
 router.use(verifyJWT);
 
 router.get('/', asyncHandler(listProducts));
-router.get('/sales-report', asyncHandler(getProductSalesReport));
+router.get('/sales-report', requireRole('admin'), asyncHandler(getProductSalesReport));
 router.post('/standalone-sale', validate(createStandaloneSaleSchema), asyncHandler(createStandaloneSale));
 router.post('/', requireRole('admin'), validate(createProductSchema), asyncHandler(createProduct));
 router.patch('/:id', requireRole('admin'), validate(updateProductSchema), asyncHandler(updateProduct));
-router.post('/:id/adjust-stock', validate(adjustStockSchema), asyncHandler(adjustProductStock));
-router.get('/:id/stock-logs', asyncHandler(getProductStockLogs));
+router.post('/:id/adjust-stock', requireRole('admin'), validate(adjustStockSchema), asyncHandler(adjustProductStock));
+router.get('/:id/stock-logs', requireRole('admin'), asyncHandler(getProductStockLogs));
 router.delete('/:id', requireRole('admin'), asyncHandler(deleteProduct));
 
 export default router;

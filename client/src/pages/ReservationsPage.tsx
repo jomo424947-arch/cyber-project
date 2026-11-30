@@ -128,7 +128,7 @@ export default function ReservationsPage() {
                   </span>
                 ),
               },
-              { key: 'customer', header: language === 'ar' ? 'العميل' : 'Customer', render: (r: Reservation) => r.customer?.name ?? (language === 'ar' ? 'مستغل خارجي' : 'Walk-in') },
+              { key: 'customer', header: language === 'ar' ? 'العميل' : 'Customer', render: (r: Reservation) => r.customer?.name ?? (language === 'ar' ? 'عميل عابر' : 'Walk-in') },
               { key: 'from', header: language === 'ar' ? 'من' : 'From', render: (r: Reservation) => formatDateTime(r.reserved_from) },
               { key: 'until', header: language === 'ar' ? 'إلى' : 'Until', render: (r: Reservation) => formatDateTime(r.reserved_until) },
               {

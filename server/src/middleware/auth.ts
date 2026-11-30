@@ -1,9 +1,61 @@
 import { Request, Response, NextFunction } from 'express';
 import { supabase, localDb } from '../lib/supabase';
 import { cloudSupabase } from '../lib/cloud-supabase';
-import { unauthorized, forbidden } from '../lib/errors';
+import { unauthorized, forbidden, ApiError } from '../lib/errors';
 import type { Role } from '../lib/types';
 import { verifyToken } from '../lib/local-auth';
+import { isSubscriptionExpired } from './license';
+
+interface CachedTenantStatus {
+  status: string;
+  expires_at: string | null;
+  checkedAt: number;
+}
+
+const TENANT_STATUS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const tenantStatusCache = new Map<string, CachedTenantStatus>();
+
+export function invalidateTenantStatusCache(tenantId?: string) {
+  if (tenantId) tenantStatusCache.delete(tenantId);
+  else tenantStatusCache.clear();
+}
+
+async function checkCloudTenantSubscription(tenantId: string): Promise<void> {
+  if (process.env.OFFLINE_MODE === 'true' || !cloudSupabase || !tenantId) return;
+
+  const cached = tenantStatusCache.get(tenantId);
+  let status: string | null = null;
+  let expiresAt: string | null = null;
+
+  if (cached && Date.now() - cached.checkedAt < TENANT_STATUS_CACHE_TTL_MS) {
+    status = cached.status;
+    expiresAt = cached.expires_at;
+  } else {
+    try {
+      const { data: tenant } = await cloudSupabase
+        .from('tenants')
+        .select('status, expires_at')
+        .eq('id', tenantId)
+        .maybeSingle();
+
+      if (tenant) {
+        status = tenant.status;
+        expiresAt = tenant.expires_at ?? null;
+        tenantStatusCache.set(tenantId, { status, expires_at: expiresAt, checkedAt: Date.now() });
+      }
+    } catch (err) {
+      console.warn('[auth] Cloud tenant status check skipped due to error:', err);
+      return;
+    }
+  }
+
+  if (status && status !== 'active' && status !== 'trial') {
+    throw new ApiError(402, `Subscription ${status}. Please renew your license to continue.`, 'LICENSE_SUSPENDED');
+  }
+  if (isSubscriptionExpired(expiresAt)) {
+    throw new ApiError(402, 'Your subscription has expired. Please renew your license to continue.', 'LICENSE_EXPIRED');
+  }
+}
 
 /**
  * Verifies the `Authorization: Bearer <token>` header or `sb-access-token` cookie
@@ -92,6 +144,8 @@ export async function verifyJWT(req: Request, _res: Response, next: NextFunction
 
     if (!effectiveTenantId) {
       console.warn(`[auth] User ${userId} has no tenant_id. Access will be restricted.`);
+    } else if (!req.originalUrl?.startsWith('/api/auth/logout')) {
+      await checkCloudTenantSubscription(effectiveTenantId);
     }
 
     req.user = {

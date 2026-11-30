@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -9,26 +7,42 @@
    ============================================================================ */
 :root,
 [data-theme="dark"] {
-  --bg-base: #0A0A0A; /* Deepest background — page canvas */
-  --bg-surface: #111111; /* Cards, panels, sidebars */
-  --bg-elevated: #181818; /* Hover states, modals, dropdowns */
-  --bg-input: #0A0A0A; /* Form fields */
+  --bg-base: #0A0A0A;
+  /* Deepest background — page canvas */
+  --bg-surface: #111111;
+  /* Cards, panels, sidebars */
+  --bg-elevated: #181818;
+  /* Hover states, modals, dropdowns */
+  --bg-input: #0A0A0A;
+  /* Form fields */
 
-  --accent-cyan: #00C2FF; /* Primary accent — active states, CTAs */
+  --accent-cyan: #00C2FF;
+  /* Primary accent — active states, CTAs */
   --accent-cyan-dim: rgba(0, 194, 255, 0.1);
-  --accent-orange: #FF7A00; /* Subtle cyan glow backgrounds */
-  --accent-green: #22C55E; /* Success, available status */
-  --accent-yellow: #F59E0B; /* Warning, reserved status */
-  --accent-red: #EF4444; /* Danger, in-use / error states */
-  --accent-purple: #8B5CF6; /* Secondary accent — graphs, tags */
+  --accent-orange: #FF7A00;
+  /* Subtle cyan glow backgrounds */
+  --accent-green: #22C55E;
+  /* Success, available status */
+  --accent-yellow: #F59E0B;
+  /* Warning, reserved status */
+  --accent-red: #EF4444;
+  /* Danger, in-use / error states */
+  --accent-purple: #8B5CF6;
+  /* Secondary accent — graphs, tags */
 
-  --text-primary: #FFFFFF; /* Main readable text (text-high) */
-  --text-secondary: #A1A1AA; /* Subtitles, labels, timestamps (text-medium) */
-  --text-muted: #71717A; /* Disabled, placeholder (text-disabled) */
-  --text-accent: #92d9ff; /* Highlighted text, links (primary) */
+  --text-primary: #FFFFFF;
+  /* Main readable text (text-high) */
+  --text-secondary: #A1A1AA;
+  /* Subtitles, labels, timestamps (text-medium) */
+  --text-muted: #71717A;
+  /* Disabled, placeholder (text-disabled) */
+  --text-accent: #92d9ff;
+  /* Highlighted text, links (primary) */
 
-  --border-default: rgba(255, 255, 255, 0.1); /* Subtle borders */
-  --border-glow: rgba(0, 194, 255, 0.3); /* Glowing borders on focus/active */
+  --border-default: rgba(255, 255, 255, 0.1);
+  /* Subtle borders */
+  --border-glow: rgba(0, 194, 255, 0.3);
+  /* Glowing borders on focus/active */
 
   --shadow-card: 0 4px 24px rgba(0, 0, 0, 0.4);
   --shadow-glow: 0 0 15px rgba(0, 194, 255, 0.2);
@@ -57,25 +71,39 @@
 }
 
 [data-theme="light"] {
-  --bg-base: #F3F4F6; /* Crisp clean background canvas */
-  --bg-surface: #FFFFFF; /* Pure white cards & panels */
-  --bg-elevated: #F8FAFC; /* Light gray for hover/dropdowns */
-  --bg-input: #F1F5F9; /* Light slate form fields */
+  --bg-base: #F3F4F6;
+  /* Crisp clean background canvas */
+  --bg-surface: #FFFFFF;
+  /* Pure white cards & panels */
+  --bg-elevated: #F8FAFC;
+  /* Light gray for hover/dropdowns */
+  --bg-input: #F1F5F9;
+  /* Light slate form fields */
 
-  --accent-cyan: #0284C7; /* Primary vibrant cyan/blue */
+  --accent-cyan: #0284C7;
+  /* Primary vibrant cyan/blue */
   --accent-cyan-dim: rgba(2, 132, 199, 0.12);
-  --accent-orange: #EA580C; /* Light cyan tint */
-  --accent-green: #16A34A; /* Success green */
-  --accent-yellow: #D97706; /* Warning yellow */
-  --accent-red: #DC2626; /* Danger red */
+  --accent-orange: #EA580C;
+  /* Light cyan tint */
+  --accent-green: #16A34A;
+  /* Success green */
+  --accent-yellow: #D97706;
+  /* Warning yellow */
+  --accent-red: #DC2626;
+  /* Danger red */
   --accent-purple: #7C3AED;
 
-  --text-primary: #0F172A; /* Deep dark slate for maximum readability */
-  --text-secondary: #475569; /* Medium slate subtitles */
-  --text-muted: #94A3B8; /* Muted text & placeholders */
-  --text-accent: #0284C7; /* Accent link text */
+  --text-primary: #0F172A;
+  /* Deep dark slate for maximum readability */
+  --text-secondary: #475569;
+  /* Medium slate subtitles */
+  --text-muted: #94A3B8;
+  /* Muted text & placeholders */
+  --text-accent: #0284C7;
+  /* Accent link text */
 
-  --border-default: rgba(0, 0, 0, 0.08); /* Clean light border */
+  --border-default: rgba(0, 0, 0, 0.08);
+  /* Clean light border */
   --border-glow: rgba(2, 132, 199, 0.3);
 
   --shadow-card: 0 4px 20px rgba(0, 0, 0, 0.06);
@@ -210,13 +238,16 @@ textarea {
   width: 6px;
   height: 6px;
 }
+
 ::-webkit-scrollbar-track {
   background: var(--bg-base);
 }
+
 ::-webkit-scrollbar-thumb {
   background: #353534;
   border-radius: 10px;
 }
+
 ::-webkit-scrollbar-thumb:hover {
   background: #4a4a49;
 }
@@ -227,12 +258,14 @@ textarea {
 
 /* Pulsing dot for "In Use" status badges */
 @keyframes pulse-dot {
+
   0%,
   100% {
     opacity: 1;
     transform: scale(1);
     box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.5);
   }
+
   50% {
     opacity: 0.5;
     transform: scale(0.85);
@@ -246,6 +279,7 @@ textarea {
     opacity: 0;
     transform: translateY(8px);
   }
+
   to {
     opacity: 1;
     transform: translateY(0);
@@ -257,6 +291,7 @@ textarea {
   from {
     transform: translateY(100%);
   }
+
   to {
     transform: translateY(0);
   }
@@ -274,6 +309,7 @@ textarea {
   from {
     opacity: 0;
   }
+
   to {
     opacity: 1;
   }
@@ -286,6 +322,7 @@ textarea {
     opacity: 0;
     transform: translateY(-4px);
   }
+
   to {
     max-height: 500px;
     opacity: 1;
@@ -297,6 +334,7 @@ textarea {
    Component utility classes (reused across the app)
    ============================================================================ */
 @layer components {
+
   /* Typographic scale classes */
   .ccms-title-main {
     font-family: 'Space Grotesk', sans-serif;
@@ -306,7 +344,7 @@ textarea {
     color: var(--text-primary);
     letter-spacing: -0.02em;
   }
-  
+
   .ccms-title-section {
     font-family: 'Space Grotesk', sans-serif;
     font-size: 1.1rem;
@@ -339,11 +377,12 @@ textarea {
     backdrop-filter: blur(4px);
     transition: background-color 0.3s ease, border-color 0.3s ease;
   }
+
   .ccms-card-hover:hover {
     border-color: var(--border-glow);
     background: var(--bg-elevated);
   }
-  
+
   .ccms-card-primary {
     background: var(--bg-surface);
     border: 1px solid var(--border-default);
@@ -370,6 +409,7 @@ textarea {
     position: relative;
     overflow: hidden;
   }
+
   .ccms-card-stat-hover:hover {
     border-color: var(--border-glow);
     background: var(--bg-elevated);
@@ -427,39 +467,47 @@ textarea {
     transition: all 0.2s ease;
     min-height: 40px;
   }
+
   .ccms-btn:active {
     transform: scale(0.97);
   }
+
   .ccms-btn-primary {
     background-color: #0066CC;
     background: #0066CC;
     color: #FFFFFF;
     box-shadow: 0 0 15px rgba(0, 102, 204, 0.3);
   }
+
   .ccms-btn-primary:hover {
     background-color: #0055B3;
     background: #0055B3;
     box-shadow: 0 0 25px rgba(0, 102, 204, 0.5);
     transform: translateY(-1px);
   }
+
   .ccms-btn-danger {
     background-color: var(--accent-red);
     color: #FFFFFF;
     box-shadow: 0 0 15px rgba(239, 68, 68, 0.2);
   }
+
   .ccms-btn-danger:hover {
     box-shadow: 0 0 25px rgba(239, 68, 68, 0.4);
     transform: translateY(-1px);
   }
+
   .ccms-btn-ghost {
     background-color: transparent;
     border: 1px solid var(--border-default);
     color: var(--text-primary);
   }
+
   .ccms-btn-ghost:hover {
     border-color: var(--border-glow);
     background-color: var(--accent-cyan-dim);
   }
+
   .ccms-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
@@ -480,14 +528,17 @@ textarea {
     transition: all 0.2s ease;
     min-height: 42px;
   }
+
   .ccms-input::placeholder {
     color: var(--text-muted);
   }
+
   .ccms-input:focus {
     outline: none;
     border-color: var(--accent-cyan);
     box-shadow: var(--shadow-glow);
   }
+
   select option {
     background-color: var(--bg-surface);
     color: var(--text-primary);
@@ -527,9 +578,17 @@ textarea {
   }
 
   /* Inner Glow modifiers */
-  .inner-glow-cyan { border-top: 1px solid rgba(146, 217, 255, 0.2); }
-  .inner-glow-success { border-top: 1px solid rgba(34, 197, 94, 0.2); }
-  .inner-glow-warning { border-top: 1px solid rgba(245, 158, 11, 0.2); }
+  .inner-glow-cyan {
+    border-top: 1px solid rgba(146, 217, 255, 0.2);
+  }
+
+  .inner-glow-success {
+    border-top: 1px solid rgba(34, 197, 94, 0.2);
+  }
+
+  .inner-glow-warning {
+    border-top: 1px solid rgba(245, 158, 11, 0.2);
+  }
 
   /* Redesign Typography Helpers */
   .font-headline-lg {
@@ -539,30 +598,35 @@ textarea {
     line-height: 1.2;
     letter-spacing: -0.02em;
   }
+
   .font-headline-md {
     font-family: 'Space Grotesk', sans-serif;
     font-size: 24px;
     font-weight: 600;
     line-height: 1.3;
   }
+
   .font-headline-sm {
     font-family: 'Space Grotesk', sans-serif;
     font-size: 18px;
     font-weight: 600;
     line-height: 1.4;
   }
+
   .font-body-lg {
     font-family: 'Inter', sans-serif;
     font-size: 16px;
     font-weight: 400;
     line-height: 1.6;
   }
+
   .font-body-md {
     font-family: 'Inter', sans-serif;
     font-size: 14px;
     font-weight: 400;
     line-height: 1.5;
   }
+
   .font-label-caps {
     font-family: 'JetBrains Mono', monospace;
     font-size: 12px;
@@ -571,6 +635,7 @@ textarea {
     letter-spacing: 0.1em;
     text-transform: uppercase;
   }
+
   .font-data-mono {
     font-family: 'JetBrains Mono', monospace;
     font-size: 14px;

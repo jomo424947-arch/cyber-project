@@ -1,10 +1,12 @@
 import { Request, Response } from 'express';
 import { supabase, localDb } from '../lib/supabase';
 import { badRequest, unauthorized, conflict } from '../lib/errors';
-import { hashPassword, verifyPassword, signToken, signRefreshToken, verifyRefreshToken } from '../lib/local-auth';
+import { hashPassword, verifyPassword, signToken, signRefreshToken, verifyRefreshToken, constantTimeEqual } from '../lib/local-auth';
 import crypto from 'crypto';
 import { cloudSupabase } from '../lib/cloud-supabase';
 import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus } from '../lib/database';
+import { isSubscriptionExpired } from '../middleware/license';
+import { invalidateTenantStatusCache } from '../middleware/auth';
 import '../lib/types';
 
 // ─── Cookie helpers ────────────────────────────────────────────────────────
@@ -50,12 +52,12 @@ function clearAuthCookies(res: Response) {
   res.clearCookie('sb-refresh-token', { path: '/' });
 }
 
-/** Load the full user profile row from users table. */
+/** Load the full user profile row from users table (including tenant_id). */
 async function loadUserProfile(userId: string) {
   try {
     const { data } = await supabase
       .from('users')
-      .select('id, email, full_name, role')
+      .select('id, email, full_name, role, tenant_id')
       .eq('id', userId)
       .maybeSingle();
     if (data) return data;
@@ -63,13 +65,17 @@ async function loadUserProfile(userId: string) {
     console.warn('[auth] Failed to load user profile from primary client:', err);
   }
 
-  // Fallback to local SQLite DB
-  const { data: localData } = await localDb
-    .from('users')
-    .select('id, email, full_name, role')
-    .eq('id', userId)
-    .maybeSingle();
-  return localData;
+  // Fallback to local SQLite DB (only if initialized in offline mode)
+  try {
+    const { data: localData } = await localDb
+      .from('users')
+      .select('id, email, full_name, role, tenant_id')
+      .eq('id', userId)
+      .maybeSingle();
+    return localData;
+  } catch {
+    return null;
+  }
 }
 
 // ─── POST /api/auth/login ─────────────────────────────────────────────────
@@ -106,24 +112,28 @@ export async function login(req: Request, res: Response) {
         const role = cloudUser?.role || 'admin';
         const tenantId = cloudUser?.tenant_id || null;
 
-        // Check cloud tenant subscription status FIRST
+        // Check cloud tenant subscription status & expiration FIRST
         if (tenantId) {
           const { data: cloudTenant } = await cloudSupabase
             .from('tenants')
-            .select('status, name')
+            .select('status, name, plan, expires_at')
             .eq('id', tenantId)
             .maybeSingle();
 
           if (cloudTenant) {
-            try {
-              setActiveTenantConfig({
-                tenant_id: tenantId,
-                tenant_name: cloudTenant.name || fullName,
-                owner_email: userEmail,
-                status: cloudTenant.status,
-              });
-            } catch (e) {
-              console.warn('[auth] Failed to update local tenant_config:', e);
+            if (process.env.OFFLINE_MODE === 'true') {
+              try {
+                setActiveTenantConfig({
+                  tenant_id: tenantId,
+                  tenant_name: cloudTenant.name || fullName,
+                  owner_email: userEmail,
+                  status: cloudTenant.status,
+                  plan: cloudTenant.plan,
+                  expires_at: cloudTenant.expires_at ?? null,
+                });
+              } catch (e) {
+                console.warn('[auth] Failed to update local tenant_config:', e);
+              }
             }
 
             if (cloudTenant.status !== 'active' && cloudTenant.status !== 'trial') {
@@ -135,20 +145,32 @@ export async function login(req: Request, res: Response) {
               });
               return;
             }
+
+            if (isSubscriptionExpired(cloudTenant.expires_at)) {
+              res.status(403).json({
+                error: {
+                  message: 'Your subscription has expired. Please renew your license to access the system.',
+                  code: 'SUBSCRIPTION_EXPIRED',
+                },
+              });
+              return;
+            }
           }
         }
 
-        // Cache user credentials locally in SQLite for offline access
-        try {
-          const db = getDb();
-          const localHash = hashPassword(password);
-          db.run(
-            `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
-            [userId, userEmail, fullName, role, localHash, tenantId]
-          );
-          saveDatabase();
-        } catch (e) {
-          console.warn('[auth] Failed to cache cloud user locally:', e);
+        // Cache user credentials locally in SQLite for offline access (offline mode only)
+        if (process.env.OFFLINE_MODE === 'true') {
+          try {
+            const db = getDb();
+            const localHash = hashPassword(password);
+            db.run(
+              `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
+              [userId, userEmail, fullName, role, localHash, tenantId]
+            );
+            saveDatabase();
+          } catch (e) {
+            console.warn('[auth] Failed to cache cloud user locally:', e);
+          }
         }
 
         const accessToken = signToken({ id: userId, email: userEmail, role, tenant_id: tenantId });
@@ -174,7 +196,33 @@ export async function login(req: Request, res: Response) {
     }
   }
 
-  // 2. Fall back to local SQLite DB (offline mode)
+  // 2. Fall back to local SQLite DB (offline mode only)
+  if (process.env.OFFLINE_MODE !== 'true' && cloudSupabase) {
+    throw unauthorized('Invalid email or password');
+  }
+
+  const localTenantConfig = getActiveTenantConfig();
+  if (localTenantConfig) {
+    if (localTenantConfig.status !== 'active' && localTenantConfig.status !== 'trial') {
+      res.status(403).json({
+        error: {
+          message: `Subscription ${localTenantConfig.status}. Please renew your license to access the system.`,
+          code: 'SUBSCRIPTION_INACTIVE',
+        },
+      });
+      return;
+    }
+    if (isSubscriptionExpired(localTenantConfig.expires_at)) {
+      res.status(403).json({
+        error: {
+          message: 'Your subscription has expired. Please renew your license to access the system.',
+          code: 'SUBSCRIPTION_EXPIRED',
+        },
+      });
+      return;
+    }
+  }
+
   const { data: allUsers, error: localErr } = await localDb
     .from('users')
     .select('*');
@@ -227,6 +275,24 @@ export async function signup(req: Request, res: Response): Promise<void> {
   }
 
   if (isOffline) {
+    // SECURITY: Block open self-registration once the terminal is activated or has an existing admin
+    const activeConfig = getActiveTenantConfig();
+    const { data: existingAdmins } = await localDb
+      .from('users')
+      .select('id')
+      .eq('role', 'admin')
+      .limit(1);
+
+    if (activeConfig || (existingAdmins && existingAdmins.length > 0)) {
+      res.status(403).json({
+        error: {
+          message: 'Self-registration is disabled. Please ask your café administrator to create an employee account.',
+          code: 'SIGNUP_DISABLED',
+        },
+      });
+      return;
+    }
+
     // Check if email already exists locally
     const { data: existingUser } = await supabase
       .from('users')
@@ -342,8 +408,40 @@ export async function refresh(req: Request, res: Response) {
     throw unauthorized('User profile not found.');
   }
 
-  // FIX: Include tenant_id in the refreshed token
-  const newAccessToken = signToken({ id: profile.id, email: profile.email, role: profile.role, tenant_id: (profile as any).tenant_id ?? null });
+  // SECURITY: Verify tenant subscription is still active & unexpired before minting new tokens
+  const profileTenantId = (profile as any).tenant_id ?? null;
+  if (process.env.OFFLINE_MODE === 'true') {
+    const localCfg = getActiveTenantConfig();
+    if (localCfg && ((localCfg.status !== 'active' && localCfg.status !== 'trial') || isSubscriptionExpired(localCfg.expires_at))) {
+      clearAuthCookies(res);
+      res.status(403).json({
+        error: {
+          message: 'Your subscription is inactive or expired. Please renew your license.',
+          code: 'SUBSCRIPTION_INACTIVE',
+        },
+      });
+      return;
+    }
+  } else if (cloudSupabase && profileTenantId) {
+    const { data: cloudTenant } = await cloudSupabase
+      .from('tenants')
+      .select('status, expires_at')
+      .eq('id', profileTenantId)
+      .maybeSingle();
+
+    if (cloudTenant && ((cloudTenant.status !== 'active' && cloudTenant.status !== 'trial') || isSubscriptionExpired(cloudTenant.expires_at))) {
+      clearAuthCookies(res);
+      res.status(403).json({
+        error: {
+          message: 'Your subscription is inactive or expired. Please renew your license.',
+          code: 'SUBSCRIPTION_INACTIVE',
+        },
+      });
+      return;
+    }
+  }
+
+  const newAccessToken = signToken({ id: profile.id, email: profile.email, role: profile.role, tenant_id: profileTenantId });
   const newRefreshToken = signRefreshToken({ id: profile.id });
 
   const remember = !!req.cookies?.['sb-refresh-token'];
@@ -355,7 +453,7 @@ export async function refresh(req: Request, res: Response) {
       email: profile.email,
       full_name: profile.full_name ?? profile.email.split('@')[0],
       role: profile.role,
-      tenant_id: (profile as any).tenant_id ?? null,
+      tenant_id: profileTenantId,
     },
     token: newAccessToken,
     refreshToken: newRefreshToken,
@@ -376,6 +474,7 @@ export async function me(req: Request, res: Response) {
       email: profile.email ?? req.user!.email,
       full_name: profile.full_name ?? req.user!.email.split('@')[0],
       role: profile.role ?? req.user!.role,
+      tenant_id: (profile as any).tenant_id ?? req.user!.tenant_id ?? null,
     },
   });
 }
@@ -397,8 +496,9 @@ export async function forgotPassword(req: Request, res: Response) {
   } else {
     if (!cloudSupabase) throw badRequest('Supabase cloud connection not configured');
 
+    const safeOrigin = process.env.CLIENT_ORIGIN || 'https://www.ccms-cafe.online';
     const { error } = await cloudSupabase.auth.resetPasswordForEmail(email, {
-      redirectTo: `${req.headers.origin}/reset-password`,
+      redirectTo: `${safeOrigin.replace(/\/+$/, '')}/#/reset-password`,
     });
 
     if (error) throw badRequest(error.message);
@@ -500,10 +600,11 @@ export async function googleLogin(req: Request, res: Response) {
   } else {
     if (!cloudSupabase) throw badRequest('Supabase cloud connection not configured');
 
+    const safeOrigin = process.env.CLIENT_ORIGIN || 'https://www.ccms-cafe.online';
     const { data, error } = await cloudSupabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo: `${req.headers.origin}/api/auth/callback/google`,
+        redirectTo: `${safeOrigin.replace(/\/+$/, '')}/api/auth/callback/google`,
       },
     });
 
@@ -540,12 +641,13 @@ export async function getActivationStatus(_req: Request, res: Response) {
   try {
     const config = getActiveTenantConfig();
     if (config) {
-      status = config.status || 'unactivated';
+      const expired = isSubscriptionExpired(config.expires_at);
+      status = expired ? 'suspended' : (config.status || 'unactivated');
       tenant = {
         tenant_id: config.tenant_id,
         name: config.tenant_name,
         owner_email: config.owner_email,
-        status: config.status || 'unactivated',
+        status,
         plan: config.plan || 'monthly_full',
         expires_at: config.expires_at || null,
       };
@@ -557,7 +659,7 @@ export async function getActivationStatus(_req: Request, res: Response) {
   res.json({ status, tenant });
 }
 
-/** POST /api/auth/activate — Activate app using cloud credentials. */
+/** POST /api/auth/activate — Activate desktop app using cloud credentials (via CLOUD_API_URL proxy or direct cloudSupabase). */
 export async function activateTenant(req: Request, res: Response) {
   const { email, password } = req.body;
 
@@ -565,8 +667,77 @@ export async function activateTenant(req: Request, res: Response) {
     throw badRequest('Email and password are required for activation');
   }
 
+  const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+
+  // Safe packaged Desktop path: delegate authentication & initial seed to Railway Cloud API (NO service-role key bundled on desktop)
+  if (!cloudSupabase && cloudApiUrl) {
+    const resp = await fetch(`${cloudApiUrl}/api/auth/cloud-activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    });
+    const body: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      res.status(resp.status).json(body?.error ? body : { error: { message: body?.message || 'Cloud activation failed' } });
+      return;
+    }
+
+    const { tenant, user, syncToken, devices: cloudDevices = [], products: cloudProducts = [] } = body;
+    const db = getDb();
+
+    setActiveTenantConfig({
+      tenant_id: tenant.id,
+      tenant_name: tenant.name,
+      owner_email: email,
+      status: tenant.status,
+      plan: tenant.plan || 'monthly_full',
+      expires_at: tenant.expires_at || null,
+      sync_token: syncToken || null,
+    });
+
+    const localHash = hashPassword(password);
+    db.run(
+      `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
+      [user.id, email.trim().toLowerCase(), user.full_name || email.split('@')[0], user.role || 'admin', localHash, tenant.id]
+    );
+
+    for (const dev of cloudDevices) {
+      db.run(
+        `INSERT INTO devices (id, name, type, status, specs, hourly_rate, hourly_rate_multi, archived, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name, type = excluded.type, status = excluded.status, specs = excluded.specs,
+           hourly_rate = excluded.hourly_rate, hourly_rate_multi = excluded.hourly_rate_multi,
+           archived = excluded.archived, tenant_id = excluded.tenant_id`,
+        [
+          dev.id, dev.name, dev.type, dev.status || 'available',
+          dev.specs ? JSON.stringify(dev.specs) : null,
+          dev.hourly_rate || 0, dev.hourly_rate_multi || dev.hourly_rate || 0,
+          dev.archived ? 1 : 0, tenant.id,
+        ]
+      );
+    }
+
+    for (const prod of cloudProducts) {
+      db.run(
+        `INSERT INTO products (id, name, price, cost_price, stock, tenant_id) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name, price = excluded.price, cost_price = excluded.cost_price,
+           stock = excluded.stock, tenant_id = excluded.tenant_id`,
+        [prod.id, prod.name, prod.price || 0, prod.cost_price ?? null, prod.stock || 0, tenant.id]
+      );
+    }
+
+    saveDatabase();
+    res.json({
+      success: true,
+      message: 'Application activated successfully',
+      tenant: { id: tenant.id, name: tenant.name, status: tenant.status },
+    });
+    return;
+  }
+
   if (!cloudSupabase) {
-    throw badRequest('Supabase cloud connection not configured in .env');
+    throw badRequest('Cloud connection not configured (set CLOUD_API_URL or Supabase credentials)');
   }
 
   // 1. Authenticate with Supabase Cloud
@@ -592,10 +763,10 @@ export async function activateTenant(req: Request, res: Response) {
     throw unauthorized('This account is not associated with any cyber café tenant');
   }
 
-  // 3. Load tenant status from cloud DB
+  // 3. Load tenant status, plan & expiration from cloud DB
   const { data: tenant, error: tenantErr } = await cloudSupabase
     .from('tenants')
-    .select('id, name, status')
+    .select('id, name, status, plan, expires_at')
     .eq('id', cloudUser.tenant_id)
     .maybeSingle();
 
@@ -613,6 +784,16 @@ export async function activateTenant(req: Request, res: Response) {
     return;
   }
 
+  if (isSubscriptionExpired(tenant.expires_at)) {
+    res.status(403).json({
+      error: {
+        message: 'Activation failed: This subscription has expired. Please renew your license.',
+        code: 'SUBSCRIPTION_EXPIRED',
+      },
+    });
+    return;
+  }
+
   // 4. Save to local SQLite database
   const db = getDb();
 
@@ -622,6 +803,8 @@ export async function activateTenant(req: Request, res: Response) {
     tenant_name: tenant.name,
     owner_email: email,
     status: tenant.status,
+    plan: tenant.plan || 'monthly_full',
+    expires_at: tenant.expires_at || null,
   });
 
   // Hash password and store user locally so they can log in offline
@@ -742,7 +925,7 @@ export async function registerTenant(req: Request, res: Response) {
   if (!expectedKey) {
     throw new Error('SUPER_ADMIN_KEY is not configured. Super Admin endpoints are disabled.');
   }
-  if (!secretKey || secretKey !== expectedKey) {
+  if (!secretKey || typeof secretKey !== 'string' || !constantTimeEqual(secretKey, expectedKey)) {
     throw unauthorized('Invalid Super Admin Secret Key passcode');
   }
 
@@ -837,7 +1020,7 @@ export async function getTenants(req: Request, res: Response) {
   if (!expectedKey) {
     throw new Error('SUPER_ADMIN_KEY is not configured. Super Admin endpoints are disabled.');
   }
-  if (!secretKey || secretKey !== expectedKey) {
+  if (!secretKey || typeof secretKey !== 'string' || !constantTimeEqual(secretKey, expectedKey)) {
     throw unauthorized('Invalid Super Admin Secret Key passcode');
   }
 
@@ -891,7 +1074,7 @@ export async function updateTenantStatus(req: Request, res: Response) {
   if (!expectedKey) {
     throw new Error('SUPER_ADMIN_KEY is not configured. Super Admin endpoints are disabled.');
   }
-  if (!secretKey || secretKey !== expectedKey) {
+  if (!secretKey || typeof secretKey !== 'string' || !constantTimeEqual(secretKey, expectedKey)) {
     throw unauthorized('Invalid Super Admin Secret Key passcode');
   }
 
@@ -991,11 +1174,219 @@ export async function updateTenantStatus(req: Request, res: Response) {
   }
 
   const resultTenant = data?.[0] || { id: cleanId, ...updateFields };
+  invalidateTenantStatusCache(cleanId);
 
   res.json({
     success: true,
     message: 'Tenant subscription updated successfully',
     tenant: resultTenant,
+  });
+}
+
+// ─── CLOUD SYNC PROXY ENDPOINTS (For Desktop clients without service-role key) ─
+
+const ALLOWED_SYNC_TABLES = new Set([
+  'users',
+  'devices',
+  'customers',
+  'sessions',
+  'invoices',
+  'reservations',
+  'products',
+  'rooms',
+  'cafe_tables',
+  'shifts',
+  'shift_expenses',
+  'standalone_orders',
+  'session_transfers',
+  'session_pauses',
+  'product_stock_logs',
+  'session_orders',
+  'session_audit_log',
+  'monthly_closings',
+]);
+
+const TENANT_SCOPED_SYNC_TABLES = new Set([
+  'users',
+  'devices',
+  'customers',
+  'sessions',
+  'invoices',
+  'reservations',
+  'products',
+  'rooms',
+  'cafe_tables',
+  'shifts',
+  'shift_expenses',
+  'standalone_orders',
+  'session_transfers',
+  'session_pauses',
+  'product_stock_logs',
+  'monthly_closings',
+]);
+
+/** POST /api/auth/cloud-activate — Cloud-hosted activation endpoint for Desktop clients. */
+export async function cloudActivate(req: Request, res: Response) {
+  const { email, password } = req.body;
+  if (!email || !password) throw badRequest('Email and password are required');
+  if (!cloudSupabase) throw badRequest('Cloud Supabase not configured');
+
+  const { data: authData, error: authErr } = await cloudSupabase.auth.signInWithPassword({
+    email: String(email).trim().toLowerCase(),
+    password,
+  });
+  if (authErr || !authData.session) throw unauthorized('Invalid cloud email or password');
+
+  const userId = authData.user.id;
+  const { data: cloudUser } = await cloudSupabase
+    .from('users')
+    .select('id, email, full_name, role, tenant_id')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (!cloudUser || !cloudUser.tenant_id) {
+    throw unauthorized('This account is not associated with any cyber café tenant');
+  }
+
+  const { data: tenant } = await cloudSupabase
+    .from('tenants')
+    .select('id, name, status, plan, expires_at')
+    .eq('id', cloudUser.tenant_id)
+    .maybeSingle();
+
+  if (!tenant) throw unauthorized('Failed to load tenant profile');
+  if (tenant.status !== 'active' && tenant.status !== 'trial') {
+    res.status(403).json({ error: { message: `Subscription ${tenant.status}.`, code: 'SUBSCRIPTION_INACTIVE' } });
+    return;
+  }
+  if (isSubscriptionExpired(tenant.expires_at)) {
+    res.status(403).json({ error: { message: 'Subscription expired.', code: 'SUBSCRIPTION_EXPIRED' } });
+    return;
+  }
+
+  const [devRes, prodRes] = await Promise.all([
+    cloudSupabase.from('devices').select('*').eq('tenant_id', tenant.id),
+    cloudSupabase.from('products').select('*').eq('tenant_id', tenant.id),
+  ]);
+
+  const syncToken = signToken({
+    id: cloudUser.id,
+    email: cloudUser.email,
+    role: cloudUser.role,
+    tenant_id: tenant.id,
+  });
+
+  res.json({
+    success: true,
+    tenant,
+    user: { id: cloudUser.id, email: cloudUser.email, full_name: cloudUser.full_name, role: cloudUser.role },
+    syncToken,
+    devices: devRes.data || [],
+    products: prodRes.data || [],
+  });
+}
+
+/** POST /api/auth/cloud-sync/push — Tenant-scoped push proxy for Desktop sync engine. */
+export async function cloudSyncPush(req: Request, res: Response) {
+  if (!cloudSupabase) throw badRequest('Cloud Supabase not configured');
+  const tenantId = req.user?.tenant_id;
+  if (!tenantId) throw unauthorized('Missing tenant scope');
+
+  const { items } = req.body as {
+    items?: Array<{ queueId: number; table_name: string; record_id: string; operation: string; record?: Record<string, any> }>;
+  };
+  if (!Array.isArray(items)) throw badRequest('items array required');
+
+  const results: Array<{ queueId: number; success: boolean; error?: string }> = [];
+
+  for (const item of items.slice(0, 100)) {
+    const { queueId, table_name, record_id, operation, record } = item;
+    if (!ALLOWED_SYNC_TABLES.has(table_name)) {
+      results.push({ queueId, success: false, error: `Disallowed table: ${table_name}` });
+      continue;
+    }
+
+    try {
+      if (operation === 'DELETE') {
+        let q = cloudSupabase.from(table_name).delete().eq('id', record_id);
+        if (TENANT_SCOPED_SYNC_TABLES.has(table_name)) {
+          q = q.eq('tenant_id', tenantId);
+        }
+        const { error } = await q;
+        if (error) throw error;
+        results.push({ queueId, success: true });
+      } else if (record) {
+        const sanitized = { ...record };
+        delete sanitized.synced;
+        delete sanitized.synced_at;
+        delete sanitized.password_hash;
+        if (TENANT_SCOPED_SYNC_TABLES.has(table_name)) {
+          sanitized.tenant_id = tenantId; // Force caller's authenticated tenant_id
+        }
+        const { error } = await cloudSupabase.from(table_name).upsert(sanitized);
+        if (error) throw error;
+        results.push({ queueId, success: true });
+      } else {
+        results.push({ queueId, success: true });
+      }
+    } catch (err: any) {
+      results.push({ queueId, success: false, error: err?.message || 'Sync item failed' });
+    }
+  }
+
+  res.json({ success: true, results });
+}
+
+/** GET /api/auth/cloud-sync/pull — Tenant-scoped pull proxy for Desktop sync engine. */
+export async function cloudSyncPull(req: Request, res: Response) {
+  if (!cloudSupabase) throw badRequest('Cloud Supabase not configured');
+  const tenantId = req.user?.tenant_id;
+  if (!tenantId) throw unauthorized('Missing tenant scope');
+
+  const [tenantRes, usersRes, devicesRes, customersRes, productsRes, roomsRes, tablesRes, shiftsRes, sessionsRes, invoicesRes, reservationsRes, expensesRes, ordersRes, standaloneRes, transfersRes, pausesRes, stockLogsRes, closingsRes] =
+    await Promise.all([
+      cloudSupabase.from('tenants').select('status, plan, expires_at').eq('id', tenantId).maybeSingle(),
+      cloudSupabase.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId),
+      cloudSupabase.from('devices').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('customers').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('products').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('cafe_tables').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('invoices').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('reservations').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('shift_expenses').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('session_orders').select('*, session:sessions!inner(tenant_id)').eq('session.tenant_id', tenantId),
+      cloudSupabase.from('standalone_orders').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('session_transfers').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('session_pauses').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('product_stock_logs').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('monthly_closings').select('*').eq('tenant_id', tenantId),
+    ]);
+
+  res.json({
+    success: true,
+    tenant: tenantRes.data || null,
+    data: {
+      users: usersRes.data || [],
+      devices: devicesRes.data || [],
+      customers: customersRes.data || [],
+      products: productsRes.data || [],
+      rooms: roomsRes.data || [],
+      cafe_tables: tablesRes.data || [],
+      shifts: shiftsRes.data || [],
+      sessions: sessionsRes.data || [],
+      invoices: invoicesRes.data || [],
+      reservations: reservationsRes.data || [],
+      shift_expenses: expensesRes.data || [],
+      session_orders: ordersRes.data || [],
+      standalone_orders: standaloneRes.data || [],
+      session_transfers: transfersRes.data || [],
+      session_pauses: pausesRes.data || [],
+      product_stock_logs: stockLogsRes.data || [],
+      monthly_closings: closingsRes.data || [],
+    },
   });
 }
 

@@ -241,4 +241,44 @@ describe('Data Integrity & Concurrency Operations', () => {
       expect(isLocalRecordPendingSync('products', productId)).toBe(true);
     });
   });
+
+  describe('5. Phase 4 — Batch Joins & SQL Identifier Sanitization', () => {
+    it('resolves nested joins (invoices -> session -> device & customer) via batch IN queries', async () => {
+      const db = getDb();
+      db.run(`DELETE FROM invoices;`);
+      db.run(`DELETE FROM sessions;`);
+      db.run(`DELETE FROM customers;`);
+
+      db.run(`INSERT INTO devices (id, name, type, status, tenant_id) VALUES ('bj-dev-1', 'PS5 Alpha', 'console', 'available', ?)`, [testTenantId]);
+      db.run(`INSERT INTO customers (id, username, name, tenant_id) VALUES ('bj-cust-1', 'ali_gamer', 'Ali', ?)`, [testTenantId]);
+      db.run(`INSERT INTO sessions (id, device_id, customer_id, status, tenant_id) VALUES ('bj-sess-1', 'bj-dev-1', 'bj-cust-1', 'ended', ?)`, [testTenantId]);
+      db.run(`INSERT INTO invoices (id, session_id, amount, paid, tenant_id) VALUES ('bj-inv-1', 'bj-sess-1', 120, 1, ?)`, [testTenantId]);
+
+      const { data, error } = await localDb
+        .from('invoices')
+        .select('id, amount, session:sessions(id, device:devices(id, name), customer:customers(id, name))')
+        .eq('tenant_id', testTenantId);
+
+      expect(error).toBeNull();
+      expect(data).toHaveLength(1);
+      expect(data[0].id).toBe('bj-inv-1');
+      expect(data[0].session).toBeTruthy();
+      expect(data[0].session.device).toEqual({ id: 'bj-dev-1', name: 'PS5 Alpha' });
+      expect(data[0].session.customer).toEqual({ id: 'bj-cust-1', name: 'Ali' });
+    });
+
+    it('rejects malicious SQL identifiers in column filters and .or() expressions', async () => {
+      const { error: badEqErr } = await localDb
+        .from('devices')
+        .select('*')
+        .eq('name"; DROP TABLE devices; --', 'x');
+      expect(badEqErr).toBeTruthy();
+
+      const { error: badOrErr } = await localDb
+        .from('devices')
+        .select('*')
+        .or('name"; DROP TABLE devices;--.eq.foo');
+      expect(badOrErr).toBeTruthy();
+    });
+  });
 });

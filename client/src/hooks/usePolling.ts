@@ -42,7 +42,13 @@ export function usePolling(
       }
     };
 
+    let lastTriggeredAt = 0;
+
     const triggerInstantRefresh = () => {
+      const now = Date.now();
+      // Debounce back-to-back visibilitychange + focus events to prevent duplicate bursts
+      if (now - lastTriggeredAt < 1000) return;
+      lastTriggeredAt = now;
       refetchRef.current();
       stopInterval();
       startInterval();

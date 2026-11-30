@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { notFound, badRequest, conflict, forbidden } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
+import { assertPeriodNotClosed } from './monthly-closings.controller';
 import type { DbShift, DbShiftExpense } from '../lib/types';
 
 /** GET /api/shifts — List shifts with optional filters. */
@@ -171,8 +172,8 @@ export async function closeShift(req: Request, res: Response) {
   if (fetchErr) throw fetchErr;
   if (!shift) throw notFound('Shift not found');
 
-  if (req.user!.role !== 'admin' && shift.user_id !== req.user!.id && shift.tenant_id !== req.user!.tenant_id) {
-    throw forbidden('You can only close shifts within your branch');
+  if (req.user!.role !== 'admin' && shift.user_id !== req.user!.id) {
+    throw forbidden('You can only close your own shift');
   }
 
   if (shift.status === 'closed') {
@@ -439,6 +440,11 @@ export async function createShiftExpense(req: Request, res: Response) {
 
   if (shiftErr) throw shiftErr;
   if (!shift) throw notFound('Shift not found');
+  if (shift.status === 'closed') {
+    throw badRequest('Cannot add expenses to a closed shift', 'SHIFT_CLOSED');
+  }
+
+  await assertPeriodNotClosed(req.user!.tenant_id, new Date());
 
   const expenseAmount = Number(amount);
   if (isNaN(expenseAmount) || expenseAmount <= 0) {
@@ -510,6 +516,8 @@ export async function createQuickExpense(req: Request, res: Response) {
     throw badRequest('No active shift found. Please start a shift first before recording expenses.');
   }
 
+  await assertPeriodNotClosed(req.user!.tenant_id, new Date());
+
   const expenseAmount = Number(amount);
   if (isNaN(expenseAmount) || expenseAmount <= 0) {
     throw badRequest('Amount must be a positive number');
@@ -566,6 +574,21 @@ export async function deleteShiftExpense(req: Request, res: Response) {
     throw forbidden('You can only delete your own expenses');
   }
 
+  // Reject deleting expenses from a closed shift
+  const { data: parentShift, error: parentShiftErr } = await supabase
+    .from('shifts')
+    .select('id, status')
+    .eq('id', id)
+    .eq('tenant_id', req.user!.tenant_id)
+    .maybeSingle();
+
+  if (parentShiftErr) throw parentShiftErr;
+  if (parentShift?.status === 'closed') {
+    throw badRequest('Cannot delete expenses from a closed shift', 'SHIFT_CLOSED');
+  }
+
+  await assertPeriodNotClosed(req.user!.tenant_id, expense.created_at || new Date());
+
   const { error: delErr } = await supabase
     .from('shift_expenses')
     .delete()
@@ -574,20 +597,15 @@ export async function deleteShiftExpense(req: Request, res: Response) {
 
   if (delErr) throw delErr;
 
-  // Recalculate total_expenses on shift
-  const { data: remainingExpenses } = await supabase
-    .from('shift_expenses')
-    .select('amount')
-    .eq('shift_id', id)
-    .eq('tenant_id', req.user!.tenant_id);
-
-  const updatedTotal = (remainingExpenses || []).reduce((acc: number, exp: any) => acc + Number(exp.amount || 0), 0);
-
-  await supabase
-    .from('shifts')
-    .update({ total_expenses: updatedTotal })
-    .eq('id', id)
-    .eq('tenant_id', req.user!.tenant_id);
+  // Atomically decrement total_expenses on shift (prevents concurrent lost updates)
+  const { error: expRpcErr } = await supabase.rpc('increment_shift_expenses', {
+    p_shift_id: id,
+    p_amount: -Number(expense.amount || 0),
+    p_tenant_id: req.user!.tenant_id,
+  });
+  if (expRpcErr) {
+    console.error('[shifts] Failed to atomically decrement shift expenses:', expRpcErr);
+  }
 
   res.json({ success: true, message: 'Expense deleted successfully' });
 }

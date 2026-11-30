@@ -1,26 +1,28 @@
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { lazy, Suspense } from 'react';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from './context/AuthContext';
 import { LoadingSpinner } from './components/ui/LoadingSpinner';
 import { UpdateNotification } from './components/UpdateNotification';
 
 import AuthPage from './pages/AuthPage';
-import LandingPage from './pages/LandingPage';
-import DownloadPage from './pages/DownloadPage';
-import DashboardPage from './pages/DashboardPage';
-import RoomsPage from './pages/RoomsPage';
-import CafeTablesPage from './pages/CafeTablesPage';
-import DevicesPage from './pages/DevicesPage';
-import SessionsPage from './pages/SessionsPage';
-import ProductsPage from './pages/ProductsPage';
-import BillingPage from './pages/BillingPage';
-import ReportsPage from './pages/ReportsPage';
-import SettingsPage from './pages/SettingsPage';
-import PricingPage from './pages/PricingPage';
-import EmployeesPage from './pages/EmployeesPage';
-import CustomerProfilePage from './pages/CustomerProfilePage';
-import SuperAdminPage from './pages/SuperAdminPage';
-import ShiftsPage from './pages/ShiftsPage';
-import ExpensesPage from './pages/ExpensesPage';
+
+const LandingPage = lazy(() => import('./pages/LandingPage'));
+const DownloadPage = lazy(() => import('./pages/DownloadPage'));
+const DashboardPage = lazy(() => import('./pages/DashboardPage'));
+const RoomsPage = lazy(() => import('./pages/RoomsPage'));
+const CafeTablesPage = lazy(() => import('./pages/CafeTablesPage'));
+const DevicesPage = lazy(() => import('./pages/DevicesPage'));
+const SessionsPage = lazy(() => import('./pages/SessionsPage'));
+const ProductsPage = lazy(() => import('./pages/ProductsPage'));
+const BillingPage = lazy(() => import('./pages/BillingPage'));
+const ReportsPage = lazy(() => import('./pages/ReportsPage'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
+const PricingPage = lazy(() => import('./pages/PricingPage'));
+const EmployeesPage = lazy(() => import('./pages/EmployeesPage'));
+const CustomerProfilePage = lazy(() => import('./pages/CustomerProfilePage'));
+const SuperAdminPage = lazy(() => import('./pages/SuperAdminPage'));
+const ShiftsPage = lazy(() => import('./pages/ShiftsPage'));
+const ExpensesPage = lazy(() => import('./pages/ExpensesPage'));
 
 /** Wraps a page with the auth gate — redirects to /login if not authenticated. */
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
@@ -202,6 +204,7 @@ function ServerOfflineScreen() {
 
 export default function App() {
   const { isAuthenticated, isActivated, activationStatus, loading, serverOffline } = useAuth();
+  const location = useLocation();
 
   // Show loading spinner while checking auth state
   if (loading) return <FullPageLoader />;
@@ -209,7 +212,7 @@ export default function App() {
   // Show server offline screen when backend is unreachable
   if (serverOffline) return <ServerOfflineScreen />;
 
-  const isSuperAdminRoute = window.location.href.includes('super-admin');
+  const isSuperAdminRoute = location.pathname === '/super-admin';
   const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
 
   // Device activation is only required on local offline Desktop Electron terminals
@@ -224,54 +227,56 @@ export default function App() {
   return (
     <>
       <UpdateNotification />
-      <Routes>
-        <Route
-          path="/login"
-          element={isAuthenticated ? <Navigate to="/dashboard" replace /> : <AuthPage />}
-        />
+      <Suspense fallback={<FullPageLoader />}>
+        <Routes>
+          <Route
+            path="/login"
+            element={isAuthenticated ? <Navigate to="/dashboard" replace /> : <AuthPage />}
+          />
 
-        <Route path="/download" element={<DownloadPage />} />
-        <Route path="/downloads" element={<Navigate to="/download" replace />} />
+          <Route path="/download" element={<DownloadPage />} />
+          <Route path="/downloads" element={<Navigate to="/download" replace />} />
 
-        {/* These routes intentionally render AuthPage — the page itself
-            reads ?view=reset or the URL hash to show the correct form. */}
-        <Route path="/reset-password" element={<AuthPage />} />
-        <Route path="/verify-email" element={<AuthPage />} />
+          {/* These routes intentionally render AuthPage — the page itself
+              reads ?view=reset or the URL hash to show the correct form. */}
+          <Route path="/reset-password" element={<AuthPage />} />
+          <Route path="/verify-email" element={<AuthPage />} />
 
-        <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
-        <Route path="/rooms" element={<ProtectedRoute><RoomsPage /></ProtectedRoute>} />
-        <Route path="/cafe-tables" element={<ProtectedRoute><CafeTablesPage /></ProtectedRoute>} />
-        <Route path="/devices" element={<ProtectedRoute><DevicesPage /></ProtectedRoute>} />
-        <Route path="/sessions" element={<ProtectedRoute><SessionsPage /></ProtectedRoute>} />
-        <Route path="/products" element={<ProtectedRoute><ProductsPage /></ProtectedRoute>} />
-        <Route path="/billing" element={<AdminRoute><BillingPage /></AdminRoute>} />
-        <Route path="/shifts" element={<ProtectedRoute><ShiftsPage /></ProtectedRoute>} />
-        <Route path="/expenses" element={<AdminRoute><ExpensesPage /></AdminRoute>} />
-        <Route path="/monthly-closings" element={<Navigate to="/billing?tab=monthly" replace />} />
-        <Route path="/reports" element={<AdminRoute><ReportsPage /></AdminRoute>} />
-        <Route path="/settings" element={<AdminRoute><SettingsPage /></AdminRoute>} />
-        <Route path="/pricing" element={<AdminRoute><PricingPage /></AdminRoute>} />
-        <Route path="/employees" element={<AdminRoute><EmployeesPage /></AdminRoute>} />
-        <Route path="/super-admin" element={<SuperAdminPage />} />
-        <Route path="/customers/:id" element={<ProtectedRoute><CustomerProfilePage /></ProtectedRoute>} />
+          <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
+          <Route path="/rooms" element={<ProtectedRoute><RoomsPage /></ProtectedRoute>} />
+          <Route path="/cafe-tables" element={<ProtectedRoute><CafeTablesPage /></ProtectedRoute>} />
+          <Route path="/devices" element={<ProtectedRoute><DevicesPage /></ProtectedRoute>} />
+          <Route path="/sessions" element={<ProtectedRoute><SessionsPage /></ProtectedRoute>} />
+          <Route path="/products" element={<ProtectedRoute><ProductsPage /></ProtectedRoute>} />
+          <Route path="/billing" element={<AdminRoute><BillingPage /></AdminRoute>} />
+          <Route path="/shifts" element={<ProtectedRoute><ShiftsPage /></ProtectedRoute>} />
+          <Route path="/expenses" element={<AdminRoute><ExpensesPage /></AdminRoute>} />
+          <Route path="/monthly-closings" element={<Navigate to="/billing?tab=monthly" replace />} />
+          <Route path="/reports" element={<AdminRoute><ReportsPage /></AdminRoute>} />
+          <Route path="/settings" element={<AdminRoute><SettingsPage /></AdminRoute>} />
+          <Route path="/pricing" element={<AdminRoute><PricingPage /></AdminRoute>} />
+          <Route path="/employees" element={<AdminRoute><EmployeesPage /></AdminRoute>} />
+          <Route path="/super-admin" element={<SuperAdminPage />} />
+          <Route path="/customers/:id" element={<ProtectedRoute><CustomerProfilePage /></ProtectedRoute>} />
 
-        <Route
-          path="/"
-          element={
-            isElectron
-              ? <Navigate to={isAuthenticated ? '/dashboard' : '/login'} replace />
-              : isAuthenticated
-                ? <Navigate to="/dashboard" replace />
-                : <LandingPage />
-          }
-        />
-        <Route path="/welcome" element={<LandingPage />} />
-        <Route path="/features" element={<LandingPage initialSection="features" />} />
-        <Route path="/demo-video" element={<LandingPage initialSection="demo-video" />} />
-        <Route path="/trial" element={<LandingPage initialSection="trial" />} />
-        <Route path="/contact" element={<LandingPage initialSection="contact" />} />
-        <Route path="*" element={<Navigate to={isElectron ? '/login' : '/'} replace />} />
-      </Routes>
+          <Route
+            path="/"
+            element={
+              isElectron
+                ? <Navigate to={isAuthenticated ? '/dashboard' : '/login'} replace />
+                : isAuthenticated
+                  ? <Navigate to="/dashboard" replace />
+                  : <LandingPage />
+            }
+          />
+          <Route path="/welcome" element={<LandingPage />} />
+          <Route path="/features" element={<LandingPage initialSection="features" />} />
+          <Route path="/demo-video" element={<LandingPage initialSection="demo-video" />} />
+          <Route path="/trial" element={<LandingPage initialSection="trial" />} />
+          <Route path="/contact" element={<LandingPage initialSection="contact" />} />
+          <Route path="*" element={<Navigate to={isElectron ? '/login' : '/'} replace />} />
+        </Routes>
+      </Suspense>
     </>
   );
 }

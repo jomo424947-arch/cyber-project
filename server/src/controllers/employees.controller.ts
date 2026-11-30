@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { supabase, localDb } from '../lib/supabase';
-import { badRequest, unauthorized, conflict } from '../lib/errors';
+import { badRequest, unauthorized, conflict, notFound } from '../lib/errors';
 import { hashPassword } from '../lib/local-auth';
 import { cloudSupabase } from '../lib/cloud-supabase';
 import { getDb, saveDatabase, getActiveTenantId } from '../lib/database';
@@ -8,8 +8,8 @@ import crypto from 'crypto';
 
 /**
  * GET /api/employees
- * List all registered employees.
- * Returns local data immediately; cloud sync runs in the background.
+ * List all registered employees for the current tenant.
+ * Uses cloud Supabase directly when running in cloud mode; uses local SQLite + background sync in offline mode.
  */
 export async function listEmployees(req: Request, res: Response) {
   const tenantId = req.user?.tenant_id;
@@ -20,14 +20,29 @@ export async function listEmployees(req: Request, res: Response) {
     return;
   }
 
+  const isOffline = process.env.OFFLINE_MODE === 'true';
+  if (!isOffline && cloudSupabase) {
+    const { data: cloudUsers, error } = await cloudSupabase
+      .from('users')
+      .select('id, email, full_name, role, created_at')
+      .eq('tenant_id', tenantId)
+      .order('created_at', { ascending: false });
+
+    if (error) throw badRequest(error.message);
+    res.json(cloudUsers || []);
+    return;
+  }
+
   const db = getDb();
 
   // Return local data immediately
-  let query = localDb.from('users').select('id, email, full_name, role, created_at').eq('tenant_id', tenantId);
-  const { data: users, error } = await query;
+  const { data: users, error } = await localDb
+    .from('users')
+    .select('id, email, full_name, role, created_at')
+    .eq('tenant_id', tenantId);
 
   if (error) throw badRequest(error.message);
-  res.json(users);
+  res.json(users || []);
 
   // Fire-and-forget: sync from cloud in the background
   if (cloudSupabase && tenantId) {
@@ -40,6 +55,7 @@ export async function listEmployees(req: Request, res: Response) {
 /**
  * POST /api/employees
  * Create a new employee (Admin only).
+ * Enforces strict tenant isolation: never overwrites passwords or steals existing accounts belonging to other tenants.
  */
 export async function createEmployee(req: Request, res: Response) {
   const { email, password, full_name, role } = req.body;
@@ -55,20 +71,41 @@ export async function createEmployee(req: Request, res: Response) {
     throw badRequest('Cannot create employee: your account has no tenant association');
   }
 
-  const db = getDb();
+  const isOffline = process.env.OFFLINE_MODE === 'true';
 
-  // Check if email already exists locally in this tenant
-  const { data: existingUser } = await localDb.from('users').select('id').eq('email', cleanEmail).eq('tenant_id', tenantId).maybeSingle();
+  // Check if email already exists locally in this tenant (when offline DB is active)
+  if (isOffline) {
+    const { data: existingLocal } = await localDb
+      .from('users')
+      .select('id, tenant_id')
+      .eq('email', cleanEmail)
+      .maybeSingle();
 
-  if (existingUser) {
-    throw conflict('An employee with this email already exists');
+    if (existingLocal) {
+      throw conflict('An employee with this email already exists');
+    }
   }
 
   const passwordHash = hashPassword(password);
   let userId: string = crypto.randomUUID();
+  const resolvedFullName = full_name || cleanEmail.split('@')[0];
 
-  // Try creating in Supabase Cloud if cloudSupabase is configured
+  // Create in Supabase Cloud if cloudSupabase is configured
   if (cloudSupabase) {
+    // SECURITY: Check cloud users table FIRST to prevent cross-tenant account hijacking
+    const { data: existingCloudUser, error: existingCloudErr } = await cloudSupabase
+      .from('users')
+      .select('id, tenant_id')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+
+    if (existingCloudErr) {
+      if (!isOffline) throw badRequest(existingCloudErr.message);
+      console.warn('[employees] Cloud lookup failed, proceeding locally:', existingCloudErr.message);
+    } else if (existingCloudUser) {
+      throw conflict('An account with this email already exists');
+    }
+
     try {
       const { data: authData, error: authErr } = await cloudSupabase.auth.admin.createUser({
         email: cleanEmail,
@@ -76,57 +113,62 @@ export async function createEmployee(req: Request, res: Response) {
         email_confirm: true,
       });
 
-      if (authData?.user) {
-        userId = authData.user.id as any;
-      } else if (authErr) {
-        // If user already exists in auth, look up their auth ID so the foreign key constraint succeeds
-        try {
-          const { data: listData } = await cloudSupabase.auth.admin.listUsers();
-          const existingAuthUser = listData?.users?.find(
-            (u) => u.email?.toLowerCase() === cleanEmail
-          );
-          if (existingAuthUser) {
-            userId = existingAuthUser.id;
-            // Update their password in auth
-            await cloudSupabase.auth.admin.updateUserById(userId, { password });
-          }
-        } catch (lookupErr: any) {
-          console.warn('[employees] Auth user lookup failed:', lookupErr.message);
+      if (authErr || !authData?.user) {
+        // SECURITY: Never look up and overwrite passwords of existing auth users across tenants
+        const msg = authErr?.message || 'Failed to create employee account';
+        if (/already|exists|registered/i.test(msg)) {
+          throw conflict('An account with this email already exists');
+        }
+        if (!isOffline) {
+          throw badRequest(msg);
+        }
+        console.warn('[employees] Cloud auth createUser failed in offline mode, caching locally:', msg);
+      } else {
+        userId = authData.user.id;
+
+        const { error: cloudDbErr } = await cloudSupabase.from('users').insert({
+          id: userId,
+          email: cleanEmail,
+          full_name: resolvedFullName,
+          role,
+          tenant_id: tenantId,
+        });
+
+        if (cloudDbErr) {
+          // Rollback orphaned auth user if profile insert fails
+          await cloudSupabase.auth.admin.deleteUser(userId).catch(() => {});
+          if (!isOffline) throw badRequest(cloudDbErr.message);
+          console.warn('[employees] Cloud users insert failed:', cloudDbErr.message);
+        } else {
+          console.log(`[employees] Employee ${cleanEmail} (${userId}) created and synced to Supabase Cloud.`);
         }
       }
-
-      // Upsert profile in Supabase Cloud users table
-      const { error: cloudDbErr } = await cloudSupabase.from('users').upsert({
-        id: userId,
-        email: cleanEmail,
-        full_name: full_name || cleanEmail.split('@')[0],
-        role,
-        tenant_id: tenantId,
-      });
-
-      if (cloudDbErr) {
-        console.warn('[employees] Cloud users upsert failed:', cloudDbErr.message);
-      } else {
-        console.log(`[employees] Employee ${cleanEmail} (${userId}) created/synced successfully to Supabase Cloud.`);
-      }
     } catch (cloudErr: any) {
+      if (cloudErr?.status === 409 || cloudErr?.status === 400) {
+        throw cloudErr;
+      }
+      if (!isOffline) throw cloudErr;
       console.warn('[employees] Cloud sync failed during creation, caching locally:', cloudErr.message);
     }
   }
 
-  // Save/cache locally in SQLite for offline access
-  db.run(
-    `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
-    [userId, cleanEmail, full_name || cleanEmail.split('@')[0], role, passwordHash, tenantId]
-  );
-  saveDatabase();
+  // Save/cache locally in SQLite when running in offline mode
+  if (isOffline) {
+    const db = getDb();
+    db.run(
+      `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
+      [userId, cleanEmail, resolvedFullName, role, passwordHash, tenantId]
+    );
+    saveDatabase();
+  }
 
-  res.status(201).json({ id: userId, email: cleanEmail, full_name, role });
+  res.status(201).json({ id: userId, email: cleanEmail, full_name: resolvedFullName, role });
 }
 
 /**
  * PATCH /api/employees/:id
  * Update an existing employee (Admin only).
+ * Verifies tenant ownership BEFORE performing any Supabase Auth admin mutation.
  */
 export async function updateEmployee(req: Request, res: Response) {
   const { id } = req.params;
@@ -137,31 +179,79 @@ export async function updateEmployee(req: Request, res: Response) {
     throw badRequest('Cannot update employee: your account has no tenant association');
   }
 
-  const db = getDb();
+  const isOffline = process.env.OFFLINE_MODE === 'true';
+
+  // SECURITY (IDOR Fix): Verify the target employee belongs to the caller's tenant FIRST
+  const { data: existingEmp, error: lookupErr } = await supabase
+    .from('users')
+    .select('id, email, full_name, role, tenant_id')
+    .eq('id', id)
+    .eq('tenant_id', tenantId)
+    .maybeSingle();
+
+  if (lookupErr) throw badRequest(lookupErr.message);
+  if (!existingEmp) throw notFound('Employee not found or access denied');
+
+  const cloudPatch: Record<string, unknown> = {};
+  if (full_name !== undefined) cloudPatch.full_name = full_name;
+  if (role !== undefined) cloudPatch.role = role;
 
   if (cloudSupabase) {
     try {
-      if (password) {
-        await cloudSupabase.auth.admin.updateUserById(id, { password });
+      // Double-check cloud tenant ownership before mutating auth.users
+      const { data: cloudTarget } = await cloudSupabase
+        .from('users')
+        .select('id, tenant_id')
+        .eq('id', id)
+        .eq('tenant_id', tenantId)
+        .maybeSingle();
+
+      if (cloudTarget) {
+        if (password) {
+          await cloudSupabase.auth.admin.updateUserById(id, { password });
+        }
+        if (Object.keys(cloudPatch).length > 0) {
+          await cloudSupabase.from('users').update(cloudPatch).eq('id', id).eq('tenant_id', tenantId);
+        }
+      } else if (!isOffline) {
+        throw notFound('Employee not found or access denied');
       }
-      await cloudSupabase.from('users').update({ full_name, role }).eq('id', id).eq('tenant_id', tenantId);
     } catch (err: any) {
+      if (err?.status === 404) throw err;
+      if (!isOffline) throw badRequest(err.message || 'Cloud update failed');
       console.warn('[employees] Cloud update failed:', err.message);
     }
   }
 
+  if (!isOffline && cloudSupabase) {
+    const { data: updatedCloud, error: fetchErr } = await cloudSupabase
+      .from('users')
+      .select('id, email, full_name, role, tenant_id, created_at')
+      .eq('id', id)
+      .eq('tenant_id', tenantId)
+      .maybeSingle();
+    if (fetchErr) throw badRequest(fetchErr.message);
+    if (!updatedCloud) throw notFound('Employee not found or access denied');
+    res.json(updatedCloud);
+    return;
+  }
+
   // Update locally in SQLite
-  const patch: any = {};
-  if (full_name !== undefined) patch.full_name = full_name;
-  if (role !== undefined) patch.role = role;
+  const patch: Record<string, unknown> = { ...cloudPatch };
   if (password) {
     patch.password_hash = hashPassword(password);
   }
 
-  const { data, error } = await localDb.from('users').update(patch).eq('id', id).eq('tenant_id', tenantId).select().maybeSingle();
+  const { data, error } = await localDb
+    .from('users')
+    .update(patch)
+    .eq('id', id)
+    .eq('tenant_id', tenantId)
+    .select('id, email, full_name, role, tenant_id, created_at')
+    .maybeSingle();
 
   if (error) throw badRequest(error.message);
-  if (!data) throw badRequest('Employee not found or access denied');
+  if (!data) throw notFound('Employee not found or access denied');
   saveDatabase();
   res.json(data);
 }
@@ -169,6 +259,7 @@ export async function updateEmployee(req: Request, res: Response) {
 /**
  * DELETE /api/employees/:id
  * Delete an employee (Admin only).
+ * Verifies tenant ownership BEFORE calling Supabase Auth deleteUser.
  */
 export async function deleteEmployee(req: Request, res: Response) {
   const { id } = req.params;
@@ -182,21 +273,46 @@ export async function deleteEmployee(req: Request, res: Response) {
     throw badRequest('You cannot delete your own account');
   }
 
+  const isOffline = process.env.OFFLINE_MODE === 'true';
+
+  // SECURITY (IDOR Fix): Verify target employee belongs to caller's tenant BEFORE deleting
+  const { data: existingEmp, error: lookupErr } = await supabase
+    .from('users')
+    .select('id, tenant_id')
+    .eq('id', id)
+    .eq('tenant_id', tenantId)
+    .maybeSingle();
+
+  if (lookupErr) throw badRequest(lookupErr.message);
+  if (!existingEmp) throw notFound('Employee not found or access denied');
+
   if (cloudSupabase) {
     try {
-      await cloudSupabase.auth.admin.deleteUser(id);
-      await cloudSupabase.from('users').delete().eq('id', id).eq('tenant_id', tenantId);
-      console.log(`[employees] Employee ${id} deleted from Supabase Cloud.`);
+      const { data: cloudTarget } = await cloudSupabase
+        .from('users')
+        .select('id')
+        .eq('id', id)
+        .eq('tenant_id', tenantId)
+        .maybeSingle();
+
+      if (cloudTarget) {
+        await cloudSupabase.from('users').delete().eq('id', id).eq('tenant_id', tenantId);
+        await cloudSupabase.auth.admin.deleteUser(id);
+        console.log(`[employees] Employee ${id} deleted from Supabase Cloud.`);
+      }
     } catch (err: any) {
+      if (!isOffline) throw badRequest(err.message || 'Cloud delete failed');
       console.warn('[employees] Cloud delete warning:', err.message);
     }
   }
 
-  // Delete locally from SQLite
-  const { error } = await localDb.from('users').delete().eq('id', id).eq('tenant_id', tenantId);
+  // Delete locally from SQLite when in offline mode
+  if (isOffline) {
+    const { error } = await localDb.from('users').delete().eq('id', id).eq('tenant_id', tenantId);
+    if (error) throw badRequest(error.message);
+    saveDatabase();
+  }
 
-  if (error) throw badRequest(error.message);
-  saveDatabase();
   res.json({ message: 'Employee deleted successfully' });
 }
 

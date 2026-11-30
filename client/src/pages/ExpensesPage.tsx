@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePolling } from '../hooks/usePolling';
 import { Layout } from '../components/Layout';
 import { Table } from '../components/ui/Table';
@@ -35,29 +35,36 @@ export default function ExpensesPage() {
   const [description, setDescription] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
 
-  const fetchExpensesData = async () => {
+  const hasLoadedRef = useRef(false);
+
+  const fetchExpensesData = async (isBackground = false) => {
     try {
-      setLoading(true);
+      if (!hasLoadedRef.current && !isBackground) {
+        setLoading(true);
+      }
       const [allExpenses, currentActiveShift] = await Promise.all([
         dataService.listAllExpenses(),
         dataService.getActiveShift(),
       ]);
       setExpenses(allExpenses || []);
       setActiveShift(currentActiveShift || null);
+      hasLoadedRef.current = true;
     } catch (err) {
       console.error('Failed to load expenses:', err);
-      toast(apiErrorMessage(err, 'Failed to load expenses'), 'error');
+      if (!isBackground) {
+        toast(apiErrorMessage(err, 'Failed to load expenses'), 'error');
+      }
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchExpensesData();
+    fetchExpensesData(false);
   }, []);
 
-  // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
-  usePolling(fetchExpensesData, 15000);
+  // Auto-poll every 15 seconds silently for cross-instance sync (Desktop ↔ Web ↔ Mobile)
+  usePolling(() => fetchExpensesData(true), 15000);
 
   const handleAddExpense = async (e: React.FormEvent) => {
     e.preventDefault();

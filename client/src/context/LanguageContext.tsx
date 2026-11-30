@@ -26,16 +26,6 @@ export const LanguageProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const isRtl = language === 'ar';
     document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
     document.documentElement.lang = language;
-
-    // Dynamically inject Alexandria and Cairo Google Fonts for Arabic typography
-    let link = document.getElementById('arabic-font-link');
-    if (isRtl && !link) {
-      const newLink = document.createElement('link');
-      newLink.id = 'arabic-font-link';
-      newLink.rel = 'stylesheet';
-      newLink.href = 'https://fonts.googleapis.com/css2?family=Alexandria:wght@300;400;500;600;700;800;900&family=Cairo:wght@300;400;500;600;700;800;900&display=swap';
-      document.head.appendChild(newLink);
-    }
   }, [language]);
 
   const t = (key: string, replacements?: Record<string, string>): string => {
@@ -60,8 +50,8 @@ export const LanguageProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   return (
     <LanguageContext.Provider value={{ language, setLanguage, t, isRtl }}>
-      <div 
-        style={{ 
+      <div
+        style={{
           fontFamily: isRtl ? 'Cairo, system-ui, sans-serif' : 'inherit',
           direction: isRtl ? 'rtl' : 'ltr'
         }}

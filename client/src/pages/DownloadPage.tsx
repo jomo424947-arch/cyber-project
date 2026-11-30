@@ -119,8 +119,10 @@ export default function DownloadPage() {
                   height: '38px',
                   borderRadius: '10px',
                   objectFit: 'contain',
+                  backgroundColor: '#06080a',
                   border: '1px solid rgba(0, 194, 255, 0.3)',
                   boxShadow: '0 0 15px rgba(0, 194, 255, 0.25)',
+                  overflow: 'hidden',
                 }}
               />
             ) : (

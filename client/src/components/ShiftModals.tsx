@@ -145,15 +145,12 @@ export function CloseShiftModal({
   onClose: () => void;
   onClosed?: () => void;
 }) {
-  const { logout } = useAuth();
+  const { user, logout } = useAuth();
   const { language } = useLanguage();
   const { toast } = useToast();
   const [submitting, setSubmitting] = useState(false);
   const [notes, setNotes] = useState('');
-
-  useEffect(() => {
-    if (open) setNotes('');
-  }, [open]);
+  const [closingCashInput, setClosingCashInput] = useState('');
 
   const activeOpening = Number(shift?.opening_cash || 0);
   const activeRev = Number(shift?.total_revenue || 0);
@@ -161,21 +158,37 @@ export function CloseShiftModal({
   const rawNetCash = Math.round((activeOpening + activeRev - activeExp) * 100) / 100;
   const activeExpectedCash = Math.max(0, rawNetCash);
 
+  useEffect(() => {
+    if (open) {
+      setNotes('');
+      setClosingCashInput(String(activeExpectedCash));
+    }
+  }, [open, activeExpectedCash]);
+
+  const isOwnShift = shift?.user_id === user?.id;
+  const enteredCash = closingCashInput.trim() === '' ? activeExpectedCash : Number(closingCashInput);
+  const cashDiff = !Number.isNaN(enteredCash) ? Math.round((enteredCash - activeExpectedCash) * 100) / 100 : 0;
+
   const handleCloseShift = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!shift) return;
 
+    const parsedCash = closingCashInput.trim() === '' ? undefined : Number(closingCashInput);
     setSubmitting(true);
     try {
       await dataService.closeShift(shift.id, {
+        closing_cash: parsedCash !== undefined && !Number.isNaN(parsedCash) ? Math.max(0, parsedCash) : undefined,
         notes: notes.trim() || undefined,
       });
-      toast(language === 'ar' ? 'تم إغلاق الوردية وتسجيل الخروج بنجاح' : 'Shift closed. Logged out successfully.', 'success');
       window.dispatchEvent(new CustomEvent('shift-changed', { detail: null }));
       onClose();
       if (onClosed) onClosed();
-      // Automatic logout on shift close
-      await logout();
+      if (isOwnShift) {
+        toast(language === 'ar' ? 'تم إغلاق الوردية وتسجيل الخروج بنجاح' : 'Shift closed. Logged out successfully.', 'success');
+        await logout();
+      } else {
+        toast(language === 'ar' ? 'تم إغلاق وردية الموظف بنجاح' : 'Staff shift closed successfully.', 'success');
+      }
     } catch (err) {
       toast(apiErrorMessage(err, 'Could not close shift'), 'error');
     } finally {
@@ -260,6 +273,45 @@ export function CloseShiftModal({
               <span style={{ fontFamily: 'JetBrains Mono, monospace' }}>
                 -{formatCurrency(Math.abs(rawNetCash))}
               </span>
+            </div>
+          )}
+        </div>
+
+        {/* Actual Counted Cash in Drawer */}
+        <div>
+          <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '6px' }}>
+            {language === 'ar' ? 'النقد الفعلي المعدود في الدرج' : 'Actual Counted Cash in Drawer'}
+          </label>
+          <input
+            type="number"
+            min="0"
+            step="0.5"
+            value={closingCashInput}
+            onChange={(e) => setClosingCashInput(e.target.value)}
+            style={{
+              width: '100%',
+              padding: '10px 14px',
+              background: 'var(--bg-input)',
+              border: '1px solid var(--border-default)',
+              borderRadius: '8px',
+              color: 'var(--text-primary)',
+              fontSize: '16px',
+              fontWeight: 700,
+              fontFamily: 'JetBrains Mono, monospace',
+            }}
+          />
+          {cashDiff !== 0 && (
+            <div
+              style={{
+                marginTop: '6px',
+                fontSize: '12px',
+                fontWeight: 600,
+                color: cashDiff < 0 ? 'var(--accent-red)' : 'var(--accent-green)',
+              }}
+            >
+              {cashDiff < 0
+                ? (language === 'ar' ? `عجز في الدرج: ${formatCurrency(cashDiff)}` : `Drawer Shortage: ${formatCurrency(cashDiff)}`)
+                : (language === 'ar' ? `فائض في الدرج: +${formatCurrency(cashDiff)}` : `Drawer Overage: +${formatCurrency(cashDiff)}`)}
             </div>
           )}
         </div>
@@ -710,7 +762,7 @@ export function ShiftDetailsModal({
                     {summaryData.invoices.map((inv) => (
                       <tr key={inv.id} style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.05)' }}>
                         <td style={{ padding: '6px 10px', fontWeight: 600 }}>{inv.session?.device?.name || 'Device'}</td>
-                        <td style={{ padding: '6px 10px', color: 'var(--text-secondary)' }}>{inv.session?.customer?.name || (language === 'ar' ? 'مستغل خارجي' : 'Walk-in')}</td>
+                        <td style={{ padding: '6px 10px', color: 'var(--text-secondary)' }}>{inv.session?.customer?.name || (language === 'ar' ? 'عميل عابر' : 'Walk-in')}</td>
                         <td style={{ padding: '6px 10px', textAlign: 'right', fontWeight: 700, fontFamily: 'JetBrains Mono, monospace', color: 'var(--accent-green)' }}>
                           {formatCurrency(inv.amount)}
                         </td>

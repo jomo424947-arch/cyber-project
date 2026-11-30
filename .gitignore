@@ -10,7 +10,7 @@ __pycache__/
 
 # Build output
 dist/
-build/
+/build/
 client/dist/
 server/dist/
 client/build-dist/
@@ -20,6 +20,8 @@ release/
 build-dist/
 *.exe
 *.blockmap
+*.apk
+!client/public/downloads/CCMS.apk
 
 
 

@@ -4,6 +4,7 @@ import { notFound } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
 import type { DbInvoice } from '../lib/types';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
+import { assertPeriodNotClosed } from './monthly-closings.controller';
 
 /** GET /api/invoices — list all invoices (optional ?paid=true|false filter). */
 export async function listInvoices(req: Request, res: Response) {
@@ -44,6 +45,8 @@ export async function payInvoice(req: Request, res: Response) {
     .maybeSingle();
 
   if (!existingInv) throw notFound('Invoice not found');
+
+  await assertPeriodNotClosed(req.user!.tenant_id, new Date());
 
   const patch: Record<string, unknown> = {
     paid: true,

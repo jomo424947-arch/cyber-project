@@ -73,7 +73,7 @@ export const endSessionSchema = z.object({
   discount_value: z.number().nonnegative().optional().default(0),
   service_fee: z.number().nonnegative().optional().default(0),
   service_rate: z.number().nonnegative().optional().default(0),
-  rounding_delta: z.number().optional().default(0),
+  rounding_delta: z.number().min(-5, 'Rounding cannot exceed -5').max(5, 'Rounding cannot exceed +5').optional().default(0),
   notes: z.string().max(500).optional().nullable(),
 });
 
@@ -196,6 +196,19 @@ export const closeMonthSchema = z.object({
 
 export const reopenMonthSchema = z.object({
   reason: z.string().max(500).optional(),
+});
+
+export const createEmployeeSchema = z.object({
+  email: z.string().email('Valid email required'),
+  password: z.string().min(6, 'Password must be at least 6 characters'),
+  full_name: z.string().max(120).optional(),
+  role: z.enum(['admin', 'staff']),
+});
+
+export const updateEmployeeSchema = z.object({
+  full_name: z.string().max(120).optional(),
+  role: z.enum(['admin', 'staff']).optional(),
+  password: z.string().min(6, 'Password must be at least 6 characters').optional().or(z.literal('')),
 });
 
 

@@ -43,7 +43,7 @@ export function InvoiceDetailsModal({ invoice, onClose, onPaySuccess }: InvoiceD
   if (!invoice) return null;
 
   const session = invoice.session;
-  const customerName = session?.customer?.name ?? (language === 'ar' ? 'مستغل خارجي (Walk-in)' : 'Walk-in');
+  const customerName = session?.customer?.name ?? (language === 'ar' ? 'عميل عابر' : 'Walk-in');
   const deviceName = session?.device?.name ?? (language === 'ar' ? 'جهاز غير محدد' : 'Terminal');
   const deviceType = session?.device?.type ?? 'pc';
   const typeIcon = getDeviceTypeIcon(deviceType);
@@ -96,8 +96,8 @@ export function InvoiceDetailsModal({ invoice, onClose, onPaySuccess }: InvoiceD
       width={540}
       footer={
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
-          <Button 
-            variant="ghost" 
+          <Button
+            variant="ghost"
             onClick={handlePrint}
             style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontFamily: isRtl ? 'Cairo, sans-serif' : 'inherit' }}
           >
@@ -124,7 +124,7 @@ export function InvoiceDetailsModal({ invoice, onClose, onPaySuccess }: InvoiceD
       }
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', textAlign: isRtl ? 'right' : 'left', maxHeight: '72vh', overflowY: 'auto', paddingRight: '4px' }}>
-        
+
         {/* Top Badges Row */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', background: 'var(--bg-elevated)', borderRadius: '8px', border: '1px solid var(--border-default)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>

@@ -1,4 +1,27 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+
+vi.mock('./cloud-supabase', () => {
+  const makeChain = () => {
+    const chain: any = {
+      select: () => chain,
+      eq: () => chain,
+      gt: () => chain,
+      or: () => chain,
+      limit: () => Promise.resolve({ data: [], error: null }),
+      maybeSingle: () => Promise.resolve({ data: null, error: null }),
+      upsert: () => Promise.resolve({ data: null, error: null }),
+      delete: () => chain,
+      then: (resolve: any) => resolve({ data: [], error: null }),
+    };
+    return chain;
+  };
+  return {
+    cloudSupabase: {
+      from: () => makeChain(),
+    },
+  };
+});
+
 import {
   initDatabase,
   getDb,

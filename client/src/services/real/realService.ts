@@ -1,4 +1,5 @@
 import { http, clearStoredTokens } from '../http';
+import { localDb } from '../localDb';
 import type { DataService } from '../api';
 import type {
   User,
@@ -67,6 +68,12 @@ export const realService: DataService = {
       await http.post('/api/auth/logout');
     } finally {
       clearStoredTokens();
+      try {
+        await localDb.clearAllStores();
+        await localDb.clearStore('sync_queue');
+      } catch {
+        // Ignore IndexedDB cleanup errors in restricted browsing modes
+      }
     }
   },
 
@@ -111,7 +118,9 @@ export const realService: DataService = {
   },
 
   async syncCloud() {
-    const { data } = await http.post<{ success: boolean; message: string }>('/api/auth/sync');
+    const { data } = await http.post<{ success: boolean; message: string }>('/api/auth/sync', undefined, {
+      timeout: 60000,
+    });
     return data;
   },
 

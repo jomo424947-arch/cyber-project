@@ -29,6 +29,9 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
   }
 
   console.error('[error] unhandled:', err);
-  const message = err instanceof Error ? err.message : 'Internal server error';
+  const isProduction = process.env.NODE_ENV === 'production';
+  const message = isProduction
+    ? 'Internal server error'
+    : (err instanceof Error ? err.message : 'Internal server error');
   return res.status(500).json({ error: { message, code: 'INTERNAL' } });
 }

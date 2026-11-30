@@ -95,7 +95,7 @@ It is architected with an **Offline-First** philosophy, guaranteeing 100% operat
 ## 5. 💳 Financial Engine & Invoice Management
 
 ### 5.1. Deterministic Billing Engine (`billing.ts`)
-* **30-Minute Minimum Floor:** Enforces a minimum charge threshold on short sessions to protect store revenue.
+* **Actual-Minute Billing (`MIN_BILLING_MINUTES = 0`):** Bills customers accurately for exact elapsed gameplay minutes without forcing an artificial 30-minute floor.
 * **Ceiling Minute Rounding:** Rounds fractional minutes up to the nearest whole minute.
 * **Floating-Point Precision Guard:** Guarantees currency calculations are rounded to two decimal places (`EGP / USD / EUR`) using exact epsilon rounding.
 

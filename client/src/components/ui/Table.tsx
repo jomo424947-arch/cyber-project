@@ -1,12 +1,14 @@
-import { ReactNode, ThHTMLAttributes, TdHTMLAttributes, useState } from 'react';
+import { Fragment, ReactNode, ThHTMLAttributes, TdHTMLAttributes, useState } from 'react';
 import { useIsMobile } from '../../hooks/useIsMobile';
+
+type TableAlign = 'left' | 'right' | 'center' | 'start' | 'end';
 
 interface Column<T> {
   key: string;
   header: string;
   render: (row: T, index: number) => ReactNode;
   width?: string | number;
-  align?: 'left' | 'right' | 'center';
+  align?: TableAlign;
 }
 
 interface TableProps<T> {
@@ -176,9 +178,8 @@ export function Table<T>({ columns, data, rowKey, onRowClick, empty, renderExpan
             const isExpanded = expandedKeys.has(key);
 
             return (
-              <>
+              <Fragment key={key}>
                 <tr
-                  key={key}
                   onClick={() => {
                     if (renderExpandedRow) toggleExpand(key);
                     if (onRowClick) onRowClick(row);
@@ -196,7 +197,8 @@ export function Table<T>({ columns, data, rowKey, onRowClick, empty, renderExpan
                   }}
                   onMouseEnter={(e) => {
                     e.currentTarget.style.background = 'var(--bg-elevated)';
-                    e.currentTarget.style.transform = 'translateX(4px)';
+                    const isRtlDoc = typeof document !== 'undefined' && document.documentElement.dir === 'rtl';
+                    e.currentTarget.style.transform = isRtlDoc ? 'translateX(-4px)' : 'translateX(4px)';
                   }}
                   onMouseLeave={(e) => {
                     e.currentTarget.style.background = isExpanded
@@ -212,7 +214,7 @@ export function Table<T>({ columns, data, rowKey, onRowClick, empty, renderExpan
                   ))}
                 </tr>
                 {renderExpandedRow && renderExpandedRow(row, isExpanded)}
-              </>
+              </Fragment>
             );
           })}
         </tbody>
@@ -224,9 +226,9 @@ export function Table<T>({ columns, data, rowKey, onRowClick, empty, renderExpan
 function Th({
   children,
   width,
-  align = 'left',
+  align = 'start',
   ...rest
-}: ThHTMLAttributes<HTMLTableCellElement> & { align?: 'left' | 'right' | 'center'; width?: string | number }) {
+}: Omit<ThHTMLAttributes<HTMLTableCellElement>, 'align'> & { align?: TableAlign; width?: string | number }) {
   return (
     <th
       style={{
@@ -251,10 +253,10 @@ function Th({
 
 function Td({
   children,
-  align = 'left',
+  align = 'start',
   isIdColumn = false,
   ...rest
-}: TdHTMLAttributes<HTMLTableCellElement> & { align?: 'left' | 'right' | 'center'; isIdColumn?: boolean }) {
+}: Omit<TdHTMLAttributes<HTMLTableCellElement>, 'align'> & { align?: TableAlign; isIdColumn?: boolean }) {
   return (
     <td
       style={{

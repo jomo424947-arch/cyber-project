@@ -280,9 +280,21 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
             {view === 'login' && (
               <>
                 {systemLogoUrl || (systemName && systemName !== 'CCMS') ? (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', marginBottom: '16px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '12px', marginBottom: '18px' }}>
                     {systemLogoUrl && (
-                      <img src={systemLogoUrl} alt="Logo" style={{ width: '42px', height: '42px', borderRadius: '10px', objectFit: 'contain' }} />
+                      <img
+                        src={systemLogoUrl}
+                        alt="Logo"
+                        style={{
+                          width: '56px',
+                          height: '56px',
+                          borderRadius: '14px',
+                          objectFit: 'contain',
+                          background: '#06080a',
+                          border: '1px solid rgba(0, 194, 255, 0.3)',
+                          boxShadow: '0 0 18px rgba(0, 194, 255, 0.18)',
+                        }}
+                      />
                     )}
                     {systemName && systemName !== 'CCMS' && (
                       <span style={{ fontSize: '20px', fontWeight: 800, color: 'var(--accent-cyan)', fontFamily: 'Space Grotesk, sans-serif' }}>

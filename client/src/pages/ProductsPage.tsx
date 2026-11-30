@@ -11,6 +11,7 @@ import { usePolling } from '../hooks/usePolling';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
+import { useAuth } from '../context/AuthContext';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { formatCurrency, formatDateTime } from '../utils/format';
@@ -20,19 +21,22 @@ export default function ProductsPage() {
   const isMobile = useIsMobile();
   const { toast } = useToast();
   const { t, language, isRtl } = useLanguage();
+  const { isAdmin } = useAuth();
 
   const [activeTab, setActiveTab] = useState<'catalog' | 'report'>('catalog');
 
   const { data: products, loading, refetch } = useAsync(() => dataService.listProducts(), []);
-  const { data: salesReport, loading: loadingReport, refetch: refetchReport } = useAsync<ProductSalesReport>(
-    () => dataService.getProductSalesReport(),
-    []
+  const { data: salesReport, loading: loadingReport, refetch: refetchReport } = useAsync<ProductSalesReport | null>(
+    () => (isAdmin ? dataService.getProductSalesReport() : Promise.resolve(null)),
+    [isAdmin]
   );
 
   // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
   usePolling(() => {
     refetch();
-    refetchReport();
+    if (isAdmin && activeTab === 'report') {
+      refetchReport();
+    }
   }, 15000);
 
   const [search, setSearch] = useState('');
@@ -86,20 +90,22 @@ export default function ProductsPage() {
             <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>point_of_sale</span>
             <span>{language === 'ar' ? 'بيع مباشر' : 'Walk-in Sale'}</span>
           </Button>
-          <Button
-            onClick={() => setCreating(true)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '8px',
-              flex: isMobile ? '1 1 calc(50% - 4px)' : 'none',
-              minHeight: '38px',
-            }}
-          >
-            <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>add</span>
-            <span>{language === 'ar' ? 'إضافة منتج' : 'Add Product'}</span>
-          </Button>
+          {isAdmin && (
+            <Button
+              onClick={() => setCreating(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px',
+                flex: isMobile ? '1 1 calc(50% - 4px)' : 'none',
+                minHeight: '38px',
+              }}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>add</span>
+              <span>{language === 'ar' ? 'إضافة منتج' : 'Add Product'}</span>
+            </Button>
+          )}
         </div>
       }
     >
@@ -138,34 +144,36 @@ export default function ProductsPage() {
           {language === 'ar' ? 'دليل المنتجات والمخزون' : 'Catalog & Inventory'}
         </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('report');
-            refetchReport();
-          }}
-          style={{
-            padding: '10px 20px',
-            borderRadius: '8px',
-            border: activeTab === 'report' ? '1px solid var(--accent-green)' : '1px solid transparent',
-            background: activeTab === 'report' ? 'rgba(0, 230, 153, 0.1)' : 'transparent',
-            color: activeTab === 'report' ? 'var(--accent-green)' : 'var(--text-secondary)',
-            fontWeight: 600,
-            fontSize: '14px',
-            cursor: 'pointer',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '8px',
-            transition: 'all 0.2s',
-            fontFamily: isRtl ? 'Cairo, sans-serif' : 'inherit',
-          }}
-        >
-          <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>analytics</span>
-          {language === 'ar' ? 'تقرير مبيعات وأرباح الكافيه' : 'Sales & Profit Report'}
-        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('report');
+              refetchReport();
+            }}
+            style={{
+              padding: '10px 20px',
+              borderRadius: '8px',
+              border: activeTab === 'report' ? '1px solid var(--accent-green)' : '1px solid transparent',
+              background: activeTab === 'report' ? 'rgba(0, 230, 153, 0.1)' : 'transparent',
+              color: activeTab === 'report' ? 'var(--accent-green)' : 'var(--text-secondary)',
+              fontWeight: 600,
+              fontSize: '14px',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              transition: 'all 0.2s',
+              fontFamily: isRtl ? 'Cairo, sans-serif' : 'inherit',
+            }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>analytics</span>
+            {language === 'ar' ? 'تقرير مبيعات وأرباح الكافيه' : 'Sales & Profit Report'}
+          </button>
+        )}
       </div>
 
-      {activeTab === 'catalog' ? (
+      {activeTab === 'catalog' || !isAdmin ? (
         <>
           {loading ? (
             <LoadingSpinner label={t('loading')} />
@@ -175,7 +183,7 @@ export default function ProductsPage() {
                 icon="local_cafe"
                 title={language === 'ar' ? 'لا توجد منتجات' : 'No products yet'}
                 description={language === 'ar' ? 'أضف أول منتج كافيه لبدء البيع ومتابعة المخزون.' : 'Add your first café product to track stock and sell.'}
-                action={<Button onClick={() => setCreating(true)}>{language === 'ar' ? 'إضافة منتج' : 'Add Product'}</Button>}
+                action={isAdmin ? <Button onClick={() => setCreating(true)}>{language === 'ar' ? 'إضافة منتج' : 'Add Product'}</Button> : undefined}
               />
             </div>
           ) : (
@@ -206,6 +214,7 @@ export default function ProductsPage() {
                       key={product.id}
                       product={product}
                       index={i}
+                      isAdmin={isAdmin}
                       onRestock={() => setRestocking(product)}
                       onViewHistory={() => setViewingHistory(product)}
                       onEdit={() => setEditing(product)}
@@ -504,6 +513,7 @@ function getProductIcon(name: string): string {
 function ProductCard({
   product,
   index,
+  isAdmin,
   onRestock,
   onViewHistory,
   onEdit,
@@ -511,6 +521,7 @@ function ProductCard({
 }: {
   product: Product;
   index: number;
+  isAdmin: boolean;
   onRestock: () => void;
   onViewHistory: () => void;
   onEdit: () => void;
@@ -574,18 +585,20 @@ function ProductCard({
           >
             {product.name}
           </div>
-          <div
-            style={{
-              fontSize: '11px',
-              color: 'var(--text-secondary)',
-              fontFamily: 'JetBrains Mono, monospace',
-              marginTop: '2px',
-              textAlign: isRtl ? 'right' : 'left',
-            }}
-          >
-            {language === 'ar' ? 'التكلفة: ' : 'Cost: '}
-            {product.cost_price !== null && product.cost_price !== undefined ? formatCurrency(product.cost_price) : '—'}
-          </div>
+          {isAdmin && (
+            <div
+              style={{
+                fontSize: '11px',
+                color: 'var(--text-secondary)',
+                fontFamily: 'JetBrains Mono, monospace',
+                marginTop: '2px',
+                textAlign: isRtl ? 'right' : 'left',
+              }}
+            >
+              {language === 'ar' ? 'التكلفة: ' : 'Cost: '}
+              {product.cost_price !== null && product.cost_price !== undefined ? formatCurrency(product.cost_price) : '—'}
+            </div>
+          )}
         </div>
       </div>
 
@@ -647,24 +660,26 @@ function ProductCard({
           </span>
         )}
 
-        <button
-          type="button"
-          onClick={onViewHistory}
-          style={{
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--accent-cyan)',
-            fontSize: '11px',
-            fontWeight: 600,
-            cursor: 'pointer',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '4px',
-          }}
-        >
-          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>history</span>
-          {language === 'ar' ? 'السجل' : 'Logs'}
-        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={onViewHistory}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: 'var(--accent-cyan)',
+              fontSize: '11px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+            }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>history</span>
+            {language === 'ar' ? 'السجل' : 'Logs'}
+          </button>
+        )}
       </div>
 
       {/* Price info */}
@@ -693,31 +708,33 @@ function ProductCard({
       </div>
 
       {/* Actions */}
-      <div style={{ display: 'flex', gap: '6px', marginTop: 'auto', flexWrap: 'wrap' }}>
-        <Button
-          onClick={onRestock}
-          style={{ flex: 1, padding: '6px 10px', fontSize: '11px', minHeight: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
-        >
-          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>add_shopping_cart</span>
-          {language === 'ar' ? 'تزويد المخزون' : '+ Restock'}
-        </Button>
-        <Button
-          variant="ghost"
-          onClick={onEdit}
-          style={{ padding: '6px 10px', fontSize: '11px', minHeight: '32px' }}
-          title={language === 'ar' ? 'تعديل البيانات' : 'Edit details'}
-        >
-          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>edit</span>
-        </Button>
-        <Button
-          variant="danger"
-          onClick={onDelete}
-          style={{ padding: '6px 10px', fontSize: '11px', minHeight: '32px' }}
-          title={language === 'ar' ? 'حذف المنتج' : 'Delete product'}
-        >
-          <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>delete</span>
-        </Button>
-      </div>
+      {isAdmin && (
+        <div style={{ display: 'flex', gap: '6px', marginTop: 'auto', flexWrap: 'wrap' }}>
+          <Button
+            onClick={onRestock}
+            style={{ flex: 1, padding: '6px 10px', fontSize: '11px', minHeight: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>add_shopping_cart</span>
+            {language === 'ar' ? 'تزويد المخزون' : '+ Restock'}
+          </Button>
+          <Button
+            variant="ghost"
+            onClick={onEdit}
+            style={{ padding: '6px 10px', fontSize: '11px', minHeight: '32px' }}
+            title={language === 'ar' ? 'تعديل البيانات' : 'Edit details'}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>edit</span>
+          </Button>
+          <Button
+            variant="danger"
+            onClick={onDelete}
+            style={{ padding: '6px 10px', fontSize: '11px', minHeight: '32px' }}
+            title={language === 'ar' ? 'حذف المنتج' : 'Delete product'}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>delete</span>
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
+import { toZonedTime } from 'date-fns-tz';
 import { supabase } from '../lib/supabase';
 import { badRequest, notFound } from '../lib/errors';
+import { getMonthBoundaries } from './monthly-closings.controller';
 import type { DbCustomer } from '../lib/types';
 
 /** GET /api/customers — list all customers. */
@@ -19,6 +21,7 @@ export async function listCustomers(req: Request, res: Response) {
 export async function getLeaderboard(req: Request, res: Response) {
   const { month } = req.query as { month?: string };
 
+  const tz = process.env.REPORT_TIMEZONE || 'Africa/Cairo';
   let startOfMonth: Date;
   let endOfMonth: Date;
 
@@ -29,16 +32,18 @@ export async function getLeaderboard(req: Request, res: Response) {
     }
     const parts = month.split('-');
     const year = parseInt(parts[0], 10);
-    const m = parseInt(parts[1], 10) - 1; // 0-indexed
+    const m = parseInt(parts[1], 10); // 1-indexed
     if (Number.isNaN(year) || Number.isNaN(m)) {
       throw badRequest('Invalid month value');
     }
-    startOfMonth = new Date(Date.UTC(year, m, 1));
-    endOfMonth = new Date(Date.UTC(year, m + 1, 1));
+    const bounds = getMonthBoundaries(year, m, tz);
+    startOfMonth = bounds.startDate;
+    endOfMonth = bounds.endDate;
   } else {
-    const now = new Date();
-    startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    endOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    const nowZoned = toZonedTime(new Date(), tz);
+    const bounds = getMonthBoundaries(nowZoned.getFullYear(), nowZoned.getMonth() + 1, tz);
+    startOfMonth = bounds.startDate;
+    endOfMonth = bounds.endDate;
   }
 
   // Fetch all ended sessions for the month
@@ -126,7 +131,7 @@ export async function getCustomerProfile(req: Request, res: Response) {
       totalSpend += Number(s.total_cost || 0);
       totalMinutes += Number(s.duration_minutes || 0);
       endedSessionsCount += 1;
-      
+
       const type = s.device?.type;
       if (type) {
         deviceTypeCounts.set(type, (deviceTypeCounts.get(type) || 0) + 1);

@@ -11,7 +11,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useAsync } from '../hooks/useAsync';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
-import { useSystemSettings } from '../context/SystemSettingsContext';
+import { useSystemSettings, DEFAULT_SYSTEM_LOGO } from '../context/SystemSettingsContext';
 import { useTheme } from '../context/ThemeContext';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { dataService } from '../services';
@@ -244,6 +244,12 @@ function SystemBrandingSection() {
     toast(isAr ? 'تم حفظ إعدادات اسم النظام وشعار المحل بنجاح' : 'System identity & cyber logo updated successfully', 'success');
   };
 
+  const handleResetDefaultLogo = () => {
+    setLogoUrl(DEFAULT_SYSTEM_LOGO);
+    updateSystemSettings(name, DEFAULT_SYSTEM_LOGO);
+    toast(isAr ? 'تمت استعادة شعار CCMS الافتراضي بنجاح' : 'Default CCMS logo restored', 'success');
+  };
+
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -313,6 +319,26 @@ function SystemBrandingSection() {
                 {isAr ? 'رفع صورة' : 'Upload'}
                 <input type="file" accept="image/*" onChange={handleFileUpload} style={{ display: 'none' }} />
               </label>
+              {logoUrl !== DEFAULT_SYSTEM_LOGO && (
+                <button
+                  type="button"
+                  className="ccms-btn ccms-btn-ghost"
+                  onClick={handleResetDefaultLogo}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '6px',
+                    whiteSpace: 'nowrap',
+                    minHeight: '42px',
+                    width: isMobile ? '100%' : 'auto',
+                    color: 'var(--accent-cyan)',
+                  }}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>restart_alt</span>
+                  {isAr ? 'الشعار الافتراضي' : 'Reset Default'}
+                </button>
+              )}
             </div>
           </div>
 

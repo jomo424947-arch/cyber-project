@@ -275,13 +275,30 @@ export async function deleteCafeTable(req: Request, res: Response) {
 
   if (delErr) throw delErr;
 
-  // 4. Archive/delete backing device
+  // 4. Archive backing device if it has historical sessions; otherwise hard-delete it
   if (table.device_id) {
-    await supabase
-      .from('devices')
-      .delete()
-      .eq('id', table.device_id)
-      .eq('tenant_id', tenantId);
+    const { data: historySessions, error: histErr } = await supabase
+      .from('sessions')
+      .select('id')
+      .eq('device_id', table.device_id)
+      .eq('tenant_id', tenantId)
+      .limit(1);
+
+    if (histErr) throw histErr;
+
+    if (historySessions && historySessions.length > 0) {
+      await supabase
+        .from('devices')
+        .update({ archived: true, status: 'offline' })
+        .eq('id', table.device_id)
+        .eq('tenant_id', tenantId);
+    } else {
+      await supabase
+        .from('devices')
+        .delete()
+        .eq('id', table.device_id)
+        .eq('tenant_id', tenantId);
+    }
   }
 
   triggerImmediateSync();
