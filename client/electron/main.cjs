@@ -16,6 +16,7 @@ let mainWindow = null;
 const logPath = path.join(app.getPath('userData'), 'ccms-error.log');
 
 const origConsoleLog = console.log;
+const origConsoleWarn = console.warn;
 const origConsoleErr = console.error;
 let _isLogging = false;
 
@@ -72,6 +73,18 @@ console.log = function (...args) {
   try {
     const text = args.map(formatLogArg).join(' ');
     appendLogSafe(`${new Date().toISOString()} - [Server Log] ${text}\n`);
+  } catch (e) {} finally {
+    _isLogging = false;
+  }
+};
+
+console.warn = function (...args) {
+  origConsoleWarn.apply(console, args);
+  if (_isLogging) return;
+  _isLogging = true;
+  try {
+    const text = args.map(formatLogArg).join(' ');
+    appendLogSafe(`${new Date().toISOString()} - [Server Warn] ${text}\n`);
   } catch (e) {} finally {
     _isLogging = false;
   }

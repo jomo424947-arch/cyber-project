@@ -491,33 +491,45 @@ function applyCloudSnapshotToSqlite(
   const stockLogsRes = { data: snap.product_stock_logs };
   const closingsRes = { data: snap.monthly_closings };
 
+  const safeRow = (table: string, id: string, fn: () => void): boolean => {
+    try {
+      fn();
+      return true;
+    } catch (err: any) {
+      console.warn(`[sync] Row upsert skipped (${table}:${id}):`, err?.message || err);
+      return false;
+    }
+  };
+
     // 0. Process users
     const users = usersRes.data;
     if (users && users.length > 0) {
       let maxUpdated = lastUsersSynced || '';
       for (const u of users) {
         if (isLocalRecordPendingSync('users', u.id)) continue;
-        db.run(
-          `INSERT INTO users (id, email, full_name, role, tenant_id, created_at, updated_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             email = excluded.email,
-             full_name = excluded.full_name,
-             role = excluded.role,
-             tenant_id = excluded.tenant_id,
-             updated_at = excluded.updated_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            u.id,
-            u.email,
-            u.full_name || null,
-            u.role || 'staff',
-            tenantId,
-            u.created_at || new Date().toISOString(),
-            u.updated_at || new Date().toISOString(),
-          ]
-        );
+        safeRow('users', u.id, () => {
+          db.run(
+            `INSERT INTO users (id, email, full_name, role, tenant_id, created_at, updated_at, synced, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+             ON CONFLICT(id) DO UPDATE SET
+               email = excluded.email,
+               full_name = excluded.full_name,
+               role = excluded.role,
+               tenant_id = excluded.tenant_id,
+               updated_at = excluded.updated_at,
+               synced = 1,
+               synced_at = datetime('now')`,
+            [
+              u.id,
+              u.email,
+              u.full_name || null,
+              u.role || 'staff',
+              tenantId,
+              u.created_at || new Date().toISOString(),
+              u.updated_at || new Date().toISOString(),
+            ]
+          );
+        });
         if (u.updated_at && u.updated_at > maxUpdated) maxUpdated = u.updated_at;
       }
       if (maxUpdated) setLastSyncedAt('users', tenantId, maxUpdated);
@@ -801,66 +813,77 @@ function applyCloudSnapshotToSqlite(
           continue;
         }
 
-        db.run(
-          `INSERT INTO sessions (id, device_id, customer_id, started_at, ended_at, duration_minutes, total_cost, status, session_type, play_mode, scheduled_end, hourly_rate_override, grace_period_minutes, is_overtime, overtime_minutes, edited_start_at, is_paused, total_paused_minutes, created_by, tenant_id, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             device_id = excluded.device_id,
-             customer_id = excluded.customer_id,
-             started_at = excluded.started_at,
-             ended_at = excluded.ended_at,
-             duration_minutes = excluded.duration_minutes,
-             total_cost = excluded.total_cost,
-             status = excluded.status,
-             session_type = excluded.session_type,
-             play_mode = excluded.play_mode,
-             scheduled_end = excluded.scheduled_end,
-             hourly_rate_override = excluded.hourly_rate_override,
-             grace_period_minutes = excluded.grace_period_minutes,
-             is_overtime = excluded.is_overtime,
-             overtime_minutes = excluded.overtime_minutes,
-             edited_start_at = excluded.edited_start_at,
-             is_paused = excluded.is_paused,
-             total_paused_minutes = excluded.total_paused_minutes,
-             created_by = excluded.created_by,
-             tenant_id = excluded.tenant_id,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            s.id,
-            s.device_id,
-            s.customer_id || null,
-            s.started_at,
-            s.ended_at || null,
-            s.duration_minutes !== null ? Number(s.duration_minutes) : null,
-            s.total_cost !== null ? Number(s.total_cost) : null,
-            s.status || 'active',
-            s.session_type || 'open',
-            s.play_mode || 'single',
-            s.scheduled_end || null,
-            s.hourly_rate_override !== null ? Number(s.hourly_rate_override) : null,
-            s.grace_period_minutes || 0,
-            s.is_overtime ? 1 : 0,
-            s.overtime_minutes || null,
-            s.edited_start_at ? 1 : 0,
-            s.is_paused ? 1 : 0,
-            s.total_paused_minutes || 0,
-            s.created_by || null,
-            tenantId,
-            s.created_at || new Date().toISOString(),
-          ]
-        );
-
-        if (s.status === 'active' && s.device_id) {
-          db.run("UPDATE devices SET status = 'in_use' WHERE id = ? AND status != 'in_use'", [s.device_id]);
-        } else if (s.status === 'ended' && s.device_id) {
-          db.run("UPDATE devices SET status = 'available' WHERE id = ? AND status = 'in_use'", [s.device_id]);
-        }
+        safeRow('sessions', s.id, () => {
+          db.run(
+            `INSERT INTO sessions (id, device_id, customer_id, started_at, ended_at, duration_minutes, total_cost, status, session_type, play_mode, scheduled_end, hourly_rate_override, grace_period_minutes, is_overtime, overtime_minutes, edited_start_at, is_paused, total_paused_minutes, created_by, tenant_id, created_at, synced, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+             ON CONFLICT(id) DO UPDATE SET
+               device_id = excluded.device_id,
+               customer_id = excluded.customer_id,
+               started_at = excluded.started_at,
+               ended_at = excluded.ended_at,
+               duration_minutes = excluded.duration_minutes,
+               total_cost = excluded.total_cost,
+               status = excluded.status,
+               session_type = excluded.session_type,
+               play_mode = excluded.play_mode,
+               scheduled_end = excluded.scheduled_end,
+               hourly_rate_override = excluded.hourly_rate_override,
+               grace_period_minutes = excluded.grace_period_minutes,
+               is_overtime = excluded.is_overtime,
+               overtime_minutes = excluded.overtime_minutes,
+               edited_start_at = excluded.edited_start_at,
+               is_paused = excluded.is_paused,
+               total_paused_minutes = excluded.total_paused_minutes,
+               created_by = excluded.created_by,
+               tenant_id = excluded.tenant_id,
+               created_at = excluded.created_at,
+               synced = 1,
+               synced_at = datetime('now')`,
+            [
+              s.id,
+              s.device_id,
+              s.customer_id || null,
+              s.started_at,
+              s.ended_at || null,
+              s.duration_minutes !== null ? Number(s.duration_minutes) : null,
+              s.total_cost !== null ? Number(s.total_cost) : null,
+              s.status || 'active',
+              s.session_type || 'open',
+              s.play_mode || 'single',
+              s.scheduled_end || null,
+              s.hourly_rate_override !== null ? Number(s.hourly_rate_override) : null,
+              s.grace_period_minutes || 0,
+              s.is_overtime ? 1 : 0,
+              s.overtime_minutes || null,
+              s.edited_start_at ? 1 : 0,
+              s.is_paused ? 1 : 0,
+              s.total_paused_minutes || 0,
+              s.created_by || null,
+              tenantId,
+              s.created_at || new Date().toISOString(),
+            ]
+          );
+        });
 
         const candidateTime = s.ended_at || s.created_at || s.started_at;
         if (candidateTime && candidateTime > maxTime) maxTime = candidateTime;
       }
+      // Order-independent device status reconciliation from actual active sessions
+      try {
+        db.run(
+          `UPDATE devices SET status = 'in_use'
+           WHERE tenant_id = ? AND status != 'in_use'
+             AND id IN (SELECT device_id FROM sessions WHERE tenant_id = ? AND status = 'active' AND device_id IS NOT NULL)`,
+          [tenantId, tenantId]
+        );
+        db.run(
+          `UPDATE devices SET status = 'available'
+           WHERE tenant_id = ? AND status = 'in_use'
+             AND id NOT IN (SELECT device_id FROM sessions WHERE tenant_id = ? AND status = 'active' AND device_id IS NOT NULL)`,
+          [tenantId, tenantId]
+        );
+      } catch { }
       if (maxTime) setLastSyncedAt('sessions', tenantId, maxTime);
     }
 
@@ -870,54 +893,60 @@ function applyCloudSnapshotToSqlite(
       let maxTime = lastInvSynced || '';
       for (const inv of invoices) {
         if (isLocalRecordPendingSync('invoices', inv.id)) continue;
-        db.run(
-          `INSERT INTO invoices (
-            id, session_id, amount, subtotal, discount_amount, discount_type, discount_value,
-            service_fee, service_rate, rounding_delta, notes, paid, payment_method, shift_id,
-            created_by, issued_at, paid_at, tenant_id, synced, synced_at
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-          ON CONFLICT(id) DO UPDATE SET
-            session_id = excluded.session_id,
-            amount = excluded.amount,
-            subtotal = excluded.subtotal,
-            discount_amount = excluded.discount_amount,
-            discount_type = excluded.discount_type,
-            discount_value = excluded.discount_value,
-            service_fee = excluded.service_fee,
-            service_rate = excluded.service_rate,
-            rounding_delta = excluded.rounding_delta,
-            notes = excluded.notes,
-            paid = excluded.paid,
-            payment_method = excluded.payment_method,
-            shift_id = excluded.shift_id,
-            created_by = excluded.created_by,
-            issued_at = excluded.issued_at,
-            paid_at = excluded.paid_at,
-            tenant_id = excluded.tenant_id,
-            synced = 1,
-            synced_at = datetime('now')`,
-          [
-            inv.id,
-            inv.session_id,
-            Number(inv.amount) || 0,
-            Number(inv.subtotal) || 0,
-            Number(inv.discount_amount) || 0,
-            inv.discount_type || 'none',
-            Number(inv.discount_value) || 0,
-            Number(inv.service_fee) || 0,
-            Number(inv.service_rate) || 0,
-            Number(inv.rounding_delta) || 0,
-            inv.notes || null,
-            inv.paid ? 1 : 0,
-            inv.payment_method || 'cash',
-            inv.shift_id || null,
-            inv.created_by || null,
-            inv.issued_at || new Date().toISOString(),
-            inv.paid_at || null,
-            tenantId,
-          ]
-        );
+        safeRow('invoices', inv.id, () => {
+          // Reconcile any stale local invoice sharing the same session_id under a different UUID
+          if (inv.session_id) {
+            db.run('DELETE FROM invoices WHERE session_id = ? AND id != ?', [inv.session_id, inv.id]);
+          }
+          db.run(
+            `INSERT INTO invoices (
+              id, session_id, amount, subtotal, discount_amount, discount_type, discount_value,
+              service_fee, service_rate, rounding_delta, notes, paid, payment_method, shift_id,
+              created_by, issued_at, paid_at, tenant_id, synced, synced_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET
+              session_id = excluded.session_id,
+              amount = excluded.amount,
+              subtotal = excluded.subtotal,
+              discount_amount = excluded.discount_amount,
+              discount_type = excluded.discount_type,
+              discount_value = excluded.discount_value,
+              service_fee = excluded.service_fee,
+              service_rate = excluded.service_rate,
+              rounding_delta = excluded.rounding_delta,
+              notes = excluded.notes,
+              paid = excluded.paid,
+              payment_method = excluded.payment_method,
+              shift_id = excluded.shift_id,
+              created_by = excluded.created_by,
+              issued_at = excluded.issued_at,
+              paid_at = excluded.paid_at,
+              tenant_id = excluded.tenant_id,
+              synced = 1,
+              synced_at = datetime('now')`,
+            [
+              inv.id,
+              inv.session_id,
+              Number(inv.amount) || 0,
+              Number(inv.subtotal) || 0,
+              Number(inv.discount_amount) || 0,
+              inv.discount_type || 'none',
+              Number(inv.discount_value) || 0,
+              Number(inv.service_fee) || 0,
+              Number(inv.service_rate) || 0,
+              Number(inv.rounding_delta) || 0,
+              inv.notes || null,
+              inv.paid ? 1 : 0,
+              inv.payment_method || 'cash',
+              inv.shift_id || null,
+              inv.created_by || null,
+              inv.issued_at || new Date().toISOString(),
+              inv.paid_at || null,
+              tenantId,
+            ]
+          );
+        });
         const candidateTime = inv.paid_at || inv.issued_at;
         if (candidateTime && candidateTime > maxTime) maxTime = candidateTime;
       }

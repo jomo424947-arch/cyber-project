@@ -204,26 +204,6 @@ export async function login(req: Request, res: Response) {
   }
 
   const localTenantConfig = getActiveTenantConfig();
-  if (localTenantConfig) {
-    if (localTenantConfig.status !== 'active' && localTenantConfig.status !== 'trial') {
-      res.status(403).json({
-        error: {
-          message: `Subscription ${localTenantConfig.status}. Please renew your license to access the system.`,
-          code: 'SUBSCRIPTION_INACTIVE',
-        },
-      });
-      return;
-    }
-    if (isSubscriptionExpired(localTenantConfig.expires_at)) {
-      res.status(403).json({
-        error: {
-          message: 'Your subscription has expired. Please renew your license to access the system.',
-          code: 'SUBSCRIPTION_EXPIRED',
-        },
-      });
-      return;
-    }
-  }
 
   const { data: allUsers, error: localErr } = await localDb
     .from('users')
@@ -234,45 +214,73 @@ export async function login(req: Request, res: Response) {
 
   // Packaged Desktop helper: authenticate or refresh cloud sync_token via CLOUD_API_URL
   const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
-  const tryCloudProxyAuth = async (): Promise<{ tenant: any; user: any; syncToken: string | null } | null> => {
-    if (cloudSupabase || !cloudApiUrl) return null;
+  const tryCloudProxyAuth = async (): Promise<
+    | { ok: true; tenant: any; user: any; syncToken: string | null }
+    | { ok: false; status?: number; body?: any }
+  > => {
+    if (cloudSupabase || !cloudApiUrl) return { ok: false };
     try {
       const resp = await fetch(`${cloudApiUrl}/api/auth/cloud-activate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail, password }),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(10000),
       });
-      if (!resp.ok) return null;
       const body: any = await resp.json().catch(() => null);
-      if (!body?.tenant?.id || !body?.user?.id) return null;
-      return { tenant: body.tenant, user: body.user, syncToken: body.syncToken || null };
+      if (!resp.ok) {
+        return { ok: false, status: resp.status, body };
+      }
+      if (!body?.tenant?.id || !body?.user?.id) return { ok: false };
+      return { ok: true, tenant: body.tenant, user: body.user, syncToken: body.syncToken || null };
     } catch {
-      return null;
+      return { ok: false };
     }
   };
 
   if (!localPasswordValid) {
-    // Allow online login on packaged Desktop for newly added cloud employees or changed cloud passwords
+    // Allow online login on packaged Desktop for ANY valid Cloud account (new tenant, new employee, or changed password)
     const proxyRes = await tryCloudProxyAuth();
-    if (
-      proxyRes &&
-      (!localTenantConfig || localTenantConfig.tenant_id === proxyRes.tenant.id)
-    ) {
+    if (proxyRes.ok) {
+      if (proxyRes.tenant.status !== 'active' && proxyRes.tenant.status !== 'trial') {
+        res.status(403).json({
+          error: {
+            message: `Subscription ${proxyRes.tenant.status}. Please renew your license to access the system.`,
+            code: 'SUBSCRIPTION_INACTIVE',
+          },
+        });
+        return;
+      }
+      if (isSubscriptionExpired(proxyRes.tenant.expires_at)) {
+        res.status(403).json({
+          error: {
+            message: 'Your subscription has expired. Please renew your license to access the system.',
+            code: 'SUBSCRIPTION_EXPIRED',
+          },
+        });
+        return;
+      }
       const db = getDb();
       setActiveTenantConfig({
         tenant_id: proxyRes.tenant.id,
-        tenant_name: proxyRes.tenant.name || localTenantConfig?.tenant_name || cleanEmail,
-        owner_email: localTenantConfig?.owner_email || cleanEmail,
+        tenant_name: proxyRes.tenant.name || cleanEmail,
+        owner_email: cleanEmail,
         status: proxyRes.tenant.status,
-        plan: proxyRes.tenant.plan || localTenantConfig?.plan || 'monthly_full',
+        plan: proxyRes.tenant.plan || 'monthly_full',
         expires_at: proxyRes.tenant.expires_at ?? null,
         sync_token: proxyRes.syncToken,
       }, db);
       const localHash = hashPassword(password);
       db.run(
-        `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))`,
+        `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           email = excluded.email,
+           full_name = excluded.full_name,
+           role = excluded.role,
+           password_hash = excluded.password_hash,
+           tenant_id = excluded.tenant_id,
+           synced = 1,
+           synced_at = datetime('now')`,
         [proxyRes.user.id, cleanEmail, proxyRes.user.full_name || cleanEmail.split('@')[0], proxyRes.user.role || 'staff', localHash, proxyRes.tenant.id]
       );
       saveDatabase();
@@ -283,29 +291,64 @@ export async function login(req: Request, res: Response) {
         role: proxyRes.user.role || 'staff',
         tenant_id: proxyRes.tenant.id,
       };
+      // Pull initial tenant data cleanly before returning so first screen load has live devices/sessions/products
+      try {
+        const { runSync } = require('../lib/sync-engine');
+        await Promise.race([
+          runSync(),
+          new Promise((resolve) => setTimeout(resolve, 6000)),
+        ]);
+      } catch { }
+    } else if (proxyRes.status === 403 && proxyRes.body?.error) {
+      res.status(403).json(proxyRes.body);
+      return;
     } else {
       throw unauthorized('Invalid email or password');
     }
-  } else if (!cloudSupabase && cloudApiUrl && (!localTenantConfig || !localTenantConfig.sync_token)) {
-    // Existing upgraded Desktop terminal missing sync_token: silently bootstrap sync_token in background
-    void tryCloudProxyAuth().then((proxyRes) => {
-      if (proxyRes?.syncToken && (!localTenantConfig || localTenantConfig.tenant_id === proxyRes.tenant.id)) {
-        const db = getDb();
-        setActiveTenantConfig({
-          tenant_id: proxyRes.tenant.id,
-          tenant_name: proxyRes.tenant.name || localTenantConfig?.tenant_name || cleanEmail,
-          owner_email: localTenantConfig?.owner_email || cleanEmail,
-          status: proxyRes.tenant.status,
-          plan: proxyRes.tenant.plan || localTenantConfig?.plan || 'monthly_full',
-          expires_at: proxyRes.tenant.expires_at ?? null,
-          sync_token: proxyRes.syncToken,
-        }, db);
-        try {
-          const { runSync } = require('../lib/sync-engine');
-          runSync().catch((err: any) => console.warn('[auth] Post-bootstrap sync failed:', err?.message || err));
-        } catch { }
+  } else {
+    // Check local subscription status for the matched local tenant
+    if (localTenantConfig && (!user.tenant_id || localTenantConfig.tenant_id === user.tenant_id)) {
+      if (localTenantConfig.status !== 'active' && localTenantConfig.status !== 'trial') {
+        res.status(403).json({
+          error: {
+            message: `Subscription ${localTenantConfig.status}. Please renew your license to access the system.`,
+            code: 'SUBSCRIPTION_INACTIVE',
+          },
+        });
+        return;
       }
-    });
+      if (isSubscriptionExpired(localTenantConfig.expires_at)) {
+        res.status(403).json({
+          error: {
+            message: 'Your subscription has expired. Please renew your license to access the system.',
+            code: 'SUBSCRIPTION_EXPIRED',
+          },
+        });
+        return;
+      }
+    }
+
+    if (!cloudSupabase && cloudApiUrl && (!localTenantConfig || !localTenantConfig.sync_token || localTenantConfig.tenant_id !== user.tenant_id)) {
+      // Existing upgraded Desktop terminal missing sync_token (or switching local user): bootstrap sync_token cleanly
+      void tryCloudProxyAuth().then((proxyRes) => {
+        if (proxyRes.ok && proxyRes.syncToken) {
+          const db = getDb();
+          setActiveTenantConfig({
+            tenant_id: proxyRes.tenant.id,
+            tenant_name: proxyRes.tenant.name || localTenantConfig?.tenant_name || cleanEmail,
+            owner_email: cleanEmail,
+            status: proxyRes.tenant.status,
+            plan: proxyRes.tenant.plan || localTenantConfig?.plan || 'monthly_full',
+            expires_at: proxyRes.tenant.expires_at ?? null,
+            sync_token: proxyRes.syncToken,
+          }, db);
+          try {
+            const { runSync } = require('../lib/sync-engine');
+            runSync().catch((err: any) => console.warn('[auth] Post-bootstrap sync failed:', err?.message || err));
+          } catch { }
+        }
+      });
+    }
   }
 
   // FIX: Include tenant_id in token so each café only sees its own data
