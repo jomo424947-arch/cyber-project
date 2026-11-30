@@ -1,6 +1,12 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { HashRouter } from 'react-router-dom';
+import '@fontsource/alexandria/300.css';
+import '@fontsource/alexandria/400.css';
+import '@fontsource/alexandria/500.css';
+import '@fontsource/alexandria/600.css';
+import '@fontsource/alexandria/700.css';
+import '@fontsource/alexandria/800.css';
 import '@fontsource/cairo/400.css';
 import '@fontsource/cairo/600.css';
 import '@fontsource/cairo/700.css';
