@@ -1,11 +1,7 @@
-import dotenv from 'dotenv';
-import path from 'path';
+import { loadServerEnv } from './lib/env';
+loadServerEnv();
 
-// Load env variables from multiple locations to handle different execution cwd environments
-dotenv.config(); // CWD
-dotenv.config({ path: path.join(__dirname, '.env') }); // same directory (for packaged Electron)
-dotenv.config({ path: path.join(__dirname, '../.env') }); // server/.env
-dotenv.config({ path: path.join(__dirname, '../../.env') }); // workspace root/.env
+import path from 'path';
 
 import express from 'express';
 import cors from 'cors';

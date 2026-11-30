@@ -108,6 +108,9 @@ const FK_MAP: Record<string, Record<string, string>> = {
     shift_id: 'shifts',
     created_by: 'users',
   },
+  activity_logs: {
+    user_id: 'users',
+  },
 };
 
 // Nested join map for two-level joins  e.g.  session:sessions(… device:devices(…))
@@ -782,6 +785,7 @@ class QueryBuilder {
       'session_transfers',
       'product_stock_logs',
       'monthly_closings',
+      'activity_logs',
     ];
     if (multiTenantTables.includes(this._table) && !data.tenant_id) {
       const activeTenantId = getActiveTenantId(db);

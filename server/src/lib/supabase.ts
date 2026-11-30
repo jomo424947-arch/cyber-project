@@ -1,15 +1,9 @@
 import { createClient } from '@supabase/supabase-js';
 import { localDb } from './local-db';
-import dotenv from 'dotenv';
-import path from 'path';
 import WebSocket from 'ws';
+import { loadServerEnv } from './env';
 
-// Load env variables
-dotenv.config();
-dotenv.config({ path: path.join(__dirname, '.env') }); // same directory
-dotenv.config({ path: path.join(__dirname, '../.env') }); // parent directory (server/.env or electron/server/.env)
-dotenv.config({ path: path.join(__dirname, '../../.env') }); // server/dist/lib/.env
-dotenv.config({ path: path.join(__dirname, '../../../.env') });
+loadServerEnv();
 
 const isOffline = process.env.OFFLINE_MODE === 'true';
 
