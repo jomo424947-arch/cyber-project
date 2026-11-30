@@ -7,7 +7,7 @@ import { verifyToken } from '../lib/local-auth';
 import { isSubscriptionExpired } from './license';
 
 interface CachedTenantStatus {
-  status: string;
+  status: string | null;
   expires_at: string | null;
   checkedAt: number;
 }
