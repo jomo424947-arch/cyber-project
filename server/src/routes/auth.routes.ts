@@ -38,17 +38,26 @@ import {
 import { validate } from '../middleware/validate';
 import { verifyJWT, requireRole } from '../middleware/auth';
 import { listEmployeesPublic } from '../controllers/employees.controller';
+import { isLicenseEnforcementV2Enabled } from '../lib/env';
 
 const router = Router();
 
 /**
- * Stricter rate limiter for auth endpoints — max 10 attempts per 15 minutes
- * per IP. This protects against brute-force and credential stuffing attacks.
+ * Stricter rate limiter for auth endpoints.
+ * When LICENSE_ENFORCEMENT_V2=false (default): preserves exact v1.5.0 IP limiter (10 failed/15m).
+ * When LICENSE_ENFORCEMENT_V2=true: keys by IP + email with generous allowance (25 failed/15m)
+ * so multiple staff sharing one café router IP never lock each other out.
  */
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 10,
+  max: () => (isLicenseEnforcementV2Enabled() ? 25 : 10),
   skipSuccessfulRequests: true, // Only count failed attempts
+  keyGenerator: (req) => {
+    const ip = req.ip || 'unknown';
+    if (!isLicenseEnforcementV2Enabled()) return ip;
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    return email ? `${ip}:${email}` : ip;
+  },
   message: {
     error: {
       message: 'Too many attempts. Please wait 15 minutes before trying again.',

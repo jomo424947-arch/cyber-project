@@ -1,5 +1,15 @@
 import { cloudSupabase } from './cloud-supabase';
-import { getDb, saveDatabase, getActiveTenantId, getActiveTenantConfig, updateActiveTenantStatus } from './database';
+import {
+  getDb,
+  saveDatabase,
+  getActiveTenantId,
+  getActiveTenantConfig,
+  updateActiveTenantStatus,
+  updateLocalSignedLicense,
+  setCachedSetting,
+} from './database';
+import { issueSignedLicenseForTenant } from './license-service';
+import { getCommercialConfig, getLicensingConfig } from './settings-service';
 
 let _syncInterval: ReturnType<typeof setInterval> | null = null;
 let _isSyncing = false;
@@ -42,7 +52,7 @@ async function checkOnline(): Promise<boolean> {
   }
 }
 
-/** Check local tenant status and update it in SQLite. */
+/** Check local tenant status and update it in SQLite (including signed license token if available). */
 async function verifySubscription(): Promise<void> {
   if (!cloudSupabase) return;
 
@@ -51,6 +61,32 @@ async function verifySubscription(): Promise<void> {
   if (!localTenantId) return;
 
   try {
+    const issued = await issueSignedLicenseForTenant(localTenantId).catch(() => null);
+    if (issued?.license) {
+      updateLocalSignedLicense(
+        {
+          status: issued.license.effective_status,
+          plan: issued.license.plan,
+          expires_at: issued.license.effective_ends_at,
+          trial_started_at: issued.license.trial_started_at,
+          trial_ends_at: issued.license.trial_ends_at,
+          plan_ends_at: issued.license.plan_ends_at,
+          is_grandfathered: issued.license.is_grandfathered,
+          signed_license_token: issued.signedLicenseToken,
+          license_key_id: issued.licenseKeyId,
+          server_time_iso: issued.serverTime,
+        },
+        db
+      );
+      const [commercial, licensing] = await Promise.all([
+        getCommercialConfig().catch(() => null),
+        getLicensingConfig().catch(() => null),
+      ]);
+      if (commercial) setCachedSetting('commercial_config', commercial, db);
+      if (licensing) setCachedSetting('licensing_config', licensing, db);
+      return;
+    }
+
     const { data: tenant } = await cloudSupabase
       .from('tenants')
       .select('status, plan, expires_at')
@@ -1271,12 +1307,31 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
     }
   }
 
-  // 2. Pull tenant status updates from Railway Cloud API
+  // 2. Pull tenant status & signed license updates from Cloud API
   const pullResp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/pull`, { headers });
   if (pullResp.ok) {
     const pullJson: any = await pullResp.json();
-    if (pullJson?.tenant?.status) {
+    if (pullJson?.license) {
+      updateLocalSignedLicense(
+        {
+          status: pullJson.license.effective_status || pullJson.license.status,
+          plan: pullJson.license.plan,
+          expires_at: pullJson.license.effective_ends_at ?? pullJson.tenant?.expires_at ?? null,
+          trial_started_at: pullJson.license.trial_started_at ?? null,
+          trial_ends_at: pullJson.license.trial_ends_at ?? null,
+          plan_ends_at: pullJson.license.plan_ends_at ?? null,
+          is_grandfathered: Boolean(pullJson.license.is_grandfathered),
+          signed_license_token: pullJson.signedLicenseToken ?? null,
+          license_key_id: pullJson.licenseKeyId ?? null,
+          server_time_iso: pullJson.serverTime || new Date().toISOString(),
+        },
+        db
+      );
+    } else if (pullJson?.tenant?.status) {
       updateActiveTenantStatus(pullJson.tenant.status, db, pullJson.tenant.plan, pullJson.tenant.expires_at);
+    }
+    if (pullJson?.commercial) {
+      setCachedSetting('commercial_config', pullJson.commercial, db);
     }
   }
   saveDatabase();
@@ -1342,6 +1397,7 @@ export async function runSync(): Promise<void> {
       'session_pauses',
       'product_stock_logs',
       'monthly_closings',
+      'activity_logs',
     ]);
 
     // 3. Push local changes from SQLite up to Cloud FIRST
@@ -1368,6 +1424,7 @@ export async function runSync(): Promise<void> {
       reservations: 16,
       session_audit_log: 17,
       monthly_closings: 18,
+      activity_logs: 19,
     };
 
     // Get unsynced queue items
@@ -1545,7 +1602,7 @@ function cleanForCloud(tableName: string, record: Record<string, any>): Record<s
 
   // List of tables and their column type converters
   const boolCols = ['paid', 'archived', 'is_overtime', 'edited_start_at', 'is_paused', 'is_available', 'is_active'];
-  const jsonCols = ['specs'];
+  const jsonCols = ['specs', 'metadata'];
   const realCols = [
     'hourly_rate',
     'hourly_rate_multi',

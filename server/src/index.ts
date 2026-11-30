@@ -1,7 +1,8 @@
-import { loadServerEnv } from './lib/env';
+import { loadServerEnv, isLicenseEnforcementV2Enabled } from './lib/env';
 loadServerEnv();
 
 import path from 'path';
+import jwt from 'jsonwebtoken';
 
 import express from 'express';
 import cors from 'cors';
@@ -65,10 +66,27 @@ const allowedOrigins = new Set([
   ...extraOrigins,
 ]);
 
-// General API Rate Limiting to prevent DOS/brute-force
+// General API Rate Limiting to prevent DOS/brute-force.
+// When LICENSE_ENFORCEMENT_V2=true, key by IP + tenant/email with generous limits
+// so many staff devices sharing one café NAT IP never hit each other's quotas.
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 2000,
+  max: () => (isLicenseEnforcementV2Enabled() ? 3000 : 2000),
+  keyGenerator: (req) => {
+    const ip = req.ip || 'unknown';
+    if (!isLicenseEnforcementV2Enabled()) return ip;
+    try {
+      const token =
+        (req.headers.authorization?.toLowerCase().startsWith('bearer ')
+          ? req.headers.authorization.slice(7).trim()
+          : null) || req.cookies?.['sb-access-token'];
+      if (token) {
+        const decoded = jwt.decode(token) as { tenant_id?: string; id?: string } | null;
+        if (decoded?.tenant_id) return `${ip}:t:${decoded.tenant_id}:${decoded.id || ''}`;
+      }
+    } catch { }
+    return ip;
+  },
   skip: (req) => req.path === '/api/kitchen-orders/events',
   message: {
     error: {
@@ -82,7 +100,14 @@ const apiLimiter = rateLimit({
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 30, // 30 login attempts per 15 minutes
+  max: () => (isLicenseEnforcementV2Enabled() ? 40 : 30),
+  skipSuccessfulRequests: isLicenseEnforcementV2Enabled(),
+  keyGenerator: (req) => {
+    const ip = req.ip || 'unknown';
+    if (!isLicenseEnforcementV2Enabled()) return ip;
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    return email ? `${ip}:e:${email}` : ip;
+  },
   message: {
     error: {
       message: 'Too many authentication attempts, please try again later.',

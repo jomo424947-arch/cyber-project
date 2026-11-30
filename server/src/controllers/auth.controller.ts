@@ -175,44 +175,70 @@ export async function login(req: Request, res: Response) {
         if (tenantId) {
           const { data: cloudTenant } = await cloudSupabase
             .from('tenants')
-            .select('status, name, plan, expires_at')
+            .select('status, name, plan, expires_at, phone')
             .eq('id', tenantId)
             .maybeSingle();
 
           if (cloudTenant) {
+            const issued = await issueSignedLicenseForTenant(tenantId).catch(() => null);
+            const effStatus = issued?.license?.effective_status || cloudTenant.status;
+
             if (process.env.OFFLINE_MODE === 'true') {
               try {
                 setActiveTenantConfig({
                   tenant_id: tenantId,
                   tenant_name: cloudTenant.name || fullName,
                   owner_email: userEmail,
-                  status: cloudTenant.status,
-                  plan: cloudTenant.plan,
-                  expires_at: cloudTenant.expires_at ?? null,
+                  phone: cloudTenant.phone ?? null,
+                  status: effStatus,
+                  plan: issued?.license?.plan || cloudTenant.plan,
+                  expires_at: issued?.license?.effective_ends_at ?? cloudTenant.expires_at ?? null,
+                  trial_started_at: issued?.license?.trial_started_at ?? null,
+                  trial_ends_at: issued?.license?.trial_ends_at ?? null,
+                  plan_ends_at: issued?.license?.plan_ends_at ?? null,
+                  is_grandfathered: Boolean(issued?.license?.is_grandfathered),
+                  signed_license_token: issued?.signedLicenseToken ?? null,
+                  license_key_id: issued?.licenseKeyId ?? null,
+                  last_server_time_at: issued?.serverTime ?? new Date().toISOString(),
+                  last_successful_sync_at: issued?.serverTime ?? new Date().toISOString(),
                 });
               } catch (e) {
                 console.warn('[auth] Failed to update local tenant_config:', e);
               }
             }
 
-            if (cloudTenant.status !== 'active' && cloudTenant.status !== 'trial') {
-              res.status(403).json({
-                error: {
-                  message: `Subscription ${cloudTenant.status}. Please renew your license to access the system.`,
-                  code: 'SUBSCRIPTION_INACTIVE',
-                },
-              });
-              return;
-            }
+            if (isLicenseEnforcementV2Enabled()) {
+              // V2: Only blocked accounts cannot log in. Expired accounts CAN log in to view read-only data + Subscribe screen.
+              if (effStatus === 'blocked' || cloudTenant.status === 'suspended') {
+                res.status(403).json({
+                  error: {
+                    message: 'Your account has been blocked. Please contact support.',
+                    code: 'ACCOUNT_BLOCKED',
+                  },
+                });
+                return;
+              }
+            } else {
+              // Legacy V1 behavior (LICENSE_ENFORCEMENT_V2 OFF)
+              if (cloudTenant.status !== 'active' && cloudTenant.status !== 'trial') {
+                res.status(403).json({
+                  error: {
+                    message: `Subscription ${cloudTenant.status}. Please renew your license to access the system.`,
+                    code: 'SUBSCRIPTION_INACTIVE',
+                  },
+                });
+                return;
+              }
 
-            if (isSubscriptionExpired(cloudTenant.expires_at)) {
-              res.status(403).json({
-                error: {
-                  message: 'Your subscription has expired. Please renew your license to access the system.',
-                  code: 'SUBSCRIPTION_EXPIRED',
-                },
-              });
-              return;
+              if (isSubscriptionExpired(cloudTenant.expires_at)) {
+                res.status(403).json({
+                  error: {
+                    message: 'Your subscription has expired. Please renew your license to access the system.',
+                    code: 'SUBSCRIPTION_EXPIRED',
+                  },
+                });
+                return;
+              }
             }
           }
         }
@@ -293,23 +319,36 @@ export async function login(req: Request, res: Response) {
 
   const localTenantConfig = getActiveTenantConfig();
   if (localTenantConfig) {
-    if (localTenantConfig.status !== 'active' && localTenantConfig.status !== 'trial') {
-      res.status(403).json({
-        error: {
-          message: `Subscription ${localTenantConfig.status}. Please renew your license to access the system.`,
-          code: 'SUBSCRIPTION_INACTIVE',
-        },
-      });
-      return;
-    }
-    if (isSubscriptionExpired(localTenantConfig.expires_at)) {
-      res.status(403).json({
-        error: {
-          message: 'Your subscription has expired. Please renew your license to access the system.',
-          code: 'SUBSCRIPTION_EXPIRED',
-        },
-      });
-      return;
+    if (isLicenseEnforcementV2Enabled()) {
+      if (localTenantConfig.status === 'blocked' || localTenantConfig.status === 'suspended') {
+        res.status(403).json({
+          error: {
+            message: 'Your account has been blocked. Please contact support.',
+            code: 'ACCOUNT_BLOCKED',
+          },
+        });
+        return;
+      }
+      // Expired accounts are allowed to log in under V2 so they can access read-only data + Subscribe screen
+    } else {
+      if (localTenantConfig.status !== 'active' && localTenantConfig.status !== 'trial') {
+        res.status(403).json({
+          error: {
+            message: `Subscription ${localTenantConfig.status}. Please renew your license to access the system.`,
+            code: 'SUBSCRIPTION_INACTIVE',
+          },
+        });
+        return;
+      }
+      if (isSubscriptionExpired(localTenantConfig.expires_at)) {
+        res.status(403).json({
+          error: {
+            message: 'Your subscription has expired. Please renew your license to access the system.',
+            code: 'SUBSCRIPTION_EXPIRED',
+          },
+        });
+        return;
+      }
     }
   }
 
@@ -1242,11 +1281,19 @@ export async function refresh(req: Request, res: Response) {
     throw unauthorized('User profile not found.');
   }
 
-  // SECURITY: Verify tenant subscription is still active & unexpired before minting new tokens
+  // SECURITY: Verify tenant subscription is still valid before minting new tokens
   const profileTenantId = (profile as any).tenant_id ?? null;
   if (process.env.OFFLINE_MODE === 'true') {
     const localCfg = getActiveTenantConfig();
-    if (localCfg && ((localCfg.status !== 'active' && localCfg.status !== 'trial') || isSubscriptionExpired(localCfg.expires_at))) {
+    if (isLicenseEnforcementV2Enabled()) {
+      if (localCfg && (localCfg.status === 'blocked' || localCfg.status === 'suspended')) {
+        clearAuthCookies(res);
+        res.status(403).json({
+          error: { message: 'Your account has been blocked. Please contact support.', code: 'ACCOUNT_BLOCKED' },
+        });
+        return;
+      }
+    } else if (localCfg && ((localCfg.status !== 'active' && localCfg.status !== 'trial') || isSubscriptionExpired(localCfg.expires_at))) {
       clearAuthCookies(res);
       res.status(403).json({
         error: {
@@ -1263,7 +1310,15 @@ export async function refresh(req: Request, res: Response) {
       .eq('id', profileTenantId)
       .maybeSingle();
 
-    if (cloudTenant && ((cloudTenant.status !== 'active' && cloudTenant.status !== 'trial') || isSubscriptionExpired(cloudTenant.expires_at))) {
+    if (isLicenseEnforcementV2Enabled()) {
+      if (cloudTenant && (cloudTenant.status === 'blocked' || cloudTenant.status === 'suspended')) {
+        clearAuthCookies(res);
+        res.status(403).json({
+          error: { message: 'Your account has been blocked. Please contact support.', code: 'ACCOUNT_BLOCKED' },
+        });
+        return;
+      }
+    } else if (cloudTenant && ((cloudTenant.status !== 'active' && cloudTenant.status !== 'trial') || isSubscriptionExpired(cloudTenant.expires_at))) {
       clearAuthCookies(res);
       res.status(403).json({
         error: {
@@ -1464,34 +1519,57 @@ export async function googleCallback(req: Request, res: Response) {
 
 /** GET /api/auth/status — Check if app is activated locally. */
 export async function getActivationStatus(_req: Request, res: Response) {
-  // In Cloud / Multi-Tenant mode (Railway), the server serves all tenants directly via Supabase Auth
+  // In Cloud / Multi-Tenant mode, the server serves all tenants directly via Supabase Auth
   if (process.env.OFFLINE_MODE !== 'true') {
-    res.json({ status: 'active', tenant: null, mode: 'cloud' });
+    res.json({ status: 'active', tenant: null, mode: 'cloud', licenseEnforcementV2: isLicenseEnforcementV2Enabled() });
     return;
   }
 
   let status = 'unactivated';
   let tenant = null;
+  let readOnly = false;
+  let code: string | null = null;
 
   try {
     const config = getActiveTenantConfig();
     if (config) {
-      const expired = isSubscriptionExpired(config.expires_at);
-      status = expired ? 'suspended' : (config.status || 'unactivated');
-      tenant = {
-        tenant_id: config.tenant_id,
-        name: config.tenant_name,
-        owner_email: config.owner_email,
-        status,
-        plan: config.plan || 'monthly_full',
-        expires_at: config.expires_at || null,
-      };
+      if (isLicenseEnforcementV2Enabled()) {
+        const licensingCfg = await getLicensingConfig();
+        const ev = evaluateLocalOfflineLicense(config, licensingCfg);
+        status = ev.status;
+        readOnly = ev.readOnly;
+        code = ev.code ?? null;
+        tenant = {
+          tenant_id: config.tenant_id,
+          name: config.tenant_name,
+          owner_email: config.owner_email,
+          phone: config.phone ?? null,
+          status: ev.status,
+          plan: ev.plan || config.plan || 'monthly_full',
+          expires_at: ev.expiresAt ?? config.expires_at ?? null,
+          trial_started_at: config.trial_started_at ?? null,
+          trial_ends_at: config.trial_ends_at ?? null,
+          plan_ends_at: config.plan_ends_at ?? null,
+          is_grandfathered: Boolean(config.is_grandfathered),
+        };
+      } else {
+        const expired = isSubscriptionExpired(config.expires_at);
+        status = expired ? 'suspended' : (config.status || 'unactivated');
+        tenant = {
+          tenant_id: config.tenant_id,
+          name: config.tenant_name,
+          owner_email: config.owner_email,
+          status,
+          plan: config.plan || 'monthly_full',
+          expires_at: config.expires_at || null,
+        };
+      }
     }
   } catch (err) {
     // If table doesn't exist yet, it's considered unactivated
   }
 
-  res.json({ status, tenant });
+  res.json({ status, tenant, readOnly, code, licenseEnforcementV2: isLicenseEnforcementV2Enabled() });
 }
 
 /** POST /api/auth/activate — Activate desktop app using cloud credentials (via CLOUD_API_URL proxy or direct cloudSupabase). */
@@ -2119,6 +2197,7 @@ const ALLOWED_SYNC_TABLES = new Set([
   'session_orders',
   'session_audit_log',
   'monthly_closings',
+  'activity_logs',
 ]);
 
 const TENANT_SCOPED_SYNC_TABLES = new Set([
@@ -2141,6 +2220,7 @@ const TENANT_SCOPED_SYNC_TABLES = new Set([
   'session_pauses',
   'product_stock_logs',
   'monthly_closings',
+  'activity_logs',
 ]);
 
 /** POST /api/auth/cloud-activate — Cloud-hosted activation endpoint for Desktop clients. */
@@ -2173,13 +2253,20 @@ export async function cloudActivate(req: Request, res: Response) {
     .maybeSingle();
 
   if (!tenant) throw unauthorized('Failed to load tenant profile');
-  if (tenant.status !== 'active' && tenant.status !== 'trial') {
-    res.status(403).json({ error: { message: `Subscription ${tenant.status}.`, code: 'SUBSCRIPTION_INACTIVE' } });
-    return;
-  }
-  if (isSubscriptionExpired(tenant.expires_at)) {
-    res.status(403).json({ error: { message: 'Subscription expired.', code: 'SUBSCRIPTION_EXPIRED' } });
-    return;
+  if (isLicenseEnforcementV2Enabled()) {
+    if (tenant.status === 'blocked' || tenant.status === 'suspended') {
+      res.status(403).json({ error: { message: 'Account blocked.', code: 'ACCOUNT_BLOCKED' } });
+      return;
+    }
+  } else {
+    if (tenant.status !== 'active' && tenant.status !== 'trial') {
+      res.status(403).json({ error: { message: `Subscription ${tenant.status}.`, code: 'SUBSCRIPTION_INACTIVE' } });
+      return;
+    }
+    if (isSubscriptionExpired(tenant.expires_at)) {
+      res.status(403).json({ error: { message: 'Subscription expired.', code: 'SUBSCRIPTION_EXPIRED' } });
+      return;
+    }
   }
 
   const [devRes, prodRes, issuedLicense, commercial] = await Promise.all([
@@ -2269,7 +2356,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
   const tenantId = req.user?.tenant_id;
   if (!tenantId) throw unauthorized('Missing tenant scope');
 
-  const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, shiftsRes, sessionsRes, invoicesRes, reservationsRes, expensesRes, kitchenOrdersRes, kitchenItemsRes, ordersRes, standaloneRes, transfersRes, pausesRes, stockLogsRes, closingsRes] =
+  const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, shiftsRes, sessionsRes, invoicesRes, reservationsRes, expensesRes, kitchenOrdersRes, kitchenItemsRes, ordersRes, standaloneRes, transfersRes, pausesRes, stockLogsRes, closingsRes, issuedLicense, commercial] =
     await Promise.all([
       cloudSupabase.from('tenants').select('status, plan, expires_at').eq('id', tenantId).maybeSingle(),
       cloudSupabase.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId),
@@ -2292,11 +2379,21 @@ export async function cloudSyncPull(req: Request, res: Response) {
       cloudSupabase.from('session_pauses').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('product_stock_logs').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('monthly_closings').select('*').eq('tenant_id', tenantId),
+      issueSignedLicenseForTenant(tenantId).catch(() => null),
+      getCommercialConfig().catch(() => null),
     ]);
+
+  void touchTenantUserActivity(tenantId, req.user?.id ?? null, { isSync: true, req });
 
   res.json({
     success: true,
     tenant: tenantRes.data || null,
+    // Additive V2 license refresh fields (ignored by v1.5.0 desktop clients)
+    license: issuedLicense?.license ?? null,
+    signedLicenseToken: issuedLicense?.signedLicenseToken ?? null,
+    licenseKeyId: issuedLicense?.licenseKeyId ?? null,
+    serverTime: issuedLicense?.serverTime ?? new Date().toISOString(),
+    commercial,
     data: {
       users: usersRes.data || [],
       devices: devicesRes.data || [],
