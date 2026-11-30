@@ -39,11 +39,14 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction) 
   const exemptPaths = [
     '/api/auth/login',
     '/api/auth/signup',
+    '/api/auth/signup/verify-otp',
+    '/api/auth/signup/resend-otp',
     '/api/auth/refresh',
     '/api/auth/logout',
     '/api/auth/forgot-password',
     '/api/auth/reset-password',
     '/api/auth/activate',
+    '/api/auth/cloud-activate',
     '/health',
   ];
 

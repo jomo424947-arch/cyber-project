@@ -4,6 +4,9 @@ import rateLimit from 'express-rate-limit';
 import {
   login,
   signup,
+  verifySignupOtp,
+  resendSignupOtp,
+  getPublicConfig,
   logout,
   refresh,
   me,
@@ -25,6 +28,8 @@ import {
 import {
   loginSchema,
   signupSchema,
+  verifySignupOtpSchema,
+  resendSignupOtpSchema,
   forgotPasswordSchema,
   resetPasswordSchema,
   verifyEmailSchema,
@@ -53,14 +58,38 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+/**
+ * Dedicated rate limiter for OTP signup & verification endpoints (new routes only).
+ * Keyed by IP + normalized email so multiple staff behind one café NAT IP are unaffected.
+ */
+const otpActionLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, // 1 hour
+  max: 25,
+  keyGenerator: (req) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    return `${req.ip || 'unknown'}:${email}`;
+  },
+  message: {
+    error: {
+      message: 'Too many signup verification attempts. Please try again later.',
+      code: 'OTP_RATE_LIMITED',
+    },
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // ─── Public routes (no authentication required) ────────────────────────────
 
 router.get('/status', asyncHandler(getActivationStatus));
+router.get('/public-config', asyncHandler(getPublicConfig));
 router.get('/employees-public', asyncHandler(listEmployeesPublic));
 router.post('/activate', authLimiter, asyncHandler(activateTenant));
 router.post('/cloud-activate', authLimiter, asyncHandler(cloudActivate));
 router.post('/login', authLimiter, validate(loginSchema), asyncHandler(login));
-router.post('/signup', authLimiter, validate(signupSchema), asyncHandler(signup));
+router.post('/signup', otpActionLimiter, validate(signupSchema), asyncHandler(signup));
+router.post('/signup/verify-otp', otpActionLimiter, validate(verifySignupOtpSchema), asyncHandler(verifySignupOtp));
+router.post('/signup/resend-otp', otpActionLimiter, validate(resendSignupOtpSchema), asyncHandler(resendSignupOtp));
 router.post('/refresh', authLimiter, asyncHandler(refresh));
 router.post('/forgot-password', authLimiter, validate(forgotPasswordSchema), asyncHandler(forgotPassword));
 router.post('/reset-password', authLimiter, validate(resetPasswordSchema), asyncHandler(resetPassword));

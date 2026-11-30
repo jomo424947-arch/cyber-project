@@ -36,6 +36,7 @@ import { cloudSupabase } from './lib/cloud-supabase';
 import { initDatabase, startAutoSave } from './lib/database';
 import { startSyncEngine } from './lib/sync-engine';
 import { licenseCheck } from './middleware/license';
+import { cleanupStaleUnverifiedSignups } from './lib/signup-otp';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -193,6 +194,11 @@ async function startServer() {
     await initDatabase();
     startAutoSave(5000); // Save to disk every 5 seconds
     startSyncEngine(60000); // Run background Sync Engine every 60 seconds (1 minute)
+  } else if (cloudSupabase) {
+    // Periodically clean up unverified pending signups older than 24 hours
+    setInterval(() => {
+      void cleanupStaleUnverifiedSignups();
+    }, 60 * 60 * 1000).unref();
   }
 
   const server = app.listen(PORT, HOST, () => {

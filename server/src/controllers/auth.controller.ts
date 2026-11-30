@@ -7,6 +7,32 @@ import { cloudSupabase, createCloudAuthClient } from '../lib/cloud-supabase';
 import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus } from '../lib/database';
 import { isSubscriptionExpired } from '../middleware/license';
 import { invalidateTenantStatusCache } from '../middleware/auth';
+import { isLicenseEnforcementV2Enabled } from '../lib/env';
+import {
+  validateAndNormalizeEgyptianPhone,
+  normalizeEmailForTrial,
+  isDisposableEmail,
+} from '../lib/identity-normalize';
+import {
+  logActivity,
+  extractRequestTelemetry,
+  touchTenantUserActivity,
+} from '../lib/activity-log';
+import { sendSignupOtpEmail } from '../lib/mailer';
+import {
+  OTP_EXPIRY_MINUTES,
+  OTP_EXPIRY_MS,
+  OTP_MAX_ATTEMPTS,
+  OTP_RESEND_COOLDOWN_SECONDS,
+  generateOtpCode,
+  hashOtpCode,
+  verifyOtpCodeHash,
+  isIpOtpRateLimited,
+  recordIpOtpSend,
+  evaluateEmailOtpThrottle,
+  cleanupStaleUnverifiedSignups,
+} from '../lib/signup-otp';
+import { getLicensingConfig, getCommercialConfig } from '../lib/settings-service';
 import '../lib/types';
 
 // ─── Cookie helpers ────────────────────────────────────────────────────────
@@ -114,6 +140,32 @@ export async function login(req: Request, res: Response) {
         const role = cloudUser?.role || 'admin';
         const tenantId = cloudUser?.tenant_id || null;
 
+        // Block pending unverified self-service signups from logging in before OTP verification
+        if (!tenantId) {
+          const { data: pendingSignup } = await cloudSupabase
+            .from('signup_verifications')
+            .select('id')
+            .eq('user_id', userId)
+            .is('verified_at', null)
+            .maybeSingle();
+
+          if (pendingSignup) {
+            void logActivity({
+              userId,
+              eventType: 'login_failed',
+              metadata: { email: cleanEmail, reason: 'email_not_verified' },
+              req,
+            });
+            res.status(403).json({
+              error: {
+                message: 'Please verify your email with the 6-digit code before signing in. / يرجى تفعيل بريدك الإلكتروني بكود التفعيل أولاً.',
+                code: 'EMAIL_NOT_VERIFIED',
+              },
+            });
+            return;
+          }
+        }
+
         // Check cloud tenant subscription status & expiration FIRST
         if (tenantId) {
           const { data: cloudTenant } = await cloudSupabase
@@ -186,12 +238,42 @@ export async function login(req: Request, res: Response) {
           } catch { }
         }
 
+        void logActivity({ tenantId, userId, eventType: 'login_success', metadata: { mode: 'cloud' }, req });
+        void touchTenantUserActivity(tenantId, userId, { isLogin: true, req });
+
         res.json({
           user: { id: userId, email: userEmail, full_name: fullName, role, tenant_id: tenantId },
           token: accessToken,
           refreshToken,
         });
         return;
+      }
+
+      // Check if login failed specifically because this is an unverified pending self-service signup
+      if (error) {
+        const emailNorm = normalizeEmailForTrial(cleanEmail);
+        const { data: pendingRow } = await cloudSupabase
+          .from('signup_verifications')
+          .select('id, user_id')
+          .eq('email_normalized', emailNorm)
+          .is('verified_at', null)
+          .maybeSingle();
+
+        if (pendingRow) {
+          void logActivity({
+            userId: pendingRow.user_id,
+            eventType: 'login_failed',
+            metadata: { email: cleanEmail, reason: 'email_not_verified' },
+            req,
+          });
+          res.status(403).json({
+            error: {
+              message: 'Please verify your email with the 6-digit code before signing in. / يرجى تفعيل بريدك الإلكتروني بكود التفعيل أولاً.',
+              code: 'EMAIL_NOT_VERIFIED',
+            },
+          });
+          return;
+        }
       }
     } catch (cloudErr) {
       console.warn('[auth] Cloud login error, falling back to local DB:', cloudErr);
@@ -200,6 +282,7 @@ export async function login(req: Request, res: Response) {
 
   // 2. Fall back to local SQLite DB (offline mode only)
   if (process.env.OFFLINE_MODE !== 'true' && cloudSupabase) {
+    void logActivity({ eventType: 'login_failed', metadata: { email: cleanEmail, mode: 'cloud' }, req });
     throw unauthorized('Invalid email or password');
   }
 
@@ -232,11 +315,24 @@ export async function login(req: Request, res: Response) {
   const user = (allUsers || []).find((u: any) => u.email?.trim().toLowerCase() === cleanEmail);
 
   if (localErr || !user || !user.password_hash) {
+    void logActivity({
+      tenantId: localTenantConfig?.tenant_id ?? null,
+      eventType: 'login_failed',
+      metadata: { email: cleanEmail, mode: 'local' },
+      req,
+    });
     throw unauthorized('Invalid email or password');
   }
 
   const isMatch = verifyPassword(password, user.password_hash);
   if (!isMatch) {
+    void logActivity({
+      tenantId: user.tenant_id ?? localTenantConfig?.tenant_id ?? null,
+      userId: user.id,
+      eventType: 'login_failed',
+      metadata: { email: cleanEmail, mode: 'local' },
+      req,
+    });
     throw unauthorized('Invalid email or password');
   }
 
@@ -252,6 +348,14 @@ export async function login(req: Request, res: Response) {
     } catch { }
   }
 
+  void logActivity({
+    tenantId: user.tenant_id ?? localTenantConfig?.tenant_id ?? null,
+    userId: user.id,
+    eventType: 'login_success',
+    metadata: { mode: 'local' },
+    req,
+  });
+
   res.json({
     user: {
       id: user.id,
@@ -265,95 +369,712 @@ export async function login(req: Request, res: Response) {
   });
 }
 
+// ─── GET /api/auth/public-config ─────────────────────────────────────────
+
+/** Returns public commercial config (pricing plans, WhatsApp numbers, trial length) & feature flag state. */
+export async function getPublicConfig(_req: Request, res: Response): Promise<void> {
+  const commercial = await getCommercialConfig();
+  res.json({
+    commercial,
+    licenseEnforcementV2: isLicenseEnforcementV2Enabled(),
+    serverTime: new Date().toISOString(),
+  });
+}
+
 // ─── POST /api/auth/signup ────────────────────────────────────────────────
 
-/** Create a new account. Handles both offline and online modes. */
+/**
+ * Self-service registration Step 1:
+ * Validates Egyptian mobile number, rejects disposable email domains,
+ * creates a PENDING unverified Supabase Auth user (cannot log in yet),
+ * stores HMAC-hashed 6-digit OTP in `signup_verifications`, and sends
+ * the verification email via configured SMTP.
+ *
+ * Tenant creation + trial start happen ONLY after OTP verification.
+ */
 export async function signup(req: Request, res: Response): Promise<void> {
-  const { email, password, fullName } = req.body;
-  const isOffline = process.env.OFFLINE_MODE === 'true';
+  const { email, password, fullName, cafeName, phone, deviceId } = req.body;
+  const telemetry = extractRequestTelemetry(req);
+  const resolvedDeviceId = (typeof deviceId === 'string' && deviceId.trim()) || telemetry.deviceId || null;
 
-  if (!email || !password) {
-    throw badRequest('Email and password are required');
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanFullName = String(fullName || '').trim();
+  const cleanCafeName = String(cafeName || '').trim();
+
+  // 1. Validate Egyptian mobile number (required)
+  const phoneCheck = validateAndNormalizeEgyptianPhone(phone);
+  if (!phoneCheck.valid || !phoneCheck.normalized) {
+    res.status(400).json({
+      error: {
+        message: `${phoneCheck.errorAr} / ${phoneCheck.errorEn}`,
+        messageAr: phoneCheck.errorAr,
+        messageEn: phoneCheck.errorEn,
+        code: 'INVALID_PHONE',
+      },
+    });
+    return;
   }
 
-  if (isOffline) {
-    // SECURITY: Block open self-registration once the terminal is activated or has an existing admin
-    const activeConfig = getActiveTenantConfig();
-    const { data: existingAdmins } = await localDb
-      .from('users')
-      .select('id')
-      .eq('role', 'admin')
-      .limit(1);
+  // 2. Reject disposable / temporary email domains
+  if (await isDisposableEmail(cleanEmail)) {
+    res.status(400).json({
+      error: {
+        message: 'يرجى استخدام بريد إلكتروني حقيقي (البريد المؤقت غير مسموح). / Please use a permanent email address (disposable email domains are not allowed).',
+        code: 'DISPOSABLE_EMAIL_NOT_ALLOWED',
+      },
+    });
+    return;
+  }
 
-    if (activeConfig || (existingAdmins && existingAdmins.length > 0)) {
-      res.status(403).json({
+  // 3. Packaged Desktop proxy path (no service-role key on desktop)
+  const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+  if (!cloudSupabase && cloudApiUrl) {
+    const forwardHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (resolvedDeviceId) forwardHeaders['X-Device-Id'] = resolvedDeviceId;
+    if (telemetry.appVersion) forwardHeaders['X-App-Version'] = telemetry.appVersion;
+    if (telemetry.deviceInfo) forwardHeaders['X-Device-Info'] = telemetry.deviceInfo;
+
+    const resp = await fetch(`${cloudApiUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: forwardHeaders,
+      body: JSON.stringify({
+        email: cleanEmail,
+        password,
+        fullName: cleanFullName,
+        cafeName: cleanCafeName,
+        phone: phoneCheck.original,
+        deviceId: resolvedDeviceId ?? undefined,
+      }),
+    });
+    const body: any = await resp.json().catch(() => ({}));
+    res.status(resp.status).json(body);
+    return;
+  }
+
+  if (!cloudSupabase) {
+    res.status(503).json({
+      error: {
+        message: 'التسجيل يتطلب اتصالاً بالإنترنت والسيرفر السحابي. / Registration requires an active cloud connection.',
+        code: 'CLOUD_UNAVAILABLE',
+      },
+    });
+    return;
+  }
+
+  // 4. Opportunistic background cleanup of stale >24h unverified signups
+  void cleanupStaleUnverifiedSignups();
+
+  // 5. Enforce per-IP hourly OTP limit (max 5 codes / IP / hour)
+  if (isIpOtpRateLimited(telemetry.ip)) {
+    res.status(429).json({
+      error: {
+        message: 'تم تجاوز الحد المسموح لرموز التحقق. يرجى المحاولة بعد ساعة. / Too many verification requests. Please try again later.',
+        code: 'OTP_RATE_LIMITED',
+      },
+    });
+    return;
+  }
+
+  const emailNormalized = normalizeEmailForTrial(cleanEmail);
+
+  // 6. Check if a verified account / tenant already owns this exact email
+  const [existingTenantRes, existingUserRes] = await Promise.all([
+    cloudSupabase.from('tenants').select('id').eq('owner_email', cleanEmail).maybeSingle(),
+    cloudSupabase.from('users').select('id, tenant_id').eq('email', cleanEmail).maybeSingle(),
+  ]);
+
+  if (existingTenantRes.data || existingUserRes.data?.tenant_id) {
+    // Generic message so we avoid confirming sensitive account state while remaining helpful
+    res.status(409).json({
+      error: {
+        message: 'تعذر إكمال التسجيل. إذا كان لديك حساب بالفعل، يرجى تسجيل الدخول. / Unable to complete registration. If you already have an account, please sign in.',
+        code: 'SIGNUP_UNAVAILABLE',
+      },
+    });
+    return;
+  }
+
+  // 7. Check existing pending verification for this normalized email
+  const { data: existingPending } = await cloudSupabase
+    .from('signup_verifications')
+    .select('*')
+    .eq('email_normalized', emailNormalized)
+    .is('verified_at', null)
+    .maybeSingle();
+
+  const throttle = evaluateEmailOtpThrottle(existingPending);
+  if (!throttle.allowed) {
+    const code = throttle.reason === 'cooldown' ? 'OTP_COOLDOWN' : 'OTP_RATE_LIMITED';
+    const message =
+      throttle.reason === 'cooldown'
+        ? `يرجى الانتظار ${throttle.retryAfterSeconds} ثانية قبل طلب كود جديد. / Please wait ${throttle.retryAfterSeconds} seconds before requesting a new code.`
+        : 'تم الوصول للحد الأقصى لإرسال أكواد التحقق خلال الساعة. يرجى المحاولة لاحقاً. / Maximum verification codes per hour reached. Please try again later.';
+    res.status(429).json({
+      error: {
+        message,
+        code,
+        retryAfterSeconds: throttle.retryAfterSeconds,
+      },
+    });
+    return;
+  }
+
+  // 8. Create or update PENDING unverified auth user in Supabase Auth (passwords stay in Supabase Auth only)
+  let userId: string;
+  let createdNewAuthUser = false;
+
+  if (existingPending?.user_id) {
+    userId = existingPending.user_id;
+    const { error: updAuthErr } = await cloudSupabase.auth.admin.updateUserById(userId, {
+      password,
+      user_metadata: { full_name: cleanFullName, pending_signup: true },
+    });
+    if (updAuthErr) {
+      res.status(400).json({
         error: {
-          message: 'Self-registration is disabled. Please ask your café administrator to create an employee account.',
-          code: 'SIGNUP_DISABLED',
+          message: 'تعذر تحديث بيانات التسجيل. يرجى المحاولة مرة أخرى. / Unable to complete registration. Please try again.',
+          code: 'SIGNUP_FAILED',
+        },
+      });
+      return;
+    }
+  } else {
+    const { data: authData, error: authErr } = await cloudSupabase.auth.admin.createUser({
+      email: cleanEmail,
+      password,
+      email_confirm: false,
+      user_metadata: { full_name: cleanFullName, pending_signup: true },
+    });
+
+    if (authErr || !authData?.user) {
+      res.status(400).json({
+        error: {
+          message: 'تعذر إكمال التسجيل. إذا كان لديك حساب بالفعل، يرجى تسجيل الدخول. / Unable to complete registration. If you already have an account, please sign in.',
+          code: 'SIGNUP_FAILED',
+        },
+      });
+      return;
+    }
+    userId = authData.user.id;
+    createdNewAuthUser = true;
+  }
+
+  // 9. Generate 6-digit OTP, store ONLY HMAC hash in signup_verifications, and send via SMTP
+  const otpCode = generateOtpCode();
+  const codeHash = hashOtpCode(emailNormalized, otpCode);
+  const nowIso = new Date().toISOString();
+  const expiresAtIso = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
+
+  const { error: upsertErr } = await cloudSupabase
+    .from('signup_verifications')
+    .upsert(
+      {
+        user_id: userId,
+        email: cleanEmail,
+        email_normalized: emailNormalized,
+        full_name: cleanFullName,
+        cafe_name: cleanCafeName,
+        phone: phoneCheck.original,
+        phone_normalized: phoneCheck.normalized,
+        device_fingerprint: resolvedDeviceId,
+        code_hash: codeHash,
+        expires_at: expiresAtIso,
+        attempts: 0,
+        send_count_hour: throttle.nextSendCount,
+        send_window_start: throttle.nextWindowStartIso,
+        last_sent_at: nowIso,
+        verified_at: null,
+        signup_ip: telemetry.ip,
+        app_version: telemetry.appVersion,
+        device_info: telemetry.deviceInfo,
+        updated_at: nowIso,
+      },
+      { onConflict: 'email_normalized' }
+    );
+
+  if (upsertErr) {
+    if (createdNewAuthUser) {
+      await cloudSupabase.auth.admin.deleteUser(userId).catch(() => {});
+    }
+    throw badRequest('Unable to initiate verification. Please try again.');
+  }
+
+  try {
+    await sendSignupOtpEmail({
+      to: cleanEmail,
+      fullName: cleanFullName,
+      cafeName: cleanCafeName,
+      code: otpCode,
+      expiresMinutes: OTP_EXPIRY_MINUTES,
+    });
+    recordIpOtpSend(telemetry.ip);
+  } catch (mailErr: any) {
+    console.error('[signup] SMTP delivery failed:', mailErr?.message || mailErr);
+    if (createdNewAuthUser) {
+      try { await cloudSupabase.from('signup_verifications').delete().eq('user_id', userId); } catch {}
+      try { await cloudSupabase.auth.admin.deleteUser(userId); } catch {}
+    }
+    res.status(503).json({
+      error: {
+        message: 'تعذر إرسال بريد كود التفعيل حالياً. يرجى المحاولة مرة أخرى بعد قليل. / Failed to deliver verification email. Please try again shortly.',
+        code: 'EMAIL_DELIVERY_FAILED',
+      },
+    });
+    return;
+  }
+
+  void logActivity({
+    userId,
+    eventType: 'signup_otp_sent',
+    metadata: { email: cleanEmail, cafe_name: cleanCafeName },
+    req,
+  });
+
+  res.status(202).json({
+    requiresVerification: true,
+    email: cleanEmail,
+    expiresInSeconds: OTP_EXPIRY_MINUTES * 60,
+    resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+    message: 'تم إرسال كود التفعيل المكون من 6 أرقام إلى بريدك الإلكتروني. / A 6-digit verification code has been sent to your email.',
+  });
+}
+
+// ─── POST /api/auth/signup/verify-otp ────────────────────────────────────
+
+/**
+ * Self-service registration Step 2:
+ * Verifies the 6-digit OTP in constant time (10 min expiry, max 5 attempts),
+ * confirms the Supabase Auth user, and runs `complete_verified_signup_atomic`
+ * to atomically create tenant + license + owner admin + trial registry entry.
+ */
+export async function verifySignupOtp(req: Request, res: Response): Promise<void> {
+  const { email, code, password, deviceId } = req.body;
+  const telemetry = extractRequestTelemetry(req);
+  const resolvedDeviceId = (typeof deviceId === 'string' && deviceId.trim()) || telemetry.deviceId || null;
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanCode = String(code || '').trim();
+
+  // Packaged Desktop proxy path
+  const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+  if (!cloudSupabase && cloudApiUrl) {
+    const forwardHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (resolvedDeviceId) forwardHeaders['X-Device-Id'] = resolvedDeviceId;
+    if (telemetry.appVersion) forwardHeaders['X-App-Version'] = telemetry.appVersion;
+    if (telemetry.deviceInfo) forwardHeaders['X-Device-Info'] = telemetry.deviceInfo;
+
+    const resp = await fetch(`${cloudApiUrl}/api/auth/signup/verify-otp`, {
+      method: 'POST',
+      headers: forwardHeaders,
+      body: JSON.stringify({
+        email: cleanEmail,
+        code: cleanCode,
+        deviceId: resolvedDeviceId ?? undefined,
+      }),
+    });
+    const body: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      res.status(resp.status).json(body);
+      return;
+    }
+
+    // Cache verified tenant + user locally in SQLite so Desktop is immediately ready offline
+    if (process.env.OFFLINE_MODE === 'true' && body?.user && body?.tenant) {
+      try {
+        const db = getDb();
+        setActiveTenantConfig({
+          tenant_id: body.tenant.id,
+          tenant_name: body.tenant.name,
+          owner_email: body.user.email,
+          phone: body.tenant.phone ?? null,
+          status: body.license?.status || body.tenant.status || 'trial',
+          plan: body.license?.plan || body.tenant.plan || 'trial',
+          expires_at: body.license?.trial_ends_at || body.license?.plan_ends_at || body.tenant.expires_at || null,
+          trial_started_at: body.license?.trial_started_at ?? null,
+          trial_ends_at: body.license?.trial_ends_at ?? null,
+          plan_ends_at: body.license?.plan_ends_at ?? null,
+          is_grandfathered: false,
+          signed_license_token: body.signedLicenseToken ?? null,
+          license_key_id: body.licenseKeyId ?? null,
+          last_server_time_at: body.serverTime ?? new Date().toISOString(),
+          last_successful_sync_at: body.serverTime ?? new Date().toISOString(),
+          sync_token: body.token ?? null,
+        });
+
+        const localHash = typeof password === 'string' && password.length > 0 ? hashPassword(password) : null;
+        db.run(
+          `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, phone, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            body.user.id,
+            body.user.email,
+            body.user.full_name,
+            body.user.role || 'admin',
+            localHash,
+            body.tenant.phone ?? null,
+            body.tenant.id,
+          ]
+        );
+        saveDatabase();
+
+        const localAccessToken = signToken({
+          id: body.user.id,
+          email: body.user.email,
+          role: body.user.role || 'admin',
+          tenant_id: body.tenant.id,
+        });
+        const localRefreshToken = signRefreshToken({ id: body.user.id });
+        setAuthCookies(res, localAccessToken, localRefreshToken, false);
+
+        res.status(201).json({
+          ...body,
+          token: localAccessToken,
+          refreshToken: localRefreshToken,
+        });
+        return;
+      } catch (cacheErr: any) {
+        console.warn('[signup] Failed to cache verified desktop signup locally:', cacheErr?.message || cacheErr);
+      }
+    }
+
+    res.status(resp.status).json(body);
+    return;
+  }
+
+  if (!cloudSupabase) {
+    res.status(503).json({
+      error: {
+        message: 'Cloud connection not configured.',
+        code: 'CLOUD_UNAVAILABLE',
+      },
+    });
+    return;
+  }
+
+  const emailNormalized = normalizeEmailForTrial(cleanEmail);
+
+  const { data: pending, error: fetchErr } = await cloudSupabase
+    .from('signup_verifications')
+    .select('*')
+    .eq('email_normalized', emailNormalized)
+    .is('verified_at', null)
+    .maybeSingle();
+
+  if (fetchErr || !pending) {
+    res.status(400).json({
+      error: {
+        message: 'كود التفعيل غير صحيح أو منتهي الصلاحية. / Invalid or expired verification code.',
+        code: 'OTP_INVALID',
+      },
+    });
+    return;
+  }
+
+  // Enforce max 5 failed attempts
+  if ((pending.attempts || 0) >= OTP_MAX_ATTEMPTS) {
+    res.status(400).json({
+      error: {
+        message: 'تم تجاوز الحد الأقصى للمحاولات الخاطئة. يرجى طلب كود تفعيل جديد. / Too many incorrect attempts. Please request a new verification code.',
+        code: 'OTP_MAX_ATTEMPTS',
+      },
+    });
+    return;
+  }
+
+  // Enforce 10-minute code expiry
+  const expiresMs = new Date(pending.expires_at).getTime();
+  if (Number.isNaN(expiresMs) || Date.now() > expiresMs) {
+    res.status(400).json({
+      error: {
+        message: 'انتهت صلاحية كود التفعيل. يرجى طلب كود جديد. / Verification code has expired. Please request a new code.',
+        code: 'OTP_EXPIRED',
+      },
+    });
+    return;
+  }
+
+  // Constant-time hash comparison
+  const isCodeValid = verifyOtpCodeHash(emailNormalized, cleanCode, pending.code_hash);
+  if (!isCodeValid) {
+    const nextAttempts = (pending.attempts || 0) + 1;
+    await cloudSupabase
+      .from('signup_verifications')
+      .update({ attempts: nextAttempts, updated_at: new Date().toISOString() })
+      .eq('id', pending.id);
+
+    void logActivity({
+      userId: pending.user_id,
+      eventType: 'signup_otp_failed',
+      metadata: { email: cleanEmail, attempts: nextAttempts },
+      req,
+    });
+
+    if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+      res.status(400).json({
+        error: {
+          message: 'تم تجاوز الحد الأقصى للمحاولات الخاطئة. يرجى طلب كود تفعيل جديد. / Too many incorrect attempts. Please request a new verification code.',
+          code: 'OTP_MAX_ATTEMPTS',
         },
       });
       return;
     }
 
-    // Check if email already exists locally
-    const { data: existingUser } = await supabase
-      .from('users')
-      .select('id')
-      .eq('email', email)
-      .maybeSingle();
-
-    if (existingUser) {
-      throw conflict('An account with this email already exists', 'EMAIL_EXISTS');
-    }
-
-    const userId = crypto.randomUUID();
-    const passwordHash = hashPassword(password);
-    const userRole = 'staff'; // default role
-
-    // Insert user locally in SQLite
-    const { error } = await supabase
-      .from('users')
-      .insert({
-        id: userId,
-        email,
-        full_name: fullName || email.split('@')[0],
-        role: userRole,
-        password_hash: passwordHash,
-      });
-
-    if (error) {
-      throw badRequest(error.message);
-    }
-
-    const accessToken = signToken({ id: userId, email, role: userRole });
-    const refreshToken = signRefreshToken({ id: userId });
-
-    setAuthCookies(res, accessToken, refreshToken);
-
-    res.status(201).json({
-      message: 'Account created successfully.',
-      user: {
-        id: userId,
-        email,
-        full_name: fullName || email.split('@')[0],
-        role: userRole,
-      },
-      token: accessToken,
-      refreshToken,
-    });
-  } else {
-    // Cloud Mode: self-signup is disabled.
-    // All accounts must be created through the admin panel (createEmployee)
-    // or via Super Admin tenant registration (registerTenant).
-    // Allowing open signup would create orphaned accounts with no tenant_id,
-    // which multiple controllers handle inconsistently.
-    res.status(403).json({
+    res.status(400).json({
       error: {
-        message: 'Self-registration is not available. Please contact your café administrator to create an account.',
-        code: 'SIGNUP_DISABLED',
+        message: 'كود التفعيل غير صحيح أو منتهي الصلاحية. / Invalid or expired verification code.',
+        code: 'OTP_INVALID',
+        remainingAttempts: OTP_MAX_ATTEMPTS - nextAttempts,
       },
     });
+    return;
   }
+
+  // Confirm email in Supabase Auth before atomic tenant creation
+  const { error: confirmErr } = await cloudSupabase.auth.admin.updateUserById(pending.user_id, {
+    email_confirm: true,
+    user_metadata: { full_name: pending.full_name, pending_signup: false },
+  });
+
+  if (confirmErr) {
+    console.error('[signup] Failed to confirm user email in Supabase Auth:', confirmErr.message);
+    throw badRequest('Unable to verify account right now. Please try again.');
+  }
+
+  const licensingCfg = await getLicensingConfig();
+  const effectiveDevice = resolvedDeviceId || pending.device_fingerprint || null;
+
+  const { data: rpcResult, error: rpcErr } = await cloudSupabase.rpc('complete_verified_signup_atomic', {
+    p_user_id: pending.user_id,
+    p_email: pending.email,
+    p_email_normalized: pending.email_normalized,
+    p_full_name: pending.full_name,
+    p_cafe_name: pending.cafe_name,
+    p_phone: pending.phone,
+    p_phone_normalized: pending.phone_normalized,
+    p_device_fingerprint: effectiveDevice,
+    p_trial_days: licensingCfg.trial_days,
+    p_block_duplicate_device: licensingCfg.block_duplicate_device_trial,
+    p_block_duplicate_phone: licensingCfg.block_duplicate_phone_trial,
+    p_ip: telemetry.ip || pending.signup_ip || null,
+    p_app_version: telemetry.appVersion || pending.app_version || null,
+    p_device_info: telemetry.deviceInfo || pending.device_info || null,
+  });
+
+  if (rpcErr || !rpcResult?.tenant_id) {
+    console.error('[signup] Atomic tenant creation failed after OTP verify:', rpcErr?.message || rpcResult);
+    // Revert email_confirm back to false so unprovisioned user cannot log in
+    await cloudSupabase.auth.admin
+      .updateUserById(pending.user_id, { email_confirm: false })
+      .catch(() => {});
+    throw badRequest('Account setup failed. Please try verifying again.');
+  }
+
+  const tenantId = rpcResult.tenant_id as string;
+  const licenseStatus = rpcResult.status as string;
+  const trialStartedAt = rpcResult.trial_started_at ?? null;
+  const trialEndsAt = rpcResult.trial_ends_at ?? null;
+  const planEndsAt = rpcResult.plan_ends_at ?? null;
+  const trialBlocked = Boolean(rpcResult.trial_blocked);
+  const nowIso = new Date().toISOString();
+
+  // If running in local hybrid offline mode with cloudSupabase set, mirror locally too
+  if (process.env.OFFLINE_MODE === 'true') {
+    try {
+      const db = getDb();
+      setActiveTenantConfig({
+        tenant_id: tenantId,
+        tenant_name: pending.cafe_name,
+        owner_email: pending.email,
+        phone: pending.phone,
+        status: licenseStatus,
+        plan: 'trial',
+        expires_at: trialEndsAt,
+        trial_started_at: trialStartedAt,
+        trial_ends_at: trialEndsAt,
+        plan_ends_at: planEndsAt,
+        is_grandfathered: false,
+        last_server_time_at: nowIso,
+        last_successful_sync_at: nowIso,
+      });
+      const localHash = typeof password === 'string' && password.length > 0 ? hashPassword(password) : null;
+      db.run(
+        `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, phone, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [pending.user_id, pending.email, pending.full_name, 'admin', localHash, pending.phone, tenantId]
+      );
+      saveDatabase();
+    } catch (e: any) {
+      console.warn('[signup] Failed to mirror verified user into local SQLite:', e?.message || e);
+    }
+  }
+
+  const accessToken = signToken({
+    id: pending.user_id,
+    email: pending.email,
+    role: 'admin',
+    tenant_id: tenantId,
+  });
+  const refreshToken = signRefreshToken({ id: pending.user_id });
+  setAuthCookies(res, accessToken, refreshToken, false);
+
+  res.status(201).json({
+    message: trialBlocked
+      ? 'تم تفعيل حسابك. تم استخدام الفترة التجريبية مسبقاً، يرجى الاشتراك لتفعيل النظام. / Account verified. Free trial was already used; please subscribe to activate.'
+      : 'تم تفعيل حسابك وبدء الفترة التجريبية المجانية بنجاح! / Account verified and free trial started!',
+    user: {
+      id: pending.user_id,
+      email: pending.email,
+      full_name: pending.full_name,
+      role: 'admin',
+      tenant_id: tenantId,
+    },
+    tenant: {
+      id: tenantId,
+      name: pending.cafe_name,
+      owner_email: pending.email,
+      phone: pending.phone,
+      status: licenseStatus,
+      plan: 'trial',
+      expires_at: trialEndsAt,
+    },
+    license: {
+      status: licenseStatus,
+      plan: 'trial',
+      trial_started_at: trialStartedAt,
+      trial_ends_at: trialEndsAt,
+      plan_ends_at: planEndsAt,
+      is_grandfathered: false,
+    },
+    trialBlocked,
+    serverTime: nowIso,
+    token: accessToken,
+    refreshToken,
+  });
+}
+
+// ─── POST /api/auth/signup/resend-otp ────────────────────────────────────
+
+/** Resends a fresh 6-digit OTP code respecting 60s cooldown and 5/hr caps. */
+export async function resendSignupOtp(req: Request, res: Response): Promise<void> {
+  const { email } = req.body;
+  const telemetry = extractRequestTelemetry(req);
+  const cleanEmail = String(email || '').trim().toLowerCase();
+
+  // Packaged Desktop proxy path
+  const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+  if (!cloudSupabase && cloudApiUrl) {
+    const resp = await fetch(`${cloudApiUrl}/api/auth/signup/resend-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: cleanEmail }),
+    });
+    const body: any = await resp.json().catch(() => ({}));
+    res.status(resp.status).json(body);
+    return;
+  }
+
+  if (!cloudSupabase) {
+    res.status(503).json({
+      error: { message: 'Cloud connection not configured.', code: 'CLOUD_UNAVAILABLE' },
+    });
+    return;
+  }
+
+  if (isIpOtpRateLimited(telemetry.ip)) {
+    res.status(429).json({
+      error: {
+        message: 'تم تجاوز الحد المسموح لرموز التحقق. يرجى المحاولة بعد ساعة. / Too many verification requests. Please try again later.',
+        code: 'OTP_RATE_LIMITED',
+      },
+    });
+    return;
+  }
+
+  const emailNormalized = normalizeEmailForTrial(cleanEmail);
+  const { data: pending } = await cloudSupabase
+    .from('signup_verifications')
+    .select('*')
+    .eq('email_normalized', emailNormalized)
+    .is('verified_at', null)
+    .maybeSingle();
+
+  // Generic success response if no pending verification exists (prevents enumeration)
+  if (!pending) {
+    res.json({
+      message: 'إذا كان هناك طلب تسجيل قيد التفعيل، تم إرسال كود جديد إلى بريدك الإلكتروني. / If a pending registration exists, a new verification code has been sent.',
+      resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+    });
+    return;
+  }
+
+  const throttle = evaluateEmailOtpThrottle(pending);
+  if (!throttle.allowed) {
+    const code = throttle.reason === 'cooldown' ? 'OTP_COOLDOWN' : 'OTP_RATE_LIMITED';
+    const message =
+      throttle.reason === 'cooldown'
+        ? `يرجى الانتظار ${throttle.retryAfterSeconds} ثانية قبل إعادة الإرسال. / Please wait ${throttle.retryAfterSeconds} seconds before resending.`
+        : 'تم الوصول للحد الأقصى لإرسال أكواد التحقق خلال الساعة. يرجى المحاولة لاحقاً. / Maximum verification codes per hour reached.';
+    res.status(429).json({
+      error: {
+        message,
+        code,
+        retryAfterSeconds: throttle.retryAfterSeconds,
+      },
+    });
+    return;
+  }
+
+  const otpCode = generateOtpCode();
+  const codeHash = hashOtpCode(emailNormalized, otpCode);
+  const nowIso = new Date().toISOString();
+  const expiresAtIso = new Date(Date.now() + OTP_EXPIRY_MS).toISOString();
+
+  const { error: updErr } = await cloudSupabase
+    .from('signup_verifications')
+    .update({
+      code_hash: codeHash,
+      expires_at: expiresAtIso,
+      attempts: 0,
+      send_count_hour: throttle.nextSendCount,
+      send_window_start: throttle.nextWindowStartIso,
+      last_sent_at: nowIso,
+      updated_at: nowIso,
+    })
+    .eq('id', pending.id);
+
+  if (updErr) {
+    throw badRequest('Unable to resend verification code. Please try again.');
+  }
+
+  try {
+    await sendSignupOtpEmail({
+      to: pending.email,
+      fullName: pending.full_name,
+      cafeName: pending.cafe_name,
+      code: otpCode,
+      expiresMinutes: OTP_EXPIRY_MINUTES,
+    });
+    recordIpOtpSend(telemetry.ip);
+  } catch (mailErr: any) {
+    console.error('[signup] SMTP resend failed:', mailErr?.message || mailErr);
+    res.status(503).json({
+      error: {
+        message: 'تعذر إرسال بريد كود التفعيل حالياً. / Failed to deliver verification email.',
+        code: 'EMAIL_DELIVERY_FAILED',
+      },
+    });
+    return;
+  }
+
+  void logActivity({
+    userId: pending.user_id,
+    eventType: 'signup_otp_sent',
+    metadata: { email: pending.email, resend: true },
+    req,
+  });
+
+  res.json({
+    message: 'تم إرسال كود تفعيل جديد إلى بريدك الإلكتروني. / A new verification code has been sent to your email.',
+    expiresInSeconds: OTP_EXPIRY_MINUTES * 60,
+    resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+  });
 }
 
 // ─── POST /api/auth/logout ────────────────────────────────────────────────
