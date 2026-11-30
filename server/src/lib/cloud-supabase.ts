@@ -20,6 +20,25 @@ export const cloudSupabase: SupabaseClient | null = url && serviceKey
     })
   : null;
 
+/**
+ * Creates a fresh, throw-away Supabase client for end-user auth operations
+ * (signInWithPassword, verifyOtp, refreshSession, updateUser, OAuth).
+ *
+ * IMPORTANT: Never call session-creating auth methods on the shared
+ * `cloudSupabase` service-role client. supabase-js keeps the resulting user
+ * session in memory and then sends the USER's JWT instead of the service-role
+ * key on every subsequent query — which makes RLS apply to the backend and
+ * breaks Super Admin features (tenant listing / registration).
+ */
+export function createCloudAuthClient(): SupabaseClient | null {
+  if (!url) return null;
+  const key = process.env.SUPABASE_ANON_KEY || serviceKey;
+  if (!key) return null;
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+}
+
 if (!cloudSupabase) {
   console.warn(
     '[sync] Supabase cloud credentials not set. Sync engine will run in offline-only mode.'

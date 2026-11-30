@@ -3,7 +3,7 @@ import { supabase, localDb } from '../lib/supabase';
 import { badRequest, unauthorized, conflict } from '../lib/errors';
 import { hashPassword, verifyPassword, signToken, signRefreshToken, verifyRefreshToken, constantTimeEqual } from '../lib/local-auth';
 import crypto from 'crypto';
-import { cloudSupabase } from '../lib/cloud-supabase';
+import { cloudSupabase, createCloudAuthClient } from '../lib/cloud-supabase';
 import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus } from '../lib/database';
 import { isSubscriptionExpired } from '../middleware/license';
 import { invalidateTenantStatusCache } from '../middleware/auth';
@@ -93,7 +93,9 @@ export async function login(req: Request, res: Response) {
   // 1. Try Cloud Supabase authentication if available
   if (cloudSupabase) {
     try {
-      const { data, error } = await cloudSupabase.auth.signInWithPassword({
+      // Use an isolated auth client so the shared service-role client never
+      // inherits a user session (which would make RLS apply to the backend).
+      const { data, error } = await createCloudAuthClient()!.auth.signInWithPassword({
         email: cleanEmail,
         password,
       });
@@ -385,7 +387,7 @@ export async function refresh(req: Request, res: Response) {
     // 2. If local verification fails, try Supabase Cloud refresh if available
     if (cloudSupabase) {
       try {
-        const { data, error } = await cloudSupabase.auth.refreshSession({
+        const { data, error } = await createCloudAuthClient()!.auth.refreshSession({
           refresh_token: refreshToken,
         });
         if (!error && data?.session) {
@@ -527,8 +529,9 @@ export async function resetPassword(req: Request, res: Response) {
   } else {
     if (!cloudSupabase) throw badRequest('Supabase cloud connection not configured');
 
+    const authClient = createCloudAuthClient()!;
     if (token) {
-      const { error: verifyErr } = await cloudSupabase.auth.verifyOtp({
+      const { error: verifyErr } = await authClient.auth.verifyOtp({
         token_hash: token,
         type: 'recovery',
       });
@@ -537,7 +540,7 @@ export async function resetPassword(req: Request, res: Response) {
       }
     }
 
-    const { error } = await cloudSupabase.auth.updateUser({
+    const { error } = await authClient.auth.updateUser({
       password: newPassword,
     });
 
@@ -563,7 +566,7 @@ export async function verifyEmail(req: Request, res: Response) {
   } else {
     if (!cloudSupabase) throw badRequest('Supabase cloud connection not configured');
 
-    const { data, error } = await cloudSupabase.auth.verifyOtp({
+    const { data, error } = await createCloudAuthClient()!.auth.verifyOtp({
       token_hash: token,
       type: 'email',
     });
@@ -601,7 +604,7 @@ export async function googleLogin(req: Request, res: Response) {
     if (!cloudSupabase) throw badRequest('Supabase cloud connection not configured');
 
     const safeOrigin = process.env.CLIENT_ORIGIN || 'https://www.ccms-cafe.online';
-    const { data, error } = await cloudSupabase.auth.signInWithOAuth({
+    const { data, error } = await createCloudAuthClient()!.auth.signInWithOAuth({
       provider: 'google',
       options: {
         redirectTo: `${safeOrigin.replace(/\/+$/, '')}/api/auth/callback/google`,
@@ -741,7 +744,7 @@ export async function activateTenant(req: Request, res: Response) {
   }
 
   // 1. Authenticate with Supabase Cloud
-  const { data: authData, error: authErr } = await cloudSupabase.auth.signInWithPassword({
+  const { data: authData, error: authErr } = await createCloudAuthClient()!.auth.signInWithPassword({
     email,
     password,
   });
@@ -1231,7 +1234,7 @@ export async function cloudActivate(req: Request, res: Response) {
   if (!email || !password) throw badRequest('Email and password are required');
   if (!cloudSupabase) throw badRequest('Cloud Supabase not configured');
 
-  const { data: authData, error: authErr } = await cloudSupabase.auth.signInWithPassword({
+  const { data: authData, error: authErr } = await createCloudAuthClient()!.auth.signInWithPassword({
     email: String(email).trim().toLowerCase(),
     password,
   });
