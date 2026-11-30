@@ -207,10 +207,10 @@ export async function verifyJWT(req: Request, _res: Response, next: NextFunction
     const url = req.originalUrl || req.path || '';
     const skipLicenseCheck = isLicenseEnforcementV2Enabled()
       ? url.startsWith('/api/auth/logout') ||
-        url.startsWith('/api/auth/license') ||
-        url.startsWith('/api/auth/me') ||
-        url.startsWith('/api/auth/cloud-sync/pull') ||
-        url.startsWith('/api/auth/sync')
+      url.startsWith('/api/auth/license') ||
+      url.startsWith('/api/auth/me') ||
+      url.startsWith('/api/auth/cloud-sync/pull') ||
+      url.startsWith('/api/auth/sync')
       : url.startsWith('/api/auth/logout') || url.startsWith('/api/auth/license');
 
     if (!effectiveTenantId) {

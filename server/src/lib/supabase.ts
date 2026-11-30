@@ -13,9 +13,9 @@ const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE
 // Initialize the real Supabase client for cloud mode
 const cloudClient = url && serviceKey
   ? createClient(url, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-      realtime: { transport: WebSocket as any },
-    })
+    auth: { persistSession: false, autoRefreshToken: false },
+    realtime: { transport: WebSocket as any },
+  })
   : null;
 
 /**

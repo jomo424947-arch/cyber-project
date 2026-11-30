@@ -583,25 +583,22 @@ export default function SuperAdminPage() {
         <div className="flex items-center gap-2">
           <button
             onClick={() => setActiveTab('users')}
-            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${
-              activeTab === 'users' ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-            }`}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${activeTab === 'users' ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
           >
             المستخدمون والكافيهات ({overview?.total_tenants ?? tenants.length})
           </button>
           <button
             onClick={() => setActiveTab('add')}
-            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${
-              activeTab === 'add' ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-            }`}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${activeTab === 'add' ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
           >
             + تسجيل كافيه يدوياً
           </button>
           <button
             onClick={() => setActiveTab('settings')}
-            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${
-              activeTab === 'settings' ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-            }`}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${activeTab === 'settings' ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
           >
             الأسعار والواتساب والإعدادات
           </button>
@@ -624,11 +621,10 @@ export default function SuperAdminPage() {
       {/* Toast */}
       {toastMsg && (
         <div
-          className={`fixed bottom-6 left-6 z-50 px-5 py-3 rounded-xl shadow-xl border text-sm font-semibold ${
-            toastMsg.type === 'ok'
+          className={`fixed bottom-6 left-6 z-50 px-5 py-3 rounded-xl shadow-xl border text-sm font-semibold ${toastMsg.type === 'ok'
               ? 'bg-emerald-950/95 border-emerald-500/40 text-emerald-200'
               : 'bg-rose-950/95 border-rose-500/40 text-rose-200'
-          }`}
+            }`}
         >
           {toastMsg.text}
         </div>
@@ -1405,9 +1401,8 @@ export default function SuperAdminPage() {
                             setExtDays(d);
                             setExtEndsAt('');
                           }}
-                          className={`flex-1 py-1.5 rounded-lg text-xs font-semibold ${
-                            extDays === d && !extEndsAt ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300'
-                          }`}
+                          className={`flex-1 py-1.5 rounded-lg text-xs font-semibold ${extDays === d && !extEndsAt ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300'
+                            }`}
                         >
                           +{d} يوم
                         </button>
@@ -1456,11 +1451,10 @@ export default function SuperAdminPage() {
                       type="button"
                       disabled={actionBusy}
                       onClick={handleToggleBlock}
-                      className={`w-full py-2 rounded-lg font-bold text-xs ${
-                        detail.license.effective_status === 'blocked'
+                      className={`w-full py-2 rounded-lg font-bold text-xs ${detail.license.effective_status === 'blocked'
                           ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                           : 'bg-rose-500 hover:bg-rose-400 text-white'
-                      }`}
+                        }`}
                     >
                       {detail.license.effective_status === 'blocked' ? 'فك الحظر واستعادة الحساب' : 'حظر الحساب فوراً'}
                     </button>

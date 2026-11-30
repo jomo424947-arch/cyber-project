@@ -502,10 +502,10 @@ export async function getMyLicense(req: Request, res: Response): Promise<void> {
 
   const { data: tenantInfo } = cloudSupabase
     ? await cloudSupabase
-        .from('tenants')
-        .select('name, owner_email, phone')
-        .eq('id', tenantId)
-        .maybeSingle()
+      .from('tenants')
+      .select('name, owner_email, phone')
+      .eq('id', tenantId)
+      .maybeSingle()
     : { data: null };
 
   res.json({
@@ -739,7 +739,7 @@ export async function signup(req: Request, res: Response): Promise<void> {
 
   if (upsertErr) {
     if (createdNewAuthUser) {
-      await cloudSupabase.auth.admin.deleteUser(userId).catch(() => {});
+      await cloudSupabase.auth.admin.deleteUser(userId).catch(() => { });
     }
     throw badRequest('Unable to initiate verification. Please try again.');
   }
@@ -756,8 +756,8 @@ export async function signup(req: Request, res: Response): Promise<void> {
   } catch (mailErr: any) {
     console.error('[signup] SMTP delivery failed:', mailErr?.message || mailErr);
     if (createdNewAuthUser) {
-      try { await cloudSupabase.from('signup_verifications').delete().eq('user_id', userId); } catch {}
-      try { await cloudSupabase.auth.admin.deleteUser(userId); } catch {}
+      try { await cloudSupabase.from('signup_verifications').delete().eq('user_id', userId); } catch { }
+      try { await cloudSupabase.auth.admin.deleteUser(userId); } catch { }
     }
     res.status(503).json({
       error: {
@@ -1008,7 +1008,7 @@ export async function verifySignupOtp(req: Request, res: Response): Promise<void
     // Revert email_confirm back to false so unprovisioned user cannot log in
     await cloudSupabase.auth.admin
       .updateUserById(pending.user_id, { email_confirm: false })
-      .catch(() => {});
+      .catch(() => { });
     throw badRequest('Account setup failed. Please try verifying again.');
   }
 

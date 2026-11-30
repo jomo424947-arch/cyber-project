@@ -9,9 +9,9 @@ const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
 export const cloudSupabase: SupabaseClient | null = url && serviceKey
   ? createClient(url, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-      realtime: { transport: WebSocket as any },
-    })
+    auth: { persistSession: false, autoRefreshToken: false },
+    realtime: { transport: WebSocket as any },
+  })
   : null;
 
 /**

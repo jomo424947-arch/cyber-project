@@ -203,7 +203,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const refreshLicenseNow = useCallback(async () => {
     try {
       if (dataService.syncCloud) {
-        await dataService.syncCloud().catch(() => {});
+        await dataService.syncCloud().catch(() => { });
       }
     } catch { }
     await refreshActivationStatus();
