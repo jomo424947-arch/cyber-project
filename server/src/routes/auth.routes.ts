@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import asyncHandler from 'express-async-handler';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import {
   login,
   signup,
@@ -53,7 +53,7 @@ const authLimiter = rateLimit({
   max: () => (isLicenseEnforcementV2Enabled() ? 25 : 10),
   skipSuccessfulRequests: true, // Only count failed attempts
   keyGenerator: (req) => {
-    const ip = req.ip || 'unknown';
+    const ip = ipKeyGenerator(req.ip || 'unknown');
     if (!isLicenseEnforcementV2Enabled()) return ip;
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     return email ? `${ip}:${email}` : ip;
@@ -76,8 +76,9 @@ const otpActionLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
   max: 25,
   keyGenerator: (req) => {
+    const ip = ipKeyGenerator(req.ip || 'unknown');
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    return `${req.ip || 'unknown'}:${email}`;
+    return `${ip}:${email}`;
   },
   message: {
     error: {

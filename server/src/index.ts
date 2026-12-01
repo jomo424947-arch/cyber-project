@@ -11,7 +11,7 @@ import morgan from 'morgan';
 import fs from 'fs';
 
 import cookieParser from 'cookie-parser';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
 import authRoutes from './routes/auth.routes';
 import deviceRoutes from './routes/devices.routes';
@@ -73,7 +73,7 @@ const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: () => (isLicenseEnforcementV2Enabled() ? 3000 : 2000),
   keyGenerator: (req) => {
-    const ip = req.ip || 'unknown';
+    const ip = ipKeyGenerator(req.ip || 'unknown');
     if (!isLicenseEnforcementV2Enabled()) return ip;
     try {
       const token =
@@ -103,7 +103,7 @@ const authLimiter = rateLimit({
   max: () => (isLicenseEnforcementV2Enabled() ? 40 : 30),
   skipSuccessfulRequests: isLicenseEnforcementV2Enabled(),
   keyGenerator: (req) => {
-    const ip = req.ip || 'unknown';
+    const ip = ipKeyGenerator(req.ip || 'unknown');
     if (!isLicenseEnforcementV2Enabled()) return ip;
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     return email ? `${ip}:e:${email}` : ip;
