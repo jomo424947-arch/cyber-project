@@ -7,6 +7,7 @@ import { cloudSupabase, createCloudAuthClient } from '../lib/cloud-supabase';
 import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus } from '../lib/database';
 import { isSubscriptionExpired } from '../middleware/license';
 import { invalidateTenantStatusCache } from '../middleware/auth';
+import { emitTenantEvent } from '../lib/realtime';
 import '../lib/types';
 
 // ─── Cookie helpers ────────────────────────────────────────────────────────
@@ -293,7 +294,8 @@ export async function login(req: Request, res: Response) {
       };
       // Pull initial tenant data cleanly before returning so first screen load has live devices/sessions/products
       try {
-        const { runSync } = require('../lib/sync-engine');
+        const { runSync, ensureCloudSseBridge } = require('../lib/sync-engine');
+        ensureCloudSseBridge();
         await Promise.race([
           runSync(),
           new Promise((resolve) => setTimeout(resolve, 6000)),
@@ -350,7 +352,8 @@ export async function login(req: Request, res: Response) {
             sync_token: proxyRes.syncToken,
           }, db);
           try {
-            const { runSync } = require('../lib/sync-engine');
+            const { runSync, ensureCloudSseBridge } = require('../lib/sync-engine');
+            ensureCloudSseBridge();
             runSync().catch((err: any) => console.warn('[auth] Post-bootstrap sync failed:', err?.message || err));
           } catch { }
         }
@@ -866,6 +869,10 @@ export async function activateTenant(req: Request, res: Response) {
     }
 
     saveDatabase();
+    try {
+      const { ensureCloudSseBridge } = require('../lib/sync-engine');
+      ensureCloudSseBridge();
+    } catch { }
     res.json({
       success: true,
       message: 'Application activated successfully',
@@ -1452,6 +1459,8 @@ export async function cloudSyncPush(req: Request, res: Response) {
   if (!Array.isArray(items)) throw badRequest('items array required');
 
   const results: Array<{ queueId: number; success: boolean; error?: string }> = [];
+  let touchedSessions = false;
+  let touchedKitchen = false;
 
   for (const item of items.slice(0, 100)) {
     const { queueId, table_name, record_id, operation, record } = item;
@@ -1483,9 +1492,22 @@ export async function cloudSyncPush(req: Request, res: Response) {
       } else {
         results.push({ queueId, success: true });
       }
+
+      if (table_name === 'sessions' || table_name === 'devices') touchedSessions = true;
+      if (table_name === 'kitchen_orders' || table_name === 'kitchen_order_items' || table_name === 'session_orders') {
+        touchedKitchen = true;
+      }
     } catch (err: any) {
       results.push({ queueId, success: false, error: err?.message || 'Sync item failed' });
     }
+  }
+
+  // Immediately wake up web/mobile Waiter & Kitchen SSE listeners when a Desktop terminal pushes changes
+  if (touchedSessions) {
+    emitTenantEvent(tenantId, 'session.updated', { source: 'desktop_sync' });
+  }
+  if (touchedKitchen) {
+    emitTenantEvent(tenantId, 'order.status_changed', { source: 'desktop_sync' });
   }
 
   res.json({ success: true, results });
@@ -1498,8 +1520,108 @@ export async function cloudSyncPull(req: Request, res: Response) {
   const userRole = req.user?.role;
   if (!tenantId) throw unauthorized('Missing tenant scope');
   const isStaffOrAdmin = userRole === 'admin' || userRole === 'staff';
+  const scope = String(req.query.scope || '').trim().toLowerCase();
 
   const pickOrNull = (set: Set<string>, id: string | null | undefined) => (id && set.has(id) ? id : null);
+
+  // Ultra-lightweight event-driven sync slice (~5-15 KB) triggered by Cloud SSE events or pre-checkout guard
+  if (scope === 'kitchen') {
+    const [usersRes, devicesRes, customersRes, categoriesRes, productsRes, activeSessionsRes, recentSessionsRes, kitchenOrdersRes] =
+      await Promise.all([
+        cloudSupabase.from('users').select('id').eq('tenant_id', tenantId),
+        cloudSupabase.from('devices').select('id').eq('tenant_id', tenantId),
+        cloudSupabase.from('customers').select('id').eq('tenant_id', tenantId),
+        cloudSupabase.from('product_categories').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('products').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).eq('status', 'active'),
+        cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false }).limit(50),
+        cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }).limit(60),
+      ]);
+
+    const userIds = new Set<string>((usersRes.data || []).map((u: any) => u.id));
+    const deviceIds = new Set<string>((devicesRes.data || []).map((d: any) => d.id));
+    const customerIds = new Set<string>((customersRes.data || []).map((c: any) => c.id));
+    const categories = categoriesRes.data || [];
+    const categoryIds = new Set<string>(categories.map((c: any) => c.id));
+    const products = (productsRes.data || []).map((p: any) => ({ ...p, category_id: pickOrNull(categoryIds, p.category_id) }));
+    const productIds = new Set<string>(products.map((p: any) => p.id));
+
+    const sessionMap = new Map<string, any>();
+    for (const s of [...(recentSessionsRes.data || []), ...(activeSessionsRes.data || [])]) {
+      sessionMap.set(s.id, s);
+    }
+    const rawKitchenOrders = kitchenOrdersRes.data || [];
+    const missingKoSessionIds = Array.from(
+      new Set<string>(
+        rawKitchenOrders
+          .map((ko: any) => ko.session_id)
+          .filter((sid: any): sid is string => Boolean(sid) && !sessionMap.has(sid))
+      )
+    );
+    if (missingKoSessionIds.length > 0) {
+      const extraRes = await cloudSupabase
+        .from('sessions')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .in('id', missingKoSessionIds.slice(0, 60));
+      for (const s of extraRes.data || []) sessionMap.set(s.id, s);
+    }
+
+    const sessions = Array.from(sessionMap.values())
+      .filter((s: any) => s.device_id && deviceIds.has(s.device_id))
+      .map((s: any) => ({
+        ...s,
+        customer_id: pickOrNull(customerIds, s.customer_id),
+        created_by: pickOrNull(userIds, s.created_by),
+      }));
+    const sessionIds = new Set<string>(sessions.map((s: any) => s.id));
+
+    const kitchen_orders = rawKitchenOrders
+      .filter((ko: any) => ko.session_id && sessionIds.has(ko.session_id))
+      .map((ko: any) => ({
+        ...ko,
+        created_by: pickOrNull(userIds, ko.created_by),
+        preparing_by: pickOrNull(userIds, ko.preparing_by),
+        ready_by: pickOrNull(userIds, ko.ready_by),
+        delivered_by: pickOrNull(userIds, ko.delivered_by),
+        cancelled_by: pickOrNull(userIds, ko.cancelled_by),
+      }));
+    const kitchenOrderIds = Array.from(new Set<string>(kitchen_orders.map((ko: any) => ko.id)));
+    const kitchenOrderIdSet = new Set<string>(kitchenOrderIds);
+
+    const sessionIdList = Array.from(sessionIds);
+    const [kitchenItemsRes, sessionOrdersRes] = await Promise.all([
+      kitchenOrderIds.length > 0
+        ? cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId).in('order_id', kitchenOrderIds)
+        : Promise.resolve({ data: [] }),
+      sessionIdList.length > 0
+        ? cloudSupabase.from('session_orders').select('*').in('session_id', sessionIdList)
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    const kitchen_order_items = (kitchenItemsRes.data || [])
+      .filter((ki: any) => ki.order_id && kitchenOrderIdSet.has(ki.order_id) && ki.product_id && productIds.has(ki.product_id))
+      .map((ki: any) => ({ ...ki, category_id: pickOrNull(categoryIds, ki.category_id) }));
+    const kitchenItemIds = new Set<string>(kitchen_order_items.map((ki: any) => ki.id));
+
+    const session_orders = (sessionOrdersRes.data || [])
+      .filter((so: any) => so.session_id && sessionIds.has(so.session_id) && so.product_id && productIds.has(so.product_id))
+      .map((so: any) => ({ ...so, kitchen_order_item_id: pickOrNull(kitchenItemIds, so.kitchen_order_item_id) }));
+
+    res.json({
+      success: true,
+      scope: 'kitchen',
+      data: {
+        product_categories: categories,
+        products,
+        sessions,
+        kitchen_orders,
+        kitchen_order_items,
+        session_orders,
+      },
+    });
+    return;
+  }
 
   if (!isStaffOrAdmin) {
     // Waiter & Kitchen terminals pull operational tables including recent ended sessions

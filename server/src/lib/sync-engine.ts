@@ -1,9 +1,18 @@
 import { cloudSupabase } from './cloud-supabase';
 import { getDb, saveDatabase, getActiveTenantId, getActiveTenantConfig, updateActiveTenantStatus } from './database';
+import { emitTenantEvent } from './realtime';
 
 let _syncInterval: ReturnType<typeof setInterval> | null = null;
 let _isSyncing = false;
 let _immediateSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let _cloudSseController: AbortController | null = null;
+let _cloudSseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let _cloudSseConnected = false;
+let _cloudSseActive = false;
+let _cloudSseToken = '';
+let _lightPullTimer: ReturnType<typeof setTimeout> | null = null;
+let _isLightPulling = false;
+let _lastFullSyncAt = 0;
 
 /**
  * Fetches all rows from a Supabase query using .range() pagination so tables
@@ -1481,11 +1490,205 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
     if (pullJson?.data && typeof pullJson.data === 'object') {
       applyCloudSnapshotToSqlite(db, tenantId, pullJson.data);
     }
+    _lastFullSyncAt = Date.now();
     console.log(`[sync] Proxy sync cycle completed for tenant: ${tenantId}.`);
   } else {
     console.warn(`[sync] Proxy pull failed with HTTP ${pullResp.status} from ${cloudApiUrl}`);
   }
   saveDatabase();
+}
+
+/**
+ * Ultra-lightweight event-driven sync pull (?scope=kitchen, ~5-15 KB) for packaged Desktop clients.
+ * Fetches only active/recent sessions, kitchen_orders, kitchen_order_items, session_orders, and products stock.
+ * Safe to call right before checkout (endSession / getSessionSummary) or on Cloud SSE events — never throws.
+ */
+export async function syncKitchenScopeNow(timeoutMs = 2500): Promise<boolean> {
+  const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  if (cloudSupabase || isTestEnv) return false;
+  const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+  if (!cloudApiUrl) return false;
+  if (_isLightPulling) return false;
+
+  let db: ReturnType<typeof getDb>;
+  try {
+    db = getDb();
+  } catch {
+    return false;
+  }
+  const cfg = getActiveTenantConfig(db);
+  if (!cfg?.tenant_id || !cfg?.sync_token) return false;
+
+  _isLightPulling = true;
+  try {
+    const resp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/pull?scope=kitchen`, {
+      headers: { Authorization: `Bearer ${cfg.sync_token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) {
+      return false;
+    }
+    const json: any = await resp.json();
+    if (json?.data && typeof json.data === 'object') {
+      applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data);
+      saveDatabase();
+      // Wake up local Electron UI listeners immediately
+      emitTenantEvent(cfg.tenant_id, 'order.status_changed', { source: 'cloud_sse' });
+      emitTenantEvent(cfg.tenant_id, 'session.updated', { source: 'cloud_sse' });
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    _isLightPulling = false;
+  }
+}
+
+function scheduleLightKitchenPull(reason: string): void {
+  if (_lightPullTimer) clearTimeout(_lightPullTimer);
+  _lightPullTimer = setTimeout(() => {
+    _lightPullTimer = null;
+    syncKitchenScopeNow(10000)
+      .then((ok) => {
+        if (ok) console.log(`[sync] Light kitchen pull synced after cloud SSE event (${reason}).`);
+      })
+      .catch(() => {});
+  }, 1500);
+}
+
+/**
+ * Maintains a single lightweight persistent SSE connection from packaged Desktop to Cloud
+ * (/api/kitchen-orders/events) so Waiter/Kitchen orders sync in ~1.5s instead of waiting 60s.
+ * Automatically reconnects with exponential backoff when offline and uses zero DB queries while idle.
+ */
+export function ensureCloudSseBridge(): void {
+  const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  if (cloudSupabase || isTestEnv) return;
+  const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+  if (!cloudApiUrl) return;
+
+  let cfg: ReturnType<typeof getActiveTenantConfig> = null;
+  try {
+    cfg = getActiveTenantConfig(getDb());
+  } catch {
+    return;
+  }
+  if (!cfg?.tenant_id || !cfg?.sync_token) return;
+
+  // Already running for the same token
+  if (_cloudSseActive && _cloudSseToken === cfg.sync_token) return;
+
+  // Restart with updated token if changed
+  stopCloudSseBridge();
+  _cloudSseActive = true;
+  _cloudSseToken = cfg.sync_token;
+  let backoffMs = 3000;
+
+  const connect = async () => {
+    if (!_cloudSseActive) return;
+    let currentCfg: ReturnType<typeof getActiveTenantConfig> = null;
+    try {
+      currentCfg = getActiveTenantConfig(getDb());
+    } catch {
+      return;
+    }
+    if (!currentCfg?.sync_token) {
+      _cloudSseActive = false;
+      _cloudSseConnected = false;
+      return;
+    }
+
+    const controller = new AbortController();
+    _cloudSseController = controller;
+    try {
+      const resp = await fetch(`${cloudApiUrl}/api/kitchen-orders/events`, {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${currentCfg.sync_token}`,
+        },
+        signal: controller.signal,
+      });
+
+      if (!resp.ok || !resp.body) {
+        throw new Error(`Cloud SSE HTTP ${resp.status}`);
+      }
+
+      _cloudSseConnected = true;
+      backoffMs = 3000;
+      console.log(`[sync] Cloud SSE bridge connected → ${cloudApiUrl}`);
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (_cloudSseActive) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() ?? '';
+
+        for (const frame of frames) {
+          if (!frame.trim() || frame.trim().startsWith(':')) continue;
+          let eventType = 'message';
+          const dataLines: string[] = [];
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('event:')) eventType = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+          if (eventType === 'connected' || dataLines.length === 0) continue;
+          try {
+            const parsed = JSON.parse(dataLines.join('\n'));
+            // Avoid echoing back our own desktop push
+            if (parsed?.payload?.source === 'desktop_sync') continue;
+            scheduleLightKitchenPull(parsed?.type || eventType);
+          } catch {
+            scheduleLightKitchenPull(eventType);
+          }
+        }
+      }
+    } catch (err: any) {
+      if (!_cloudSseActive || controller.signal.aborted) return;
+      _cloudSseConnected = false;
+      // Back off quietly when offline
+      if (backoffMs <= 6000) {
+        console.warn(`[sync] Cloud SSE bridge disconnected (${err?.message || 'network'}), retrying in ${Math.round(backoffMs / 1000)}s...`);
+      }
+    } finally {
+      _cloudSseConnected = false;
+      if (_cloudSseController === controller) _cloudSseController = null;
+    }
+
+    if (_cloudSseActive) {
+      _cloudSseReconnectTimer = setTimeout(() => {
+        _cloudSseReconnectTimer = null;
+        void connect();
+      }, backoffMs);
+      backoffMs = Math.min(backoffMs * 2, 30000);
+    }
+  };
+
+  void connect();
+}
+
+function stopCloudSseBridge(): void {
+  _cloudSseActive = false;
+  _cloudSseConnected = false;
+  _cloudSseToken = '';
+  if (_cloudSseController) {
+    _cloudSseController.abort();
+    _cloudSseController = null;
+  }
+  if (_cloudSseReconnectTimer) {
+    clearTimeout(_cloudSseReconnectTimer);
+    _cloudSseReconnectTimer = null;
+  }
+  if (_lightPullTimer) {
+    clearTimeout(_lightPullTimer);
+    _lightPullTimer = null;
+  }
 }
 
 /** Processes outstanding items in the SQLite sync queue. */
@@ -1821,9 +2024,20 @@ export function startSyncEngine(intervalMs = 60000): void {
   // Run immediately on start, then periodically
   setTimeout(() => {
     runSync().catch(err => console.error('[sync] Startup sync failed:', err));
+    ensureCloudSseBridge();
   }, 1000);
 
   _syncInterval = setInterval(() => {
+    ensureCloudSseBridge();
+    // When Cloud SSE bridge is connected & there are no queued local writes,
+    // relax heavy 20-table full sync to every 3 minutes (reduces idle server load by ~66%)
+    if (!cloudSupabase && _cloudSseConnected && Date.now() - _lastFullSyncAt < 180000) {
+      try {
+        const qRes = getDb().exec('SELECT COUNT(*) FROM sync_queue WHERE synced = 0');
+        const pendingCount = Number(qRes[0]?.values[0]?.[0] || 0);
+        if (pendingCount === 0) return;
+      } catch { }
+    }
     runSync().catch(err => console.error('[sync] Sync worker failed:', err));
   }, intervalMs);
 
@@ -1832,6 +2046,7 @@ export function startSyncEngine(intervalMs = 60000): void {
 
 /** Stop the background sync worker. */
 export function stopSyncEngine(): void {
+  stopCloudSseBridge();
   if (_syncInterval) {
     clearInterval(_syncInterval);
     _syncInterval = null;
