@@ -12,6 +12,8 @@ const SENSITIVE_KEYS = new Set([
   'synctoken',
   'access_token',
   'refresh_token',
+  'code',
+  'otp',
 ]);
 
 /** Recursively redacts sensitive fields before logging validation errors. */

@@ -11,6 +11,7 @@ import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
 import { assertPeriodNotClosed } from './monthly-closings.controller';
 import { emitTenantEvent } from '../lib/realtime';
 import { resolveDeviceLocation } from './kitchen-orders.controller';
+import { recordFirstMilestone } from '../lib/activity-log';
 
 
 /**
@@ -277,6 +278,13 @@ export async function startSession(req: Request, res: Response) {
     session_id: session.id,
     device_id,
   });
+  void recordFirstMilestone(
+    req.user!.tenant_id,
+    req.user!.id,
+    'first_session_created',
+    { session_id: session.id, device_id },
+    req
+  );
   triggerImmediateSync();
 }
 
@@ -1171,6 +1179,15 @@ export async function endSession(req: Request, res: Response) {
     session_id: id,
     device_id: session.device_id,
   });
+  if (invoice?.id) {
+    void recordFirstMilestone(
+      req.user!.tenant_id,
+      req.user!.id,
+      'first_invoice_created',
+      { invoice_id: invoice.id, session_id: id, amount: finalTotalCost },
+      req
+    );
+  }
   triggerImmediateSync();
 }
 

@@ -1,3229 +1,2928 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import ccmsLogo from '../assets/ccms-logo.png';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 
-export type PlanType = 'monthly_mobile' | 'monthly_full' | 'quarterly_full' | 'yearly_full' | 'trial';
-export type StatusType = 'active' | 'trial' | 'suspended';
+export type PlanType = 'monthly' | 'quarterly' | 'yearly' | 'permanent' | 'trial';
+export type StatusType = 'active' | 'trial' | 'expired' | 'blocked';
 
-export interface SubscriptionPlan {
-  id: PlanType;
-  name: string;
-  subtitle: string;
+interface CommercialPlan {
+  id: string;
+  name_ar: string;
+  name_en: string;
   price: number;
-  currency: string;
-  periodText: string;
-  durationDays: number;
-  badgeColor: string;
-  icon: string;
-  isMobileOnly?: boolean;
-  isPopular?: boolean;
-  isBestValue?: boolean;
-  description: string;
-  features: string[];
+  duration_days: number | null;
+  is_popular?: boolean;
+  is_best_value?: boolean;
+  is_permanent?: boolean;
 }
 
-export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
-  {
-    id: 'monthly_mobile',
-    name: 'باقة الموبايل الشهرية',
-    subtitle: 'تطبيق وإدارة الموبايل فقط',
-    price: 199,
-    currency: 'ج.م',
-    periodText: 'شهرياً',
-    durationDays: 30,
-    isMobileOnly: true,
-    badgeColor: 'indigo',
-    icon: 'smartphone',
-    description: 'متابعة الصالة والإيرادات والجلسات الحية عن بُعد عبر تطبيق الموبايل المخصص.',
-    features: [
-      'تطبيق الموبايل للمالك',
-      'متابعة الإيرادات والشيفتات الحية',
-      'مراقبة حالة الأجهزة والجلسات',
-      'لوحة إشعارات وتنبيهات فورية',
-    ],
-  },
-  {
-    id: 'monthly_full',
-    name: 'الباقة الشهرية الشاملة',
-    subtitle: 'شامل كافة مميزات النظام',
-    price: 299,
-    currency: 'ج.م',
-    periodText: 'شهرياً',
-    durationDays: 30,
-    isPopular: true,
-    badgeColor: 'cyan',
-    icon: 'desktop_windows',
-    description: 'تحكم كامل وشامل لكافة الأجهزة، الغرف، المبيعات والكافتيريا والمزامنة السحابية.',
-    features: [
-      'تطبيق الديسكتوب + الموبايل معاً',
-      'إدارة أجهزة الـ PC والبلايستيشن والغرف',
-      'نظام الكاشير والمخزن وحسابات الكافتيريا',
-      'مزامنة سحابية غير محدودة للبيانات',
-    ],
-  },
-  {
-    id: 'quarterly_full',
-    name: 'باقة 3 شهور (الربع سنوية)',
-    subtitle: 'توفير 100 ج.م مع ترخيص كامل',
-    price: 799,
-    currency: 'ج.م',
-    periodText: 'لكل 3 شهور',
-    durationDays: 90,
-    badgeColor: 'emerald',
-    icon: 'verified_user',
-    description: 'استقرار تشغيلي لمدة 3 أشهر متواصلة مع دعم فني مستمر وأولوية في التحديثات.',
-    features: [
-      'كافة مميزات الباقة الشاملة',
-      'توفير 100 ج.م مقارنة بالتجديد الشهري',
-      'أولوية في الدعم الفني السريع',
-      'نسخ احتياطي سحابي تلقائي دوري',
-    ],
-  },
-  {
-    id: 'yearly_full',
-    name: 'الباقة السنوية (VIP الأكثر توفيراً)',
-    subtitle: 'أعلى قيمة وأقصى توفير (1999 ج.م)',
-    price: 1999,
-    currency: 'ج.م',
-    periodText: 'سنوياً',
-    durationDays: 365,
-    isBestValue: true,
-    badgeColor: 'amber',
-    icon: 'workspace_premium',
-    description: 'أفضل استثمار لصالتك لمدة عام كامل بدون قلق التجديد الشهري وبخصم هائل.',
-    features: [
-      'كافة المميزات مفتوحة بلا حدود',
-      'توفير أكثر من 1600 ج.م سنوياً',
-      'دعم فني VIP مخصص على مدار 24 ساعة',
-      'تحديثات وميزات جديدة مجانية طوال العام',
-    ],
-  },
-  {
-    id: 'trial',
-    name: 'فترة تجريبية (Trial)',
-    subtitle: 'تقييم مجاني لمدة يومين',
-    price: 0,
-    currency: 'ج.م',
-    periodText: 'لمدة يومين',
-    durationDays: 2, // 2 days
-    badgeColor: 'gray',
-    icon: 'timer',
-    description: 'فترة تقييم مؤقتة وشاملة للمميزات لاختبار وتجربة النظام بالكامل على أجهزة الصالة.',
-    features: [
-      'تجربة كامل المميزات لمدة يومين',
-      'تفعيل فوري بكود التنشيط السحابي',
-      'إمكانية الترقية لأي باقة بسهولة دون فقدان البيانات',
-    ],
-  },
-];
+interface WhatsAppContact {
+  label: string;
+  label_en: string;
+  phone: string;
+  wa: string;
+}
 
-export interface Tenant {
+interface OverviewStats {
+  total_tenants: number;
+  signups_today: number;
+  signups_7d: number;
+  signups_30d: number;
+  active_trials: number;
+  expired_trials: number;
+  paying_customers: number;
+  grandfathered_active: number;
+  blocked_accounts: number;
+  conversion_rate: number;
+  pending_unverified_signups: number;
+}
+
+interface SuperAdminTenantRow {
   id: string;
   name: string;
   owner_email: string;
-  status: StatusType;
-  plan?: PlanType;
-  expires_at?: string;
+  owner_full_name: string;
+  phone: string | null;
+  phone_normalized: string | null;
+  whatsapp_url: string | null;
+  signup_source: string;
   created_at: string;
+  status: StatusType;
+  plan: string;
+  trial_started_at: string | null;
+  trial_ends_at: string | null;
+  plan_started_at: string | null;
+  plan_ends_at: string | null;
+  expires_at: string | null;
+  days_remaining: number | null;
+  is_grandfathered: boolean;
+  blocked_reason: string | null;
+  last_login_at: string | null;
+  last_seen_at: string | null;
+  last_sync_at: string | null;
+  last_app_version: string | null;
+  first_session_at: string | null;
+  first_invoice_at: string | null;
+  has_duplicate_signal: boolean;
+}
+
+interface TenantDetailPayload {
+  tenant: any;
+  license: any;
+  users: any[];
+  usage: {
+    devices: number;
+    sessions: number;
+    invoices: number;
+    shifts: number;
+    employees: number;
+    products: number;
+  };
+  license_history: any[];
+  notes: any[];
+  activity_logs: any[];
+}
+
+const FALLBACK_PLANS: CommercialPlan[] = [
+  { id: 'monthly', name_ar: 'الباقة الشهرية', name_en: 'Monthly Plan', price: 299, duration_days: 30, is_popular: true },
+  { id: 'quarterly', name_ar: 'باقة 3 شهور', name_en: '3 Months Plan', price: 799, duration_days: 90 },
+  { id: 'yearly', name_ar: 'الباقة السنوية', name_en: 'Yearly Plan', price: 2299, duration_days: 365, is_best_value: true },
+  { id: 'permanent', name_ar: 'ترخيص دائم', name_en: 'Permanent License', price: 4500, duration_days: null, is_permanent: true },
+];
+
+const EVENT_LABELS: Record<string, { ar: string; color: string }> = {
+  signup: { ar: 'تسجيل حساب جديد', color: '#38bdf8' },
+  email_verified: { ar: 'تفعيل البريد (OTP)', color: '#4ade80' },
+  login_success: { ar: 'تسجيل دخول ناجح', color: '#22c55e' },
+  login_failed: { ar: 'محاولة دخول فاشلة', color: '#f87171' },
+  trial_started: { ar: 'بدء الفترة التجريبية', color: '#00C2FF' },
+  trial_expired: { ar: 'انتهاء الفترة التجريبية', color: '#fbbf24' },
+  trial_blocked_duplicate: { ar: 'منع تجربة مكررة', color: '#f97316' },
+  trial_duplicate_signal: { ar: 'إشارة تكرار (تحذير)', color: '#fbbf24' },
+  license_check_failed: { ar: 'فشل التحقق من الترخيص', color: '#f87171' },
+  plan_activated: { ar: 'تفعيل باقة مدفوعة', color: '#4ade80' },
+  plan_extended: { ar: 'تمديد الفترة التجريبية', color: '#38bdf8' },
+  account_blocked: { ar: 'حظر الحساب', color: '#ef4444' },
+  account_unblocked: { ar: 'فك حظر الحساب', color: '#22c55e' },
+  first_session_created: { ar: 'أول جلسة تشغيل', color: '#a78bfa' },
+  first_invoice_created: { ar: 'أول فاتورة صادرة', color: '#a78bfa' },
+};
+
+function fmtDate(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function fmtDateTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('ar-EG', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function statusMeta(status: string): { label: string; dot: string; bg: string; text: string; border: string } {
+  switch (status) {
+    case 'active':
+      return {
+        label: 'نشط (مدفوع)',
+        dot: '#22C55E',
+        bg: 'rgba(34, 197, 94, 0.12)',
+        text: '#4ade80',
+        border: 'rgba(34, 197, 94, 0.3)',
+      };
+    case 'trial':
+      return {
+        label: 'فترة تجريبية',
+        dot: '#00C2FF',
+        bg: 'rgba(0, 194, 255, 0.12)',
+        text: '#38bdf8',
+        border: 'rgba(0, 194, 255, 0.3)',
+      };
+    case 'expired':
+      return {
+        label: 'منتهي',
+        dot: '#F59E0B',
+        bg: 'rgba(245, 158, 11, 0.12)',
+        text: '#fbbf24',
+        border: 'rgba(245, 158, 11, 0.3)',
+      };
+    case 'blocked':
+    case 'suspended':
+      return {
+        label: 'محظور',
+        dot: '#EF4444',
+        bg: 'rgba(239, 68, 68, 0.12)',
+        text: '#f87171',
+        border: 'rgba(239, 68, 68, 0.3)',
+      };
+    default:
+      return {
+        label: status,
+        dot: '#A1A1AA',
+        bg: 'rgba(161, 161, 170, 0.12)',
+        text: '#d4d4d8',
+        border: 'rgba(161, 161, 170, 0.25)',
+      };
+  }
+}
+
+function planLabel(planId: string | undefined, plans: CommercialPlan[]): string {
+  if (!planId) return '—';
+  if (planId === 'trial') return 'تجريبي';
+  if (planId === 'grandfathered') return 'عميل سابق';
+  const found = plans.find((p) => p.id === planId);
+  if (found) return `${found.name_ar} (${found.price} ج.م)`;
+  return planId;
+}
+
+function WhatsAppIcon({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12.031 2C6.504 2 2.008 6.494 2.008 12.018c0 1.766.461 3.49 1.337 5.011L2 22l5.106-1.339a9.978 9.978 0 004.925 1.298h.004c5.524 0 10.02-4.494 10.02-10.018C22.055 6.494 17.558 2 12.031 2zm5.847 14.165c-.246.692-1.434 1.325-1.978 1.404-.507.074-1.15.106-1.857-.117-.429-.136-.98-.317-1.685-.622-2.966-1.281-4.904-4.274-5.052-4.471-.148-.197-1.206-1.605-1.206-3.062 0-1.456.762-2.172 1.033-2.468.271-.296.591-.37.788-.37.197 0 .394.002.567.01.182.009.426-.069.666.508.246.592.838 2.049.912 2.197.074.148.123.32.025.518-.099.197-.148.32-.296.493-.148.172-.311.385-.444.517-.148.148-.302.309-.13.605.172.296.767 1.266 1.648 2.05 1.132 1.008 2.087 1.321 2.383 1.469.296.148.468.123.641-.074.172-.197.739-.863.936-1.159.197-.296.394-.246.665-.148.271.099 1.724.813 2.02.961.296.148.493.222.567.345.074.123.074.714-.172 1.406z" />
+    </svg>
+  );
 }
 
 export default function SuperAdminPage() {
-  const [adminSecret, setAdminSecret] = useState(sessionStorage.getItem('ccms_super_admin_key') || '');
+  const [adminSecret, setAdminSecret] = useState(() => sessionStorage.getItem('ccms_super_admin_key') || '');
+  const [keyInput, setKeyInput] = useState(() => sessionStorage.getItem('ccms_super_admin_key') || '');
   const [showSecret, setShowSecret] = useState(false);
-  const [activeTab, setActiveTab] = useState<'list' | 'add' | 'plans'>('list');
+  const [unlocked, setUnlocked] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
-  // List States
-  const [tenants, setTenants] = useState<Tenant[]>([]);
-  const [listLoading, setListLoading] = useState(false);
-  const [listError, setListError] = useState<string | null>(null);
-  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'users' | 'add' | 'settings'>('users');
+  const [overview, setOverview] = useState<OverviewStats | null>(null);
+  const [tenants, setTenants] = useState<SuperAdminTenantRow[]>([]);
+  const [pagination, setPagination] = useState({ page: 1, pageSize: 50, total: 0, totalPages: 1 });
+  const [loading, setLoading] = useState(false);
+  const [toastMsg, setToastMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Search & Filter
-  const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | StatusType | 'expiring'>('all');
-  const [planFilter, setPlanFilter] = useState<'all' | PlanType>('all');
+  // Filters & sorting
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [planFilter, setPlanFilter] = useState<string>('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [sortBy, setSortBy] = useState('created_at');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [page, setPage] = useState(1);
+  const [showAdvFilters, setShowAdvFilters] = useState(false);
 
-  // Copy Feedback state
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
+  // Plans & settings loaded from DB
+  const [commercialCfg, setCommercialCfg] = useState<{
+    currency: string;
+    currency_ar: string;
+    trial_days: number;
+    whatsapp_numbers: WhatsAppContact[];
+    plans: CommercialPlan[];
+  }>({
+    currency: 'EGP',
+    currency_ar: 'ج.م',
+    trial_days: 2,
+    whatsapp_numbers: [],
+    plans: FALLBACK_PLANS,
+  });
+  const [licensingCfg, setLicensingCfg] = useState<any>({
+    trial_days: 2,
+    max_offline_days: 14,
+    max_offline_days_permanent: 30,
+    max_offline_days_grandfathered: 30,
+    clock_rollback_tolerance_minutes: 5,
+    block_duplicate_device_trial: true,
+    block_duplicate_phone_trial: false,
+  });
+  const [disposableText, setDisposableText] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
 
-  // Add Form States
-  const [tenantName, setTenantName] = useState('');
-  const [ownerFullName, setOwnerFullName] = useState('');
-  const [ownerEmail, setOwnerEmail] = useState('');
-  const [ownerPassword, setOwnerPassword] = useState('');
-  const [showFormPassword, setShowFormPassword] = useState(false);
-  const [selectedPlan, setSelectedPlan] = useState<PlanType>('monthly_full');
-  const [selectedStatus, setSelectedStatus] = useState<StatusType>('active');
-  const [customExpiryDate, setCustomExpiryDate] = useState<string>('');
+  // Detail drawer state
+  const [selectedTenantId, setSelectedTenantId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<TenantDetailPayload | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailTab, setDetailTab] = useState<'controls' | 'activity' | 'history'>('controls');
+  const [activityFilter, setActivityFilter] = useState('all');
 
-  const [addLoading, setAddLoading] = useState(false);
-  const [addError, setAddError] = useState<string | null>(null);
-  const [newTenantInfo, setNewTenantInfo] = useState<{
-    id: string;
-    name: string;
-    owner_email: string;
-    pass?: string;
-    plan?: PlanType;
-    expires_at?: string;
-  } | null>(null);
+  // Detail action states
+  const [actPlan, setActPlan] = useState('monthly');
+  const [actEndsAt, setActEndsAt] = useState('');
+  const [actNote, setActNote] = useState('');
+  const [extDays, setExtDays] = useState('2');
+  const [extEndsAt, setExtEndsAt] = useState('');
+  const [extNote, setExtNote] = useState('');
+  const [blockReason, setBlockReason] = useState('');
+  const [newNoteText, setNewNoteText] = useState('');
+  const [actionBusy, setActionBusy] = useState(false);
 
-  // Manage / Edit Modal States
-  const [editingTenant, setEditingTenant] = useState<Tenant | null>(null);
-  const [editPlan, setEditPlan] = useState<PlanType>('monthly_full');
-  const [editStatus, setEditStatus] = useState<StatusType>('active');
-  const [editExpiryDate, setEditExpiryDate] = useState<string>('');
-  const [editLoading, setEditLoading] = useState(false);
+  // Manual register tenant form state
+  const [regCafeName, setRegCafeName] = useState('');
+  const [regOwnerName, setRegOwnerName] = useState('');
+  const [regOwnerEmail, setRegOwnerEmail] = useState('');
+  const [regOwnerPhone, setRegOwnerPhone] = useState('');
+  const [regOwnerPassword, setRegOwnerPassword] = useState('');
+  const [regPlan, setRegPlan] = useState('monthly');
+  const [regStatus, setRegStatus] = useState<'active' | 'trial'>('active');
+  const [regExpiry, setRegExpiry] = useState('');
+  const [regBusy, setRegBusy] = useState(false);
 
-  // Helper to get plan info
-  const getPlanInfo = (planKey?: string): SubscriptionPlan => {
-    return SUBSCRIPTION_PLANS.find(p => p.id === planKey) || SUBSCRIPTION_PLANS[1]; // default monthly_full
+  const showToast = (type: 'ok' | 'err', text: string) => {
+    setToastMsg({ type, text });
+    setTimeout(() => setToastMsg(null), 4500);
   };
 
-  // Helper to compute default expiry date string (YYYY-MM-DD)
-  const computeExpiryDateForPlan = (planKey: PlanType): string => {
-    const plan = getPlanInfo(planKey);
-    const d = new Date();
-    d.setDate(d.getDate() + plan.durationDays);
-    return d.toISOString().split('T')[0];
-  };
+  const loadDashboard = useCallback(
+    async (keyToUse: string) => {
+      if (!keyToUse.trim()) return;
+      setLoading(true);
+      setAuthError(null);
+      try {
+        const [ovRes, listRes, setRes] = await Promise.all([
+          dataService.getSuperAdminOverview(keyToUse),
+          dataService.listSuperAdminTenants(keyToUse, {
+            search: search.trim() || undefined,
+            status: statusFilter,
+            plan: planFilter,
+            from: dateFrom || undefined,
+            to: dateTo || undefined,
+            sortBy,
+            sortDir,
+            page,
+            pageSize: 50,
+          }),
+          dataService.getSuperAdminSettings(keyToUse),
+        ]);
+        setOverview(ovRes.overview);
+        setTenants(listRes.tenants || []);
+        setPagination(listRes.pagination || { page: 1, pageSize: 50, total: 0, totalPages: 1 });
+        if (setRes.settings?.commercial_config) {
+          setCommercialCfg(setRes.settings.commercial_config);
+        }
+        if (setRes.settings?.licensing_config) {
+          setLicensingCfg(setRes.settings.licensing_config);
+        }
+        if (Array.isArray(setRes.settings?.disposable_email_domains)) {
+          setDisposableText(setRes.settings.disposable_email_domains.join('\n'));
+        }
+        setUnlocked(true);
+        sessionStorage.setItem('ccms_super_admin_key', keyToUse);
+        setAdminSecret(keyToUse);
+      } catch (err) {
+        setAuthError(apiErrorMessage(err, 'مفتاح السوبر أدمن غير صحيح أو تعذر الاتصال بالسيرفر'));
+        setUnlocked(false);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [search, statusFilter, planFilter, dateFrom, dateTo, sortBy, sortDir, page]
+  );
 
-  // Update custom expiry date when plan changes in Add form
   useEffect(() => {
-    setCustomExpiryDate(computeExpiryDateForPlan(selectedPlan));
-    if (selectedPlan === 'trial') {
-      setSelectedStatus('trial');
-    } else if (selectedStatus === 'trial') {
-      setSelectedStatus('active');
+    if (adminSecret) {
+      void loadDashboard(adminSecret);
     }
-  }, [selectedPlan]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Save admin secret key to sessionStorage
-  const handleSecretChange = (val: string) => {
-    setAdminSecret(val);
-    sessionStorage.setItem('ccms_super_admin_key', val);
+  useEffect(() => {
+    if (!unlocked || !adminSecret) return;
+    const t = setTimeout(() => {
+      void loadDashboard(adminSecret);
+    }, 220);
+    return () => clearTimeout(t);
+  }, [unlocked, adminSecret, search, statusFilter, planFilter, dateFrom, dateTo, sortBy, sortDir, page, loadDashboard]);
+
+  const loadTenantDetail = useCallback(
+    async (tenantId: string, evFilter = activityFilter) => {
+      if (!adminSecret) return;
+      setDetailLoading(true);
+      try {
+        const res = await dataService.getSuperAdminTenantDetail(adminSecret, tenantId, evFilter);
+        setDetail(res);
+      } catch (err) {
+        showToast('err', apiErrorMessage(err, 'تعذر تحميل تفاصيل العميل'));
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    [adminSecret, activityFilter]
+  );
+
+  const openDetail = (id: string) => {
+    setSelectedTenantId(id);
+    setDetailTab('controls');
+    setActivityFilter('all');
+    setActPlan('monthly');
+    setActEndsAt('');
+    setActNote('');
+    setExtDays('2');
+    setExtEndsAt('');
+    setExtNote('');
+    setBlockReason('');
+    setNewNoteText('');
+    void loadTenantDetail(id, 'all');
   };
 
-  const handleClearSecret = () => {
-    setAdminSecret('');
+  useEffect(() => {
+    if (selectedTenantId && unlocked) {
+      void loadTenantDetail(selectedTenantId, activityFilter);
+    }
+  }, [activityFilter, selectedTenantId, unlocked, loadTenantDetail]);
+
+  const handleUnlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!keyInput.trim()) return;
+    void loadDashboard(keyInput.trim());
+  };
+
+  const handleLock = () => {
     sessionStorage.removeItem('ccms_super_admin_key');
-    setTenants([]);
-    setListError(null);
+    setAdminSecret('');
+    setKeyInput('');
+    setUnlocked(false);
+    setSelectedTenantId(null);
+    setDetail(null);
   };
 
-  const fetchTenants = async () => {
-    if (!adminSecret.trim()) {
-      setListError('يرجى إدخال رمز المطور السري في الأعلى للاتصال بقواعد بيانات المشتركين.');
-      setTenants([]);
-      return;
-    }
-    setListLoading(true);
-    setListError(null);
-    try {
-      const res = await dataService.getTenants(adminSecret.trim());
-      if (res.success) {
-        setTenants(res.tenants || []);
-      }
-    } catch (err) {
-      setListError(apiErrorMessage(err, 'فشل الاتصال أو جلب المشتركين. تأكد من صحة الرمز السري.'));
-      setTenants([]);
-    } finally {
-      setListLoading(false);
-    }
+  const hasActiveFilters = Boolean(search || statusFilter !== 'all' || planFilter !== 'all' || dateFrom || dateTo);
+
+  const resetFilters = () => {
+    setSearch('');
+    setStatusFilter('all');
+    setPlanFilter('all');
+    setDateFrom('');
+    setDateTo('');
+    setSortBy('created_at');
+    setSortDir('desc');
+    setPage(1);
   };
 
-  // Fetch automatically on tab change or secret key presence
-  useEffect(() => {
-    if (adminSecret.trim()) {
-      fetchTenants();
-    }
-  }, [activeTab]);
+  // ─── Admin Actions inside Detail Drawer ──────────────────────────────────
 
-  // Quick Password Generator
-  const generateRandomPassword = () => {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%';
-    let pass = '';
-    for (let i = 0; i < 10; i++) {
-      pass += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    setOwnerPassword(pass);
-    setShowFormPassword(true);
-  };
-
-  // Registration handler
-  const handleRegister = async (e: React.FormEvent) => {
+  const handleActivatePlan = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAddError(null);
-    setNewTenantInfo(null);
-
-    if (!adminSecret.trim()) {
-      setAddError('رمز المرور السري للمطور مطلوب للاتصال بالسحابة.');
-      return;
-    }
-
-    if (!tenantName.trim() || !ownerFullName.trim() || !ownerEmail.trim() || !ownerPassword) {
-      setAddError('جميع الحقول مطلوبة لتسجيل الصالة.');
-      return;
-    }
-
-    setAddLoading(true);
+    if (!selectedTenantId) return;
+    setActionBusy(true);
     try {
-      const computedExpiry = customExpiryDate ? new Date(customExpiryDate).toISOString() : undefined;
-
-      const res = await dataService.registerTenant({
-        tenantName: tenantName.trim(),
-        ownerFullName: ownerFullName.trim(),
-        ownerEmail: ownerEmail.trim(),
-        ownerPassword,
-        status: selectedStatus,
-        plan: selectedPlan,
-        expires_at: computedExpiry,
-        secretKey: adminSecret.trim(),
+      await dataService.superAdminActivatePlan(adminSecret, selectedTenantId, {
+        plan: actPlan,
+        endsAt: actPlan === 'permanent' ? null : (actEndsAt ? new Date(`${actEndsAt}T23:59:59Z`).toISOString() : undefined),
+        note: actNote.trim() || undefined,
       });
-
-      if (res.success) {
-        setNewTenantInfo({
-          ...res.tenant,
-          pass: ownerPassword,
-          plan: selectedPlan,
-          expires_at: computedExpiry,
-        });
-        setTenantName('');
-        setOwnerFullName('');
-        setOwnerEmail('');
-        setOwnerPassword('');
-        // Refresh list
-        fetchTenants();
-      }
+      showToast('ok', 'تم تفعيل الباقة بنجاح وتسجيلها في سجل النشاط.');
+      setActNote('');
+      setActEndsAt('');
+      await Promise.all([loadTenantDetail(selectedTenantId), loadDashboard(adminSecret)]);
     } catch (err) {
-      setAddError(apiErrorMessage(err, 'فشل تسجيل المشترك الجديد. يرجى التحقق من الرمز السري والبيانات.'));
+      showToast('err', apiErrorMessage(err, 'فشل تفعيل الباقة'));
     } finally {
-      setAddLoading(false);
+      setActionBusy(false);
     }
   };
 
-  // Quick status toggle
-  const handleQuickStatusChange = async (tenantId: string, newStatus: StatusType) => {
-    if (!adminSecret.trim()) return;
-    setUpdatingId(tenantId);
-    try {
-      const currentTenant = tenants.find(t => t.id === tenantId);
-      const targetPlan = newStatus === 'trial'
-        ? 'trial'
-        : (currentTenant?.plan === 'trial' ? 'monthly_full' : (currentTenant?.plan || 'monthly_full'));
-
-      const res = await dataService.updateTenantStatus(
-        tenantId,
-        {
-          status: newStatus,
-          plan: targetPlan,
-        },
-        adminSecret.trim()
-      );
-      if (res.success) {
-        const returnedTenant = res.tenant || {};
-        setTenants(prev =>
-          prev.map(t =>
-            t.id === tenantId
-              ? {
-                  ...t,
-                  ...returnedTenant,
-                  status: newStatus,
-                  plan: returnedTenant.plan || targetPlan,
-                }
-              : t
-          )
-        );
-      }
-    } catch (err) {
-      alert(apiErrorMessage(err, 'تعذر تحديث حالة الاشتراك.'));
-    } finally {
-      setUpdatingId(null);
-    }
-  };
-
-  // Open Edit/Renewal Modal
-  const openEditModal = (tenant: Tenant) => {
-    setEditingTenant(tenant);
-    setEditPlan(tenant.plan || (tenant.status === 'trial' ? 'trial' : 'monthly_full'));
-    setEditStatus(tenant.status);
-    if (tenant.expires_at) {
-      setEditExpiryDate(new Date(tenant.expires_at).toISOString().split('T')[0]);
-    } else {
-      setEditExpiryDate(computeExpiryDateForPlan(tenant.plan || 'monthly_full'));
-    }
-  };
-
-  // Quick extend helper inside modal (+30 days, +90 days, +365 days, +2 days)
-  const addDaysToEditExpiry = (days: number) => {
-    const base = editExpiryDate ? new Date(editExpiryDate) : new Date();
-    const start = base.getTime() < Date.now() ? new Date() : base;
-    start.setDate(start.getDate() + days);
-    setEditExpiryDate(start.toISOString().split('T')[0]);
-  };
-
-  // Save Modal Updates
-  const handleSaveTenantEdit = async (e: React.FormEvent) => {
+  const handleExtendTrial = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingTenant || !adminSecret.trim()) return;
-
-    setEditLoading(true);
+    if (!selectedTenantId) return;
+    setActionBusy(true);
     try {
-      const computedExpiry = editExpiryDate ? new Date(editExpiryDate).toISOString() : undefined;
-      const res = await dataService.updateTenantStatus(
-        editingTenant.id,
-        {
-          status: editStatus,
-          plan: editPlan,
-          expires_at: computedExpiry,
-        },
-        adminSecret.trim()
-      );
-
-      if (res.success) {
-        const returnedTenant = res.tenant || {};
-        setTenants(prev =>
-          prev.map(t =>
-            t.id === editingTenant.id
-              ? {
-                  ...t,
-                  ...returnedTenant,
-                  status: editStatus,
-                  plan: editPlan,
-                  expires_at: computedExpiry || returnedTenant.expires_at,
-                }
-              : t
-          )
-        );
-        setEditingTenant(null);
-      }
+      await dataService.superAdminExtendTrial(adminSecret, selectedTenantId, {
+        days: extEndsAt ? undefined : Number(extDays) || 2,
+        endsAt: extEndsAt ? new Date(`${extEndsAt}T23:59:59Z`).toISOString() : undefined,
+        note: extNote.trim() || undefined,
+      });
+      showToast('ok', 'تم تمديد الفترة التجريبية بنجاح.');
+      setExtNote('');
+      setExtEndsAt('');
+      await Promise.all([loadTenantDetail(selectedTenantId), loadDashboard(adminSecret)]);
     } catch (err) {
-      alert(apiErrorMessage(err, 'فشل حفظ تعديلات الاشتراك.'));
+      showToast('err', apiErrorMessage(err, 'فشل تمديد الفترة التجريبية'));
     } finally {
-      setEditLoading(false);
+      setActionBusy(false);
     }
   };
 
-  const copyToClipboard = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+  const handleToggleBlock = async () => {
+    if (!selectedTenantId || !detail) return;
+    const isBlocked = detail.license?.effective_status === 'blocked';
+    setActionBusy(true);
+    try {
+      if (isBlocked) {
+        await dataService.superAdminUnblockTenant(adminSecret, selectedTenantId, {
+          note: blockReason.trim() || undefined,
+        });
+        showToast('ok', 'تم فك حظر الحساب بنجاح.');
+      } else {
+        await dataService.superAdminBlockTenant(adminSecret, selectedTenantId, blockReason.trim() || 'Blocked by Super Admin');
+        showToast('ok', 'تم حظر الحساب بنجاح.');
+      }
+      setBlockReason('');
+      await Promise.all([loadTenantDetail(selectedTenantId), loadDashboard(adminSecret)]);
+    } catch (err) {
+      showToast('err', apiErrorMessage(err, 'فشل تحديث حالة الحظر'));
+    } finally {
+      setActionBusy(false);
+    }
   };
 
-  // Formatted Activation Snippet for Clipboard or WhatsApp
-  const generateActivationText = (tenant: Tenant) => {
-    const planInfo = getPlanInfo(tenant.plan);
-    const dateFormatted = new Date(tenant.created_at).toLocaleDateString('ar-EG');
-    const expiryFormatted = tenant.expires_at
-      ? new Date(tenant.expires_at).toLocaleDateString('ar-EG')
-      : 'غير محدد';
-    const statusLabel =
-      tenant.status === 'active'
-        ? '✅ نشط ومفعّل'
-        : tenant.status === 'trial'
-          ? '⏳ فترة تجريبية (يومين)'
-          : '⛔ معطل';
+  const handleAddNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTenantId || !newNoteText.trim()) return;
+    setActionBusy(true);
+    try {
+      await dataService.superAdminAddNote(adminSecret, selectedTenantId, newNoteText.trim());
+      setNewNoteText('');
+      showToast('ok', 'تم حفظ الملاحظة الداخلية.');
+      await loadTenantDetail(selectedTenantId);
+    } catch (err) {
+      showToast('err', apiErrorMessage(err, 'تعذر إضافة الملاحظة'));
+    } finally {
+      setActionBusy(false);
+    }
+  };
 
+  const handleManualRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRegBusy(true);
+    try {
+      await dataService.registerTenant({
+        tenantName: regCafeName.trim(),
+        ownerFullName: regOwnerName.trim(),
+        ownerEmail: regOwnerEmail.trim(),
+        ownerPhone: regOwnerPhone.trim() || undefined,
+        ownerPassword: regOwnerPassword,
+        plan: regPlan,
+        status: regPlan === 'trial' ? 'trial' : regStatus,
+        expires_at: regPlan === 'permanent' ? null : (regExpiry ? new Date(`${regExpiry}T23:59:59Z`).toISOString() : undefined),
+        secretKey: adminSecret,
+      });
+      showToast('ok', `تم إنشاء حساب "${regCafeName}" بنجاح.`);
+      setRegCafeName('');
+      setRegOwnerName('');
+      setRegOwnerEmail('');
+      setRegOwnerPhone('');
+      setRegOwnerPassword('');
+      setRegExpiry('');
+      setActiveTab('users');
+      await loadDashboard(adminSecret);
+    } catch (err) {
+      showToast('err', apiErrorMessage(err, 'فشل تسجيل الكافيه'));
+    } finally {
+      setRegBusy(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingSettings(true);
+    try {
+      const domains = disposableText
+        .split(/[\n,]/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+
+      await dataService.updateSuperAdminSettings(adminSecret, {
+        commercial_config: {
+          ...commercialCfg,
+          trial_days: Number(licensingCfg.trial_days) || 2,
+        },
+        licensing_config: {
+          ...licensingCfg,
+          trial_days: Number(licensingCfg.trial_days) || 2,
+          max_offline_days: Number(licensingCfg.max_offline_days) || 14,
+          max_offline_days_permanent: Number(licensingCfg.max_offline_days_permanent) || 30,
+          max_offline_days_grandfathered: Number(licensingCfg.max_offline_days_grandfathered) || 30,
+          clock_rollback_tolerance_minutes: Number(licensingCfg.clock_rollback_tolerance_minutes) || 5,
+        },
+        disposable_email_domains: domains,
+      });
+      showToast('ok', 'تم حفظ إعدادات الأسعار والواتساب والتجربة بنجاح.');
+      await loadDashboard(adminSecret);
+    } catch (err) {
+      showToast('err', apiErrorMessage(err, 'فشل حفظ الإعدادات'));
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const exportCsv = () => {
+    const header = ['Cafe Name', 'Owner Name', 'Email', 'Phone', 'Status', 'Plan', 'Signup Date', 'Trial Ends', 'Plan Ends', 'Last Login', 'Last Sync', 'App Version'];
+    const rows = tenants.map((t) => [
+      t.name,
+      t.owner_full_name,
+      t.owner_email,
+      t.phone || '',
+      t.status,
+      t.plan,
+      t.created_at || '',
+      t.trial_ends_at || '',
+      t.plan_ends_at || '',
+      t.last_login_at || '',
+      t.last_sync_at || t.last_seen_at || '',
+      t.last_app_version || '',
+    ]);
+    const csv = [header, ...rows]
+      .map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ccms-tenants-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // ─── LOCKED VIEW (Matches CCMS Obsidian Identity) ────────────────────────
+  if (!unlocked) {
     return (
-      `🌟 *بيانات ترخيص برنامج الصالة (CCMS Cloud)* 🌟\n\n` +
-      `🏢 *اسم الصالة:* ${tenant.name}\n` +
-      `📦 *نوع الباقة:* ${planInfo.name} (${planInfo.price} ${planInfo.currency} - ${planInfo.subtitle})\n` +
-      `🛡️ *حالة الاشتراك:* ${statusLabel}\n` +
-      `📅 *تاريخ التسجيل:* ${dateFormatted}\n` +
-      `⏳ *تاريخ انتهاء الصلاحية:* ${expiryFormatted}\n\n` +
-      `🔑 *كود التنشيط السحابي (Tenant ID):*\n\`${tenant.id}\`\n\n` +
-      `👤 *البريد الإلكتروني للحساب:* ${tenant.owner_email}\n\n` +
-      `📌 *طريقة التفعيل:* افتح البرنامج واضغط على "تنشيط الصالة"، ثم الصق كود التنشيط (Tenant ID) لتبدأ بالعمل فوراً.`
+      <div
+        dir="rtl"
+        className="sa-root min-h-screen flex items-center justify-center p-4"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 0%, rgba(0, 194, 255, 0.12) 0%, transparent 45%), var(--bg-base)',
+        }}
+      >
+        <form onSubmit={handleUnlock} className="sa-lock-card">
+          <div className="sa-lock-head">
+            <div className="sa-lock-logo-wrap">
+              <img src={ccmsLogo} alt="CCMS" className="w-10 h-10 object-contain" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-extrabold text-white">بوابة السوبر أدمن</h1>
+                <span className="sa-chip-cyan">ADMIN</span>
+              </div>
+              <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                إدارة التسجيلات الذاتية، التجارب، التراخيص، وسجل النشاط
+              </p>
+            </div>
+          </div>
+
+          {authError && (
+            <div className="sa-alert-err">
+              <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>error</span>
+              <span>{authError}</span>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
+              مفتاح الوصول السري (SUPER_ADMIN_KEY)
+            </label>
+            <div className="relative">
+              <input
+                type={showSecret ? 'text' : 'password'}
+                dir="ltr"
+                value={keyInput}
+                onChange={(e) => setKeyInput(e.target.value)}
+                placeholder="أدخل مفتاح الوصول..."
+                className="ccms-input pl-11"
+                autoFocus
+              />
+              <button
+                type="button"
+                onClick={() => setShowSecret((s) => !s)}
+                className="absolute left-3 top-1/2 -translate-y-1/2 p-1 rounded-md transition"
+                style={{ color: 'var(--text-secondary)' }}
+                aria-label="Toggle passcode visibility"
+              >
+                <span className="material-symbols-outlined" style={{ fontSize: '19px' }}>
+                  {showSecret ? 'visibility_off' : 'visibility'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={loading || !keyInput.trim()}
+            className="sa-primary-btn w-full"
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>
+              {loading ? 'progress_activity' : 'shield_person'}
+            </span>
+            <span>{loading ? 'جاري التحقق...' : 'دخول إلى لوحة الإدارة'}</span>
+          </button>
+        </form>
+        <style>{saStyles}</style>
+      </div>
     );
-  };
+  }
 
-  const copyActivationSnippet = (tenant: Tenant) => {
-    const message = generateActivationText(tenant);
-    navigator.clipboard.writeText(message);
-    setCopiedSnippetId(tenant.id);
-    setTimeout(() => setCopiedSnippetId(null), 2500);
-  };
-
-  const shareViaWhatsApp = (tenant: Tenant) => {
-    const message = generateActivationText(tenant);
-    const url = `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
-    window.open(url, '_blank');
-  };
-
-  // Helper to calculate days remaining
-  const calculateDaysRemaining = (expiresAt?: string) => {
-    if (!expiresAt) return null;
-    const diffMs = new Date(expiresAt).getTime() - Date.now();
-    return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-  };
-
-  // Export List to CSV
-  const exportToCSV = () => {
-    if (tenants.length === 0) return;
-    let csv = '\uFEFFاسم الصالة,البريد الإلكتروني,معرف المشترك (Tenant ID),الباقة,السعر,الحالة,تاريخ الانتهاء,تاريخ التسجيل\n';
-    tenants.forEach(t => {
-      const plan = getPlanInfo(t.plan);
-      const statusLabel = t.status === 'active' ? 'نشط' : t.status === 'trial' ? 'تجريبي' : 'معطل';
-      const createdDate = new Date(t.created_at).toLocaleDateString('ar-EG');
-      const expiryDate = t.expires_at ? new Date(t.expires_at).toLocaleDateString('ar-EG') : 'غير محدد';
-      csv += `"${t.name}","${t.owner_email}","${t.id}","${plan.name}","${plan.price} ${plan.currency}","${statusLabel}","${expiryDate}","${createdDate}"\n`;
-    });
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `CCMS_Subscribers_${new Date().toISOString().slice(0, 10)}.csv`;
-    link.click();
-  };
-
-  // Filtered tenants
-  const filteredTenants = useMemo(() => {
-    return tenants.filter(t => {
-      let matchesStatus = true;
-      if (statusFilter === 'expiring') {
-        const days = calculateDaysRemaining(t.expires_at);
-        matchesStatus = days !== null && days <= 5 && days >= 0;
-      } else if (statusFilter !== 'all') {
-        matchesStatus = t.status === statusFilter;
-      }
-
-      const currentPlan = t.plan || (t.status === 'trial' ? 'trial' : 'monthly_full');
-      const matchesPlan = planFilter === 'all' || currentPlan === planFilter;
-
-      const q = searchQuery.toLowerCase().trim();
-      const matchesSearch =
-        !q ||
-        t.name.toLowerCase().includes(q) ||
-        t.owner_email.toLowerCase().includes(q) ||
-        t.id.toLowerCase().includes(q);
-
-      return matchesStatus && matchesPlan && matchesSearch;
-    });
-  }, [tenants, searchQuery, statusFilter, planFilter]);
-
-  // Statistics & KPIs
-  const stats = useMemo(() => {
-    const total = tenants.length;
-    const active = tenants.filter(t => t.status === 'active').length;
-    const trial = tenants.filter(t => t.status === 'trial').length;
-    const suspended = tenants.filter(t => t.status === 'suspended').length;
-    const activePercent = total > 0 ? Math.round((active / total) * 100) : 0;
-
-    let estimatedMRR = 0;
-    tenants.forEach(t => {
-      if (t.status === 'active') {
-        const plan = getPlanInfo(t.plan);
-        if (plan.id === 'monthly_mobile') estimatedMRR += 199;
-        else if (plan.id === 'monthly_full') estimatedMRR += 299;
-        else if (plan.id === 'quarterly_full') estimatedMRR += Math.round(799 / 3);
-        else if (plan.id === 'yearly_full') estimatedMRR += Math.round(1999 / 12);
-      }
-    });
-
-    const planCounts: Record<PlanType, number> = {
-      monthly_mobile: 0,
-      monthly_full: 0,
-      quarterly_full: 0,
-      yearly_full: 0,
-      trial: 0,
-    };
-
-    let expiringSoon = 0;
-    tenants.forEach(t => {
-      const p = (t.plan || (t.status === 'trial' ? 'trial' : 'monthly_full')) as PlanType;
-      if (planCounts[p] !== undefined) {
-        planCounts[p]++;
-      }
-      const days = calculateDaysRemaining(t.expires_at);
-      if (days !== null && days <= 5 && days >= 0 && t.status !== 'suspended') {
-        expiringSoon++;
-      }
-    });
-
-    return { total, active, trial, suspended, activePercent, estimatedMRR, planCounts, expiringSoon };
-  }, [tenants]);
+  // ─── MAIN DASHBOARD VIEW ─────────────────────────────────────────────────
+  const statusChips = [
+    { id: 'all', label: 'الكل', count: overview?.total_tenants },
+    { id: 'trial', label: 'تجريبي نشط', count: overview?.active_trials },
+    { id: 'active', label: 'مدفوع نشط', count: overview?.paying_customers },
+    { id: 'expired', label: 'منتهي', count: overview?.expired_trials },
+    { id: 'expiring', label: 'قريب الانتهاء' },
+    { id: 'blocked', label: 'محظور', count: overview?.blocked_accounts },
+  ];
 
   return (
-    <div className="super-admin-root" dir="rtl">
-      <div className="portal-wrapper">
-        {/* Header matching main app navbar */}
-        <header className="ccms-admin-header">
-          <div className="header-brand-side">
-            <div className="brand-logo-badge">
-              <img src={ccmsLogo} alt="CCMS Logo" className="brand-logo-img" />
+    <div dir="rtl" className="sa-root min-h-screen pb-10">
+      {/* ─── Sticky Obsidian Glass Header ─── */}
+      <header className="sa-header">
+        <div className="sa-header-inner">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="sa-brand-badge">
+              <img src={ccmsLogo} alt="CCMS" className="w-7 h-7 object-contain" />
             </div>
-            <div className="brand-titles">
-              <h1 className="main-brand-title">Italiano <span className="sub-tag">لوحة تحكم المسؤول</span></h1>
-              <p className="sub-brand-desc">إدارة بيئات المشتركين وتراخيص السحابة المعتمدة (Supabase Cloud Multi-Tenant)</p>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="text-sm sm:text-base font-extrabold text-white truncate">
+                  CCMS Super Admin
+                </h1>
+                <span className="sa-chip-cyan hidden sm:inline-flex">PORTAL</span>
+              </div>
+              <p className="text-[11px] truncate hidden sm:block" style={{ color: 'var(--text-secondary)' }}>
+                متابعة العملاء، التجارب المجانية، التراخيص، وسجل النشاط
+              </p>
             </div>
           </div>
 
-          <div className="header-controls-side">
-            {tenants.length > 0 && (
-              <div className="cloud-live-pill">
-                <span className="live-pulse-dot" />
-                <span>متصل بالسحابة ({tenants.length} صالة)</span>
-              </div>
-            )}
-
+          {/* Desktop Center Navigation */}
+          <nav className="sa-nav-pills hidden md:inline-flex" aria-label="Super Admin Sections">
             <button
               type="button"
-              onClick={() => {
-                setActiveTab('add');
-              }}
-              className="ccms-btn-app-primary"
-              title="تسجيل صالة جديدة"
+              onClick={() => setActiveTab('users')}
+              className={`sa-nav-pill ${activeTab === 'users' ? 'is-active' : ''}`}
             >
-              <span className="material-symbols-outlined">add</span>
-              + تسجيل صالة جديدة
+              <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>groups</span>
+              <span>العملاء والكافيهات</span>
+              <span className="sa-nav-count">{overview?.total_tenants ?? tenants.length}</span>
             </button>
-
             <button
               type="button"
-              onClick={fetchTenants}
-              disabled={listLoading || !adminSecret.trim()}
-              className="ccms-btn-app-secondary"
-              title="تحديث البيانات من السحابة"
+              onClick={() => setActiveTab('add')}
+              className={`sa-nav-pill ${activeTab === 'add' ? 'is-active' : ''}`}
             >
-              <span className={`material-symbols-outlined ${listLoading ? 'spin-anim' : ''}`}>
+              <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>add_business</span>
+              <span>تسجيل يدوي</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className={`sa-nav-pill ${activeTab === 'settings' ? 'is-active' : ''}`}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>tune</span>
+              <span>الأسعار والإعدادات</span>
+            </button>
+          </nav>
+
+          {/* Header Actions */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadDashboard(adminSecret)}
+              disabled={loading}
+              className="sa-icon-btn"
+              title="تحديث البيانات"
+            >
+              <span
+                className={`material-symbols-outlined ${loading ? 'animate-spin' : ''}`}
+                style={{ fontSize: '19px' }}
+              >
                 refresh
               </span>
-              تحديث
+              <span className="hidden sm:inline text-xs font-semibold">تحديث</span>
             </button>
-
-            <a href="/login" className="ccms-btn-app-secondary" title="العودة لشاشة تسجيل الدخول">
-              <span className="material-symbols-outlined">logout</span>
-              العودة للتطبيق
-            </a>
+            <button
+              type="button"
+              onClick={handleLock}
+              className="sa-lock-btn"
+              title="قفل البوابة"
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>logout</span>
+              <span className="hidden sm:inline text-xs font-semibold">قفل</span>
+            </button>
           </div>
-        </header>
+        </div>
 
-        {/* Developer Secret Key Dock (styled like dashboard alert cards) */}
-        <section className="key-dock-card">
-          <div className="dock-content-row">
-            <div className="dock-label-group">
-              <div className="dock-icon-circle">
-                <span className="material-symbols-outlined">vpn_key</span>
-              </div>
-              <div className="dock-text">
-                <h3>مفتاح الوصول السري للمطور (Super Admin Secret Key)</h3>
-                <p>مفتاح التشفير المصرح به للتحكم في قواعد بيانات الصالات وتنشيط التراخيص السحابية</p>
-              </div>
-            </div>
+        {/* Mobile Segmented Navigation Bar */}
+        <nav className="sa-mobile-nav md:hidden" aria-label="Mobile Navigation">
+          <button
+            type="button"
+            onClick={() => setActiveTab('users')}
+            className={`sa-mobile-tab ${activeTab === 'users' ? 'is-active' : ''}`}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>groups</span>
+            <span>العملاء ({overview?.total_tenants ?? tenants.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('add')}
+            className={`sa-mobile-tab ${activeTab === 'add' ? 'is-active' : ''}`}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>add_business</span>
+            <span>إضافة</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`sa-mobile-tab ${activeTab === 'settings' ? 'is-active' : ''}`}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>tune</span>
+            <span>الإعدادات</span>
+          </button>
+        </nav>
+      </header>
 
-            <div className="dock-input-group">
-              <div className="secret-field-wrapper">
-                <span className="material-symbols-outlined field-icon">lock</span>
-                <input
-                  type={showSecret ? 'text' : 'password'}
-                  placeholder="أدخل مفتاح المطور السري (SUPER_ADMIN_KEY)..."
-                  value={adminSecret}
-                  onChange={(e) => handleSecretChange(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && fetchTenants()}
-                  className="secret-input"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowSecret(!showSecret)}
-                  className="btn-toggle-secret"
-                  title={showSecret ? 'إخفاء الرمز' : 'إظهار الرمز'}
-                >
-                  <span className="material-symbols-outlined">
-                    {showSecret ? 'visibility_off' : 'visibility'}
-                  </span>
-                </button>
-              </div>
+      {/* Toast Notification */}
+      {toastMsg && (
+        <div className={`sa-toast ${toastMsg.type === 'ok' ? 'ok' : 'err'}`} role="status">
+          <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>
+            {toastMsg.type === 'ok' ? 'check_circle' : 'error'}
+          </span>
+          <span>{toastMsg.text}</span>
+        </div>
+      )}
 
-              <div className="dock-btns-row">
-                <button
-                  type="button"
-                  onClick={fetchTenants}
-                  disabled={listLoading || !adminSecret.trim()}
-                  className="ccms-btn-app-primary"
-                >
-                  <span className={`material-symbols-outlined ${listLoading ? 'spin-anim' : ''}`}>
-                    {listLoading ? 'progress_activity' : 'sync'}
-                  </span>
-                  {listLoading ? 'جاري المزامنة...' : 'ربط وجلب الصالات'}
-                </button>
-
-                {adminSecret && (
-                  <button
-                    type="button"
-                    onClick={handleClearSecret}
-                    className="ccms-btn-app-secondary"
-                    title="مسح المفتاح وفصل الاتصال"
-                  >
-                    <span className="material-symbols-outlined">link_off</span>
-                    قطع الاتصال
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Metric KPI Cards (matching the dashboard StatCard with colored bottom stripes) */}
-        {tenants.length > 0 && (
-          <section className="metrics-grid">
-            {/* 1. Total Tenants */}
-            <div className="ccms-stat-box" style={{ borderTop: '1px solid #00c2ff' }}>
-              <div className="stat-box-header">
-                <span className="stat-box-label">إجمالي الصالات المسجلة</span>
-                <span className="material-symbols-outlined stat-icon" style={{ color: '#00c2ff' }}>
-                  storefront
+      <main className="max-w-[1560px] mx-auto px-3 sm:px-6 pt-5 space-y-5">
+        {/* ─── Summary KPI Bento Strip (Clickable to quick-filter!) ─── */}
+        {overview && (
+          <section className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+            <KpiCard
+              icon="person_add"
+              accent="#00C2FF"
+              title="التسجيلات (اليوم / 7 / 30)"
+              value={
+                <span className="flex items-baseline gap-1.5 flex-wrap">
+                  <span className="text-2xl font-extrabold text-white">{overview.signups_today}</span>
+                  <span className="text-xs font-bold" style={{ color: '#00C2FF' }}>/ {overview.signups_7d}</span>
+                  <span className="text-xs" style={{ color: 'var(--text-muted)' }}>/ {overview.signups_30d}</span>
                 </span>
-              </div>
-              <div className="stat-box-value-row">
-                <span className="stat-box-val">{stats.total}</span>
-                <span className="stat-box-unit">صالة مسجلة</span>
-              </div>
-              <div className="stat-bottom-line" style={{ background: '#00c2ff', width: '100%', boxShadow: '0 0 10px #00c2ff' }} />
-            </div>
+              }
+              caption={
+                overview.pending_unverified_signups > 0
+                  ? `${overview.pending_unverified_signups} بانتظار كود OTP`
+                  : `إجمالي الكافيهات: ${overview.total_tenants}`
+              }
+              captionTone={overview.pending_unverified_signups > 0 ? 'warn' : 'muted'}
+              onClick={() => {
+                setActiveTab('users');
+                setStatusFilter('all');
+                setPage(1);
+              }}
+            />
 
-            {/* 2. Active Subscriptions */}
-            <div className="ccms-stat-box" style={{ borderTop: '1px solid #22c55e' }}>
-              <div className="stat-box-header">
-                <span className="stat-box-label">الاشتراكات النشطة</span>
-                <span className="material-symbols-outlined stat-icon" style={{ color: '#22c55e' }}>
-                  verified
-                </span>
-              </div>
-              <div className="stat-box-value-row">
-                <span className="stat-box-val" style={{ color: '#22c55e' }}>{stats.active}</span>
-                <span className="stat-box-unit">({stats.activePercent}% من الإجمالي)</span>
-              </div>
-              <div className="stat-bottom-line" style={{ background: '#22c55e', width: `${stats.activePercent || 85}%`, boxShadow: '0 0 10px #22c55e' }} />
-            </div>
+            <KpiCard
+              icon="hourglass_top"
+              accent="#38bdf8"
+              title="تجارب نشطة"
+              value={<span className="text-2xl font-extrabold" style={{ color: '#38bdf8' }}>{overview.active_trials}</span>}
+              caption="فترة تجريبية سارية"
+              active={activeTab === 'users' && statusFilter === 'trial'}
+              onClick={() => {
+                setActiveTab('users');
+                setStatusFilter('trial');
+                setPage(1);
+              }}
+            />
 
-            {/* 3. Estimated MRR */}
-            <div className="ccms-stat-box" style={{ borderTop: '1px solid #00c2ff' }}>
-              <div className="stat-box-header">
-                <span className="stat-box-label">تقدير الدخل الشهري (MRR)</span>
-                <span className="material-symbols-outlined stat-icon" style={{ color: '#00c2ff' }}>
-                  payments
-                </span>
-              </div>
-              <div className="stat-box-value-row">
-                <span className="stat-box-val">{stats.estimatedMRR.toLocaleString('ar-EG')}</span>
-                <span className="stat-box-unit">جنيه</span>
-              </div>
-              <div className="stat-bottom-line" style={{ background: '#00c2ff', width: '75%', boxShadow: '0 0 10px #00c2ff' }} />
-            </div>
+            <KpiCard
+              icon="timer_off"
+              accent="#F59E0B"
+              title="منتهية"
+              value={<span className="text-2xl font-extrabold" style={{ color: '#fbbf24' }}>{overview.expired_trials}</span>}
+              caption="بانتظار التفعيل"
+              active={activeTab === 'users' && statusFilter === 'expired'}
+              onClick={() => {
+                setActiveTab('users');
+                setStatusFilter('expired');
+                setPage(1);
+              }}
+            />
 
-            {/* 4. Expiring / Alerts */}
-            <div className="ccms-stat-box" style={{ borderTop: '1px solid #f59e0b' }}>
-              <div className="stat-box-header">
-                <span className="stat-box-label">تنبيهات التجديد (خلال 5 أيام)</span>
-                <span className="material-symbols-outlined stat-icon" style={{ color: '#f59e0b' }}>
-                  hourglass_top
-                </span>
-              </div>
-              <div className="stat-box-value-row">
-                <span className="stat-box-val" style={{ color: stats.expiringSoon > 0 ? '#f59e0b' : '#fff' }}>
-                  {stats.expiringSoon}
-                </span>
-                <span className="stat-box-unit">{stats.trial} تجريبي | {stats.suspended} معطل</span>
-              </div>
-              <div className="stat-bottom-line" style={{ background: '#f59e0b', width: stats.expiringSoon > 0 ? '60%' : '15%', boxShadow: '0 0 10px #f59e0b' }} />
-            </div>
+            <KpiCard
+              icon="verified"
+              accent="#22C55E"
+              title="عملاء مشتركين"
+              value={<span className="text-2xl font-extrabold" style={{ color: '#4ade80' }}>{overview.paying_customers}</span>}
+              caption={`منهم ${overview.grandfathered_active} عميل سابق`}
+              active={activeTab === 'users' && statusFilter === 'active'}
+              onClick={() => {
+                setActiveTab('users');
+                setStatusFilter('active');
+                setPage(1);
+              }}
+            />
+
+            <KpiCard
+              icon="trending_up"
+              accent="#8B5CF6"
+              title="نسبة التحويل"
+              value={<span className="text-2xl font-extrabold" style={{ color: '#c4b5fd' }}>{overview.conversion_rate}%</span>}
+              caption="من تجريبي إلى مدفوع"
+            />
+
+            <KpiCard
+              icon="block"
+              accent="#EF4444"
+              title="محظورة"
+              value={<span className="text-2xl font-extrabold" style={{ color: '#f87171' }}>{overview.blocked_accounts}</span>}
+              caption="حسابات موقوفة"
+              active={activeTab === 'users' && statusFilter === 'blocked'}
+              onClick={() => {
+                setActiveTab('users');
+                setStatusFilter('blocked');
+                setPage(1);
+              }}
+            />
           </section>
         )}
 
-        {/* Main Tabs Navigation (matching app nav bar) */}
-        <div className="main-tabs-nav">
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'list' ? 'active' : ''}`}
-            onClick={() => setActiveTab('list')}
-          >
-            <span className="material-symbols-outlined">list_alt</span>
-            <span>قائمة الصالات والتراخيص</span>
-            {tenants.length > 0 && <span className="tab-count">{tenants.length}</span>}
-          </button>
-
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'add' ? 'active' : ''}`}
-            onClick={() => setActiveTab('add')}
-          >
-            <span className="material-symbols-outlined">add_circle</span>
-            <span>تسجيل صالة / مشترك جديد</span>
-          </button>
-
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === 'plans' ? 'active' : ''}`}
-            onClick={() => setActiveTab('plans')}
-          >
-            <span className="material-symbols-outlined">payments</span>
-            <span>باقات وأسعار الاشتراكات</span>
-          </button>
-        </div>
-
-        {/* TAB 1: TENANTS LIST */}
-        {activeTab === 'list' && (
-          <main className="tab-content-card animate-fade-in">
-            {/* Toolbar */}
-            <div className="table-toolbar">
-              <div className="search-and-filters">
-                <div className="search-box-wrapper">
-                  <span className="material-symbols-outlined search-icon">search</span>
+        {/* ═══════════════════════════════════════════════════════════════════
+            TAB 1: USERS & TENANTS (Desktop Table + Mobile Cards)
+           ═══════════════════════════════════════════════════════════════════ */}
+        {activeTab === 'users' && (
+          <section className="sa-panel overflow-hidden">
+            {/* Search & Quick Filter Bar */}
+            <div className="p-3.5 sm:p-4 space-y-3" style={{ borderBottom: '1px solid var(--border-default)' }}>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {/* Search Input */}
+                <div className="relative flex-1">
+                  <span
+                    className="material-symbols-outlined absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    style={{ fontSize: '19px', color: 'var(--text-muted)' }}
+                  >
+                    search
+                  </span>
                   <input
                     type="text"
-                    placeholder="ابحث باسم الصالة، البريد، أو كود التنشيط..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="search-input"
+                    value={search}
+                    onChange={(e) => {
+                      setSearch(e.target.value);
+                      setPage(1);
+                    }}
+                    placeholder="ابحث باسم الكافيه، المالك، الإيميل، أو رقم الموبايل..."
+                    className="ccms-input pr-10 pl-9"
                   />
-                  {searchQuery && (
+                  {search && (
                     <button
                       type="button"
-                      onClick={() => setSearchQuery('')}
-                      className="clear-search-btn"
+                      onClick={() => {
+                        setSearch('');
+                        setPage(1);
+                      }}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md hover:bg-white/10"
+                      style={{ color: 'var(--text-muted)' }}
+                      aria-label="Clear search"
                     >
-                      <span className="material-symbols-outlined">close</span>
+                      <span className="material-symbols-outlined" style={{ fontSize: '17px' }}>close</span>
                     </button>
                   )}
                 </div>
 
-                <div className="status-filter-pills">
+                {/* Toolbar Buttons */}
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    className={`filter-btn ${statusFilter === 'all' && planFilter === 'all' ? 'active' : ''}`}
-                    onClick={() => {
-                      setStatusFilter('all');
-                      setPlanFilter('all');
-                    }}
+                    onClick={() => setShowAdvFilters((v) => !v)}
+                    className={`sa-ghost-btn flex-1 sm:flex-none ${showAdvFilters ? 'is-active' : ''}`}
                   >
-                    الكل ({tenants.length})
+                    <span className="material-symbols-outlined" style={{ fontSize: '17px' }}>filter_list</span>
+                    <span>فلاتر متقدمة</span>
                   </button>
 
                   <button
                     type="button"
-                    className={`filter-btn active-filter-btn ${statusFilter === 'active' ? 'active' : ''}`}
-                    onClick={() => setStatusFilter('active')}
+                    onClick={exportCsv}
+                    className="sa-ghost-btn flex-1 sm:flex-none"
                   >
-                    نشط ({stats.active})
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`filter-btn trial-filter-btn ${statusFilter === 'trial' ? 'active' : ''}`}
-                    onClick={() => setStatusFilter('trial')}
-                  >
-                    تجريبي ({stats.trial})
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`filter-btn expiring-filter-btn ${statusFilter === 'expiring' ? 'active' : ''}`}
-                    onClick={() => setStatusFilter('expiring')}
-                  >
-                    قاربت على الانتهاء ({stats.expiringSoon})
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`filter-btn suspended-filter-btn ${statusFilter === 'suspended' ? 'active' : ''}`}
-                    onClick={() => setStatusFilter('suspended')}
-                  >
-                    معطل ({stats.suspended})
+                    <span className="material-symbols-outlined" style={{ fontSize: '17px' }}>download</span>
+                    <span>تصدير CSV</span>
                   </button>
                 </div>
               </div>
 
-              <div className="toolbar-actions-group">
-                <button
-                  type="button"
-                  onClick={exportToCSV}
-                  disabled={tenants.length === 0}
-                  className="ccms-btn-app-secondary"
-                  title="تصدير السجلات إلى ملف Excel / CSV"
-                >
-                  <span className="material-symbols-outlined">download</span>
-                  تصدير Excel
-                </button>
+              {/* Quick Status Chips (horizontal scroll on mobile) */}
+              <div className="flex items-center gap-2 overflow-x-auto pb-1 sa-no-scrollbar">
+                {statusChips.map((chip) => {
+                  const isSel = statusFilter === chip.id;
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => {
+                        setStatusFilter(chip.id);
+                        setPage(1);
+                      }}
+                      className={`sa-filter-chip ${isSel ? 'is-active' : ''}`}
+                    >
+                      <span>{chip.label}</span>
+                      {typeof chip.count === 'number' && (
+                        <span className="sa-filter-count">{chip.count}</span>
+                      )}
+                    </button>
+                  );
+                })}
 
-                <button
-                  type="button"
-                  onClick={fetchTenants}
-                  disabled={listLoading || !adminSecret.trim()}
-                  className="ccms-btn-app-secondary"
-                  title="تحديث البيانات من السحابة"
-                >
-                  <span className={`material-symbols-outlined ${listLoading ? 'spin-anim' : ''}`}>
-                    refresh
-                  </span>
-                  تحديث
-                </button>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="sa-filter-reset"
+                  >
+                    <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>restart_alt</span>
+                    <span>مسح الفلاتر</span>
+                  </button>
+                )}
               </div>
+
+              {/* Collapsible Advanced Filters Row */}
+              {showAdvFilters && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2.5" style={{ borderTop: '1px solid var(--border-default)' }}>
+                  <div>
+                    <label className="sa-mini-label">الباقة</label>
+                    <select
+                      value={planFilter}
+                      onChange={(e) => {
+                        setPlanFilter(e.target.value);
+                        setPage(1);
+                      }}
+                      className="ccms-input text-xs"
+                    >
+                      <option value="all">كل الباقات</option>
+                      <option value="trial">تجريبي</option>
+                      {commercialCfg.plans.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name_ar} ({p.price} ج.م)
+                        </option>
+                      ))}
+                      <option value="grandfathered">عملاء سابقين</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="sa-mini-label">الترتيب حسب</label>
+                    <select
+                      value={`${sortBy}:${sortDir}`}
+                      onChange={(e) => {
+                        const [sb, sd] = e.target.value.split(':');
+                        setSortBy(sb);
+                        setSortDir(sd as 'asc' | 'desc');
+                      }}
+                      className="ccms-input text-xs"
+                    >
+                      <option value="created_at:desc">الأحدث تسجيلاً</option>
+                      <option value="created_at:asc">الأقدم تسجيلاً</option>
+                      <option value="last_login_at:desc">آخر تسجيل دخول</option>
+                      <option value="last_seen_at:desc">آخر ظهور / مزامنة</option>
+                      <option value="expires_at:asc">الأقرب انتهاءً</option>
+                      <option value="name:asc">الاسم (أ-ي)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="sa-mini-label">من تاريخ التسجيل</label>
+                    <input
+                      type="date"
+                      value={dateFrom}
+                      onChange={(e) => {
+                        setDateFrom(e.target.value);
+                        setPage(1);
+                      }}
+                      className="ccms-input text-xs"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="sa-mini-label">إلى تاريخ التسجيل</label>
+                    <input
+                      type="date"
+                      value={dateTo}
+                      onChange={(e) => {
+                        setDateTo(e.target.value);
+                        setPage(1);
+                      }}
+                      className="ccms-input text-xs"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* Error Message */}
-            {listError && (
-              <div className="alert-banner error-banner">
-                <span className="material-symbols-outlined">error</span>
-                <span>{listError}</span>
-              </div>
-            )}
-
-            {/* States: Loading / Empty / Data Table */}
-            {listLoading && tenants.length === 0 ? (
-              <div className="empty-state-box">
-                <div className="spinner-large" />
-                <h4>جاري الاتصال بالسحابة وجلب بيانات المشتركين...</h4>
-                <p>يتم الآن التحقق من رمز المطور السري واسترداد التراخيص وقواعد البيانات.</p>
+            {/* Loading / Empty States */}
+            {loading && tenants.length === 0 ? (
+              <div className="py-16 text-center space-y-2" style={{ color: 'var(--text-secondary)' }}>
+                <span className="material-symbols-outlined animate-spin" style={{ fontSize: '28px', color: 'var(--accent-cyan)' }}>
+                  progress_activity
+                </span>
+                <div className="text-sm">جاري تحميل بيانات العملاء...</div>
               </div>
             ) : tenants.length === 0 ? (
-              <div className="empty-state-box">
-                <span className="material-symbols-outlined empty-icon">cloud_off</span>
-                <h4>لا توجد بيانات صالات معروضة</h4>
-                <p>أدخل رمز مرور المطور السري في الأعلى ثم اضغط على زر "ربط وجلب الصالات".</p>
-              </div>
-            ) : filteredTenants.length === 0 ? (
-              <div className="empty-state-box">
-                <span className="material-symbols-outlined empty-icon">search_off</span>
-                <h4>لم يتم العثور على أي نتائج مطابقة</h4>
-                <p>جرب تعديل كلمة البحث أو إزالة الفلاتر المحددة.</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setStatusFilter('all');
-                    setPlanFilter('all');
-                  }}
-                  className="ccms-btn-app-secondary"
-                  style={{ marginTop: '12px' }}
-                >
-                  إعادة ضبط الفلاتر
-                </button>
+              <div className="py-16 text-center space-y-2" style={{ color: 'var(--text-secondary)' }}>
+                <span className="material-symbols-outlined" style={{ fontSize: '34px', color: 'var(--text-muted)' }}>
+                  search_off
+                </span>
+                <div className="text-sm font-semibold">لا توجد نتائج مطابقة للبحث الحالي</div>
+                {hasActiveFilters && (
+                  <button type="button" onClick={resetFilters} className="sa-ghost-btn mt-2">
+                    عرض جميع العملاء
+                  </button>
+                )}
               </div>
             ) : (
-              <div className="table-responsive-wrapper">
-                <table className="tenants-data-table">
-                  <thead>
-                    <tr>
-                      <th>اسم الصالة / الكافيه</th>
-                      <th>البريد الإلكتروني</th>
-                      <th>كود التنشيط (Tenant ID)</th>
-                      <th>باقة الاشتراك</th>
-                      <th>الحالة والصلاحية</th>
-                      <th>الإجراءات والعمليات</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredTenants.map(tenant => {
-                      const isUpdating = updatingId === tenant.id;
-                      const isCopied = copiedId === tenant.id;
-                      const isSnippetCopied = copiedSnippetId === tenant.id;
-                      const planInfo = getPlanInfo(tenant.plan);
-                      const daysRemaining = calculateDaysRemaining(tenant.expires_at);
-
-                      return (
-                        <tr key={tenant.id} className={isUpdating ? 'row-updating' : ''}>
-                          {/* Café Identity */}
-                          <td>
-                            <div className="cafe-identity-cell">
-                              <div className="cafe-avatar-box">
-                                <span className="material-symbols-outlined">sports_esports</span>
+              <>
+                {/* ── DESKTOP TABLE VIEW (lg+) ── */}
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-right text-sm border-collapse">
+                    <thead>
+                      <tr className="sa-table-head">
+                        <th className="px-4 py-3.5">الكافيه والمالك</th>
+                        <th className="px-4 py-3.5">التواصل (واتساب)</th>
+                        <th className="px-4 py-3.5">التسجيل</th>
+                        <th className="px-4 py-3.5">الحالة</th>
+                        <th className="px-4 py-3.5">الباقة / الانتهاء</th>
+                        <th className="px-4 py-3.5">آخر نشاط</th>
+                        <th className="px-4 py-3.5">الإصدار</th>
+                        <th className="px-4 py-3.5 text-center">إدارة</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {tenants.map((t) => {
+                        const sm = statusMeta(t.status);
+                        const initial = (t.name || t.owner_full_name || 'C').trim().charAt(0).toUpperCase();
+                        return (
+                          <tr
+                            key={t.id}
+                            className="sa-table-row"
+                            onClick={() => openDetail(t.id)}
+                          >
+                            <td className="px-4 py-3.5">
+                              <div className="flex items-center gap-3">
+                                <div className="sa-avatar">{initial}</div>
+                                <div className="min-w-0">
+                                  <div className="font-bold text-white flex items-center gap-1.5 flex-wrap">
+                                    <span className="truncate max-w-[200px]">{t.name}</span>
+                                    {t.is_grandfathered && <span className="sa-tag-purple">سابق</span>}
+                                    {t.has_duplicate_signal && (
+                                      <span className="sa-tag-amber" title="إشارة تكرار للتجربة">تكرار</span>
+                                    )}
+                                  </div>
+                                  <div className="text-xs truncate max-w-[220px]" style={{ color: 'var(--text-secondary)' }}>
+                                    {t.owner_full_name}
+                                  </div>
+                                </div>
                               </div>
-                              <div className="cafe-name-group">
-                                <strong className="cafe-title">{tenant.name}</strong>
-                                <span className="cafe-badge">سحابة معتمدة</span>
+                            </td>
+
+                            <td className="px-4 py-3.5" onClick={(e) => e.stopPropagation()}>
+                              <div className="text-xs font-mono text-white/90 truncate max-w-[220px]" dir="ltr" style={{ textAlign: 'right' }}>
+                                {t.owner_email}
                               </div>
-                            </div>
-                          </td>
+                              {t.phone ? (
+                                <div className="mt-1.5 flex items-center gap-2">
+                                  <span className="text-xs font-mono" style={{ color: 'var(--text-secondary)' }} dir="ltr">
+                                    {t.phone}
+                                  </span>
+                                  {t.whatsapp_url && (
+                                    <a
+                                      href={t.whatsapp_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="sa-wa-pill"
+                                      title="مراسلة على واتساب"
+                                    >
+                                      <WhatsAppIcon size={13} />
+                                      <span>واتساب</span>
+                                    </a>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>بدون رقم</span>
+                              )}
+                            </td>
 
-                          {/* Owner Email */}
-                          <td>
-                            <div className="owner-cell-info">
-                              <span className="material-symbols-outlined owner-icon">alternate_email</span>
-                              <span className="owner-email-text">{tenant.owner_email}</span>
-                            </div>
-                          </td>
+                            <td className="px-4 py-3.5 text-xs">
+                              <div className="text-white/90">{fmtDate(t.created_at)}</div>
+                              <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                                {t.signup_source === 'self_service' ? 'تسجيل ذاتي' : 'إضافة يدوية'}
+                              </div>
+                            </td>
 
-                          {/* Tenant ID Badge */}
-                          <td>
-                            <div
-                              className={`tenant-id-pill ${isCopied ? 'copied' : ''}`}
-                              onClick={() => copyToClipboard(tenant.id, tenant.id)}
-                              title="انقر لنسخ كود التنشيط كاملاً"
-                            >
-                              <span className="material-symbols-outlined copy-icon">
-                                {isCopied ? 'check' : 'content_copy'}
+                            <td className="px-4 py-3.5">
+                              <span
+                                className="sa-status-badge"
+                                style={{ background: sm.bg, color: sm.text, borderColor: sm.border }}
+                              >
+                                <span className="sa-status-dot" style={{ background: sm.dot }} />
+                                {sm.label}
                               </span>
-                              <code>{isCopied ? 'تم النسخ!' : `${tenant.id.slice(0, 8)}...${tenant.id.slice(-4)}`}</code>
-                            </div>
-                          </td>
-
-                          {/* Subscription Plan Badge */}
-                          <td>
-                            <div className={`plan-badge-tag ${planInfo.badgeColor}`}>
-                              <span className="material-symbols-outlined">{planInfo.icon}</span>
-                              <div className="plan-tag-text">
-                                <strong>{planInfo.name}</strong>
-                                <small>
-                                  {planInfo.price > 0
-                                    ? `${planInfo.price} ${planInfo.currency} (${planInfo.periodText})`
-                                    : 'مجاناً'}
-                                </small>
-                              </div>
-                            </div>
-                          </td>
-
-                          {/* Status & Expiry Days */}
-                          <td>
-                            <div className="status-cell-wrapper">
-                              <div className="status-dropdown-wrapper">
-                                <select
-                                  value={tenant.status}
-                                  onChange={(e) => handleQuickStatusChange(tenant.id, e.target.value as StatusType)}
-                                  className={`status-select ${tenant.status}`}
-                                  disabled={isUpdating}
-                                >
-                                  <option value="active">● نشط / مدفوع</option>
-                                  <option value="trial">● تجريبي (يومين)</option>
-                                  <option value="suspended">● معطل / مقفل</option>
-                                </select>
-                              </div>
-
-                              {/* Days Remaining Pill */}
-                              {daysRemaining !== null && (
-                                <div
-                                  className={`days-pill ${daysRemaining > 7
-                                      ? 'green'
-                                      : daysRemaining > 0
-                                        ? 'amber'
-                                        : daysRemaining === 0
-                                          ? 'rose-alert'
-                                          : 'expired'
-                                    }`}
-                                >
-                                  <span className="material-symbols-outlined">schedule</span>
-                                  {daysRemaining > 0
-                                    ? `متبقي ${daysRemaining} يوم`
-                                    : daysRemaining === 0
-                                      ? 'ينتهي اليوم!'
-                                      : `منتهي منذ ${Math.abs(daysRemaining)} يوم`}
+                              {t.days_remaining !== null && (t.status === 'trial' || t.status === 'active') && (
+                                <div className="text-[11px] mt-1" style={{ color: 'var(--text-secondary)' }}>
+                                  متبقي {t.days_remaining} يوم
                                 </div>
                               )}
-                            </div>
-                          </td>
+                            </td>
 
-                          {/* Actions */}
-                          <td>
-                            <div className="action-buttons-flex">
-                              {/* Edit / Renew Modal */}
+                            <td className="px-4 py-3.5 text-xs">
+                              <div className="font-semibold text-white/90">{planLabel(t.plan, commercialCfg.plans)}</div>
+                              {t.plan === 'permanent' ? (
+                                <div className="text-[11px] mt-0.5" style={{ color: '#c4b5fd' }}>دائم بلا انتهاء</div>
+                              ) : t.plan_ends_at ? (
+                                <div className="text-[11px] mt-0.5" style={{ color: '#4ade80' }}>
+                                  ينتهي: {fmtDate(t.plan_ends_at)}
+                                </div>
+                              ) : t.trial_ends_at ? (
+                                <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                                  تجربة حتى: {fmtDate(t.trial_ends_at)}
+                                </div>
+                              ) : null}
+                            </td>
+
+                            <td className="px-4 py-3.5 text-xs">
+                              <div className="text-white/85">دخول: {fmtDateTime(t.last_login_at)}</div>
+                              <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                                مزامنة: {fmtDateTime(t.last_sync_at || t.last_seen_at)}
+                              </div>
+                            </td>
+
+                            <td className="px-4 py-3.5 text-xs font-mono" style={{ color: 'var(--text-secondary)' }}>
+                              {t.last_app_version ? `v${t.last_app_version}` : '—'}
+                            </td>
+
+                            <td className="px-4 py-3.5 text-center" onClick={(e) => e.stopPropagation()}>
                               <button
                                 type="button"
-                                onClick={() => openEditModal(tenant)}
-                                className="action-icon-btn edit"
-                                title="تجديد أو ترقية الباقة وتعديل المهلة"
+                                onClick={() => openDetail(t.id)}
+                                className="sa-manage-btn"
                               >
-                                <span className="material-symbols-outlined">edit_calendar</span>
-                                <span>تجديد / ترقية</span>
+                                <span>التفاصيل</span>
+                                <span className="material-symbols-outlined" style={{ fontSize: '15px' }}>chevron_left</span>
                               </button>
-
-                              {/* WhatsApp Share */}
-                              <button
-                                type="button"
-                                onClick={() => shareViaWhatsApp(tenant)}
-                                className="action-icon-btn whatsapp"
-                                title="إرسال بيانات التنشيط عبر واتساب"
-                              >
-                                <span className="material-symbols-outlined">chat</span>
-                                <span>واتساب</span>
-                              </button>
-
-                              {/* Copy Snippet */}
-                              <button
-                                type="button"
-                                onClick={() => copyActivationSnippet(tenant)}
-                                className={`action-icon-btn copy ${isSnippetCopied ? 'done' : ''}`}
-                                title="نسخ رسالة التنشيط كاملة"
-                              >
-                                <span className="material-symbols-outlined">
-                                  {isSnippetCopied ? 'done_all' : 'share'}
-                                </span>
-                                <span>{isSnippetCopied ? 'تم النسخ!' : 'نسخ الرسالة'}</span>
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </main>
-        )}
-
-        {/* TAB 2: ADD NEW TENANT */}
-        {activeTab === 'add' && (
-          <main className="tab-content-card animate-fade-in">
-            <div className="add-tenant-layout">
-              {/* Left Column: Form */}
-              <div className="add-form-column">
-                <div className="form-heading-block">
-                  <h2>تسجيل صالة ألعاب ومشترك جديد</h2>
-                  <p>اختر الباقة المناسبة وقم بتوليد كود التنشيط وحساب المالك فوراً في خطوة واحدة.</p>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
 
-                {addError && (
-                  <div className="alert-banner error-banner">
-                    <span className="material-symbols-outlined">error</span>
-                    <span>{addError}</span>
-                  </div>
-                )}
-
-                <form onSubmit={handleRegister} className="tenant-register-form">
-                  {/* Interactive Plan Selector Cards */}
-                  <div className="form-section-title">
-                    <span className="material-symbols-outlined">loyalty</span>
-                    <span>1. اختر باقة الاشتراك المطلوبة:</span>
-                  </div>
-
-                  <div className="plans-selector-grid">
-                    {SUBSCRIPTION_PLANS.map((plan) => {
-                      const isSelected = selectedPlan === plan.id;
-                      return (
-                        <div
-                          key={plan.id}
-                          className={`plan-select-card ${isSelected ? 'selected' : ''} ${plan.badgeColor}`}
-                          onClick={() => setSelectedPlan(plan.id)}
-                        >
-                          <div className="card-selection-indicator">
-                            <span className="material-symbols-outlined">
-                              {isSelected ? 'check_circle' : 'radio_button_unchecked'}
-                            </span>
-                          </div>
-
-                          <div className="plan-card-icon">
-                            <span className="material-symbols-outlined">{plan.icon}</span>
-                          </div>
-
-                          <div className="plan-card-info">
-                            <h4 className="plan-card-title">{plan.name}</h4>
-                            <p className="plan-card-sub">{plan.subtitle}</p>
-                            <div className="plan-card-price">
-                              <strong>
-                                {plan.price > 0 ? `${plan.price} ${plan.currency}` : 'مجاناً'}
-                              </strong>
-                              <small>/{plan.periodText}</small>
+                {/* ── MOBILE & TABLET CARD LIST (< lg) ── */}
+                <div className="lg:hidden p-3 space-y-3">
+                  {tenants.map((t) => {
+                    const sm = statusMeta(t.status);
+                    const initial = (t.name || t.owner_full_name || 'C').trim().charAt(0).toUpperCase();
+                    return (
+                      <div
+                        key={t.id}
+                        className="sa-mobile-card"
+                        onClick={() => openDetail(t.id)}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="sa-avatar">{initial}</div>
+                            <div className="min-w-0">
+                              <div className="font-bold text-white text-sm flex items-center gap-1.5 flex-wrap">
+                                <span className="truncate">{t.name}</span>
+                                {t.is_grandfathered && <span className="sa-tag-purple">سابق</span>}
+                                {t.has_duplicate_signal && <span className="sa-tag-amber">تكرار</span>}
+                              </div>
+                              <div className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                                {t.owner_full_name}
+                              </div>
                             </div>
                           </div>
 
-                          {plan.isPopular && <span className="tag-pill-badge popular">الأكثر طلباً</span>}
-                          {plan.isBestValue && <span className="tag-pill-badge best">VIP توفير هائل</span>}
-                          {plan.isMobileOnly && <span className="tag-pill-badge mobile">📱 موبايل فقط</span>}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Cafe & Owner Information */}
-                  <div className="form-section-title" style={{ marginTop: '24px' }}>
-                    <span className="material-symbols-outlined">badge</span>
-                    <span>2. بيانات الصالة والمالك:</span>
-                  </div>
-
-                  <div className="form-grid-2col">
-                    <div className="input-group">
-                      <label>اسم صالة الألعاب / الكافيه <span className="req">*</span></label>
-                      <div className="input-with-icon">
-                        <span className="material-symbols-outlined input-affix-icon">store</span>
-                        <input
-                          type="text"
-                          placeholder="مثال: GameZone Cyber Arena"
-                          value={tenantName}
-                          onChange={(e) => setTenantName(e.target.value)}
-                          required
-                          className="modern-input"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="input-group">
-                      <label>الاسم الكامل للمالك <span className="req">*</span></label>
-                      <div className="input-with-icon">
-                        <span className="material-symbols-outlined input-affix-icon">person</span>
-                        <input
-                          type="text"
-                          placeholder="مثال: محمد علي"
-                          value={ownerFullName}
-                          onChange={(e) => setOwnerFullName(e.target.value)}
-                          required
-                          className="modern-input"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="form-grid-2col">
-                    <div className="input-group">
-                      <label>البريد الإلكتروني لتسجيل الدخول <span className="req">*</span></label>
-                      <div className="input-with-icon">
-                        <span className="material-symbols-outlined input-affix-icon">alternate_email</span>
-                        <input
-                          type="email"
-                          placeholder="owner@cafe.com"
-                          value={ownerEmail}
-                          onChange={(e) => setOwnerEmail(e.target.value)}
-                          required
-                          className="modern-input"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="input-group">
-                      <div className="label-with-button">
-                        <label>كلمة مرور المالك <span className="req">*</span></label>
-                        <button
-                          type="button"
-                          onClick={generateRandomPassword}
-                          className="btn-text-gen"
-                        >
-                          توليد كلمة سر
-                        </button>
-                      </div>
-                      <div className="input-with-icon">
-                        <span className="material-symbols-outlined input-affix-icon">lock</span>
-                        <input
-                          type={showFormPassword ? 'text' : 'password'}
-                          placeholder="كلمة مرور الدخول للمالك..."
-                          value={ownerPassword}
-                          onChange={(e) => setOwnerPassword(e.target.value)}
-                          required
-                          className="modern-input"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowFormPassword(!showFormPassword)}
-                          className="btn-toggle-eye"
-                        >
-                          <span className="material-symbols-outlined">
-                            {showFormPassword ? 'visibility_off' : 'visibility'}
+                          <span
+                            className="sa-status-badge shrink-0"
+                            style={{ background: sm.bg, color: sm.text, borderColor: sm.border }}
+                          >
+                            <span className="sa-status-dot" style={{ background: sm.dot }} />
+                            {sm.label}
                           </span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
+                        </div>
 
-                  {/* Expiry Date Customization */}
-                  <div className="form-grid-2col" style={{ marginTop: '8px' }}>
-                    <div className="input-group">
-                      <label>تاريخ انتهاء صلاحية الاشتراك المبدئي</label>
-                      <div className="input-with-icon">
-                        <span className="material-symbols-outlined input-affix-icon">event</span>
-                        <input
-                          type="date"
-                          value={customExpiryDate}
-                          onChange={(e) => setCustomExpiryDate(e.target.value)}
-                          className="modern-input"
-                        />
-                      </div>
-                      <span className="field-hint">
-                        💡 تم ضبطه تلقائياً حسب باقة ({getPlanInfo(selectedPlan).name}) لمدة {getPlanInfo(selectedPlan).durationDays} يوم.
-                      </span>
-                    </div>
+                        <div className="sa-mobile-meta-grid">
+                          <div>
+                            <span className="sa-mobile-k">البريد الإلكتروني</span>
+                            <div className="text-xs font-mono text-white/90 truncate" dir="ltr" style={{ textAlign: 'right' }}>
+                              {t.owner_email}
+                            </div>
+                          </div>
+                          <div>
+                            <span className="sa-mobile-k">الباقة / الانتهاء</span>
+                            <div className="text-xs font-semibold text-white/90">
+                              {planLabel(t.plan, commercialCfg.plans)}
+                            </div>
+                            {t.days_remaining !== null && (t.status === 'trial' || t.status === 'active') && (
+                              <div className="text-[11px]" style={{ color: 'var(--accent-cyan)' }}>
+                                متبقي {t.days_remaining} يوم
+                              </div>
+                            )}
+                          </div>
+                          <div>
+                            <span className="sa-mobile-k">تاريخ التسجيل</span>
+                            <div className="text-xs text-white/85">{fmtDate(t.created_at)}</div>
+                          </div>
+                          <div>
+                            <span className="sa-mobile-k">آخر دخول</span>
+                            <div className="text-xs text-white/85">{fmtDateTime(t.last_login_at)}</div>
+                          </div>
+                        </div>
 
-                    <div className="input-group">
-                      <label>حالة الاشتراك المبدئية</label>
-                      <div className="status-radio-group">
-                        <label className={`status-radio-card ${selectedStatus === 'active' ? 'checked active' : ''}`}>
-                          <input
-                            type="radio"
-                            name="init_status"
-                            checked={selectedStatus === 'active'}
-                            onChange={() => setSelectedStatus('active')}
-                          />
-                          <span>نشط ومفعّل</span>
-                        </label>
+                        <div className="flex items-center gap-2 pt-2.5" style={{ borderTop: '1px solid var(--border-default)' }} onClick={(e) => e.stopPropagation()}>
+                          {t.whatsapp_url ? (
+                            <a
+                              href={t.whatsapp_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="sa-wa-mobile-btn"
+                            >
+                              <WhatsAppIcon size={16} />
+                              <span dir="ltr">{t.phone}</span>
+                            </a>
+                          ) : (
+                            <span className="text-xs px-2" style={{ color: 'var(--text-muted)' }}>بدون موبايل</span>
+                          )}
 
-                        <label className={`status-radio-card ${selectedStatus === 'trial' ? 'checked trial' : ''}`}>
-                          <input
-                            type="radio"
-                            name="init_status"
-                            checked={selectedStatus === 'trial'}
-                            onChange={() => setSelectedStatus('trial')}
-                          />
-                          <span>فترة تجريبية (يومين)</span>
-                        </label>
-
-                        <label className={`status-radio-card ${selectedStatus === 'suspended' ? 'checked suspended' : ''}`}>
-                          <input
-                            type="radio"
-                            name="init_status"
-                            checked={selectedStatus === 'suspended'}
-                            onChange={() => setSelectedStatus('suspended')}
-                          />
-                          <span>معطل / مقفل</span>
-                        </label>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Submit Button */}
-                  <button
-                    type="submit"
-                    disabled={addLoading}
-                    className="btn-submit-registration"
-                  >
-                    <span className={`material-symbols-outlined ${addLoading ? 'spin-anim' : ''}`}>
-                      {addLoading ? 'progress_activity' : 'cloud_upload'}
-                    </span>
-                    {addLoading ? 'جاري تهيئة قاعدة البيانات وإنشاء الترخيص...' : 'تسجيل الصالة وإصدار الترخيص السحابي'}
-                  </button>
-                </form>
-              </div>
-
-              {/* Right Column: Live License Preview & Success Kit */}
-              <div className="preview-license-column">
-                <div className="preview-box-header">
-                  <span className="material-symbols-outlined">badge</span>
-                  <span>معاينة بطاقة الترخيص الرقمية</span>
-                </div>
-
-                {/* Digital Cyber Card */}
-                <div className={`digital-license-card ${getPlanInfo(selectedPlan).badgeColor}`}>
-                  <div className="card-top-bar">
-                    <div className="card-logo-pill">
-                      <span className="material-symbols-outlined">sports_esports</span>
-                      <span>CCMS CLOUD LICENSE</span>
-                    </div>
-                    <div className={`card-status-badge ${selectedStatus}`}>
-                      {selectedStatus === 'active'
-                        ? 'نشط / مدفوع'
-                        : selectedStatus === 'trial'
-                          ? 'فترة تجريبية (يومين)'
-                          : 'معطل'}
-                    </div>
-                  </div>
-
-                  <div className="card-body-content">
-                    <h3 className="card-tenant-name">{tenantName.trim() || 'اسم صالة الألعاب'}</h3>
-                    <div className="card-owner-line">
-                      <span className="material-symbols-outlined">person</span>
-                      <span>{ownerFullName.trim() || 'اسم المالك المسؤول'}</span>
-                    </div>
-                    <div className="card-email-line">
-                      <span className="material-symbols-outlined">mail</span>
-                      <span>{ownerEmail.trim() || 'owner@cafe.com'}</span>
-                    </div>
-                  </div>
-
-                  <div className="card-plan-highlight">
-                    <div className="highlight-plan-title">
-                      <span className="material-symbols-outlined">{getPlanInfo(selectedPlan).icon}</span>
-                      <span>{getPlanInfo(selectedPlan).name}</span>
-                    </div>
-                    <div className="highlight-plan-price">
-                      {getPlanInfo(selectedPlan).price > 0
-                        ? `${getPlanInfo(selectedPlan).price} ج.م`
-                        : 'مجاناً'}
-                    </div>
-                  </div>
-
-                  <div className="card-bottom-footer">
-                    <div className="card-id-block">
-                      <small>TENANT ID</small>
-                      <code>{newTenantInfo ? newTenantInfo.id : 'XXXXXXXX-XXXX-XXXX-XXXX'}</code>
-                    </div>
-                    <div className="card-expiry-block">
-                      <small>EXPIRES AT</small>
-                      <span>{customExpiryDate || '---'}</span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Success Card After Registration */}
-                {newTenantInfo && (
-                  <div className="success-kit-card animate-pop">
-                    <div className="success-kit-header">
-                      <span className="material-symbols-outlined success-icon">verified</span>
-                      <div>
-                        <h4>تم إنشاء الصالة وحساب المالك بنجاح!</h4>
-                        <p>يمكنك الآن مشاركة كود التنشيط وبيانات الدخول فوراً مع العميل.</p>
-                      </div>
-                    </div>
-
-                    <div className="credentials-list">
-                      <div className="credential-row">
-                        <span className="cred-title">كود التنشيط (Tenant ID):</span>
-                        <div className="cred-val-box">
-                          <code>{newTenantInfo.id}</code>
                           <button
                             type="button"
-                            onClick={() => copyToClipboard(newTenantInfo.id, 'new_created')}
-                            className="btn-copy-mini"
+                            onClick={() => openDetail(t.id)}
+                            className="sa-manage-btn mr-auto"
                           >
-                            <span className="material-symbols-outlined">
-                              {copiedId === 'new_created' ? 'check' : 'content_copy'}
-                            </span>
-                            {copiedId === 'new_created' ? 'تم النسخ' : 'نسخ'}
+                            <span>التفاصيل والتحكم</span>
+                            <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>chevron_left</span>
                           </button>
                         </div>
                       </div>
-
-                      <div className="credential-row">
-                        <span className="cred-title">البريد الإلكتروني:</span>
-                        <strong>{newTenantInfo.owner_email}</strong>
-                      </div>
-
-                      {newTenantInfo.pass && (
-                        <div className="credential-row">
-                          <span className="cred-title">كلمة المرور:</span>
-                          <code className="pass-pill">{newTenantInfo.pass}</code>
-                        </div>
-                      )}
-
-                      <div className="credential-row">
-                        <span className="cred-title">الباقة المفعّلة:</span>
-                        <span className="plan-name-tag">{getPlanInfo(newTenantInfo.plan).name}</span>
-                      </div>
-                    </div>
-
-                    <div className="success-actions-row">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          shareViaWhatsApp({
-                            id: newTenantInfo.id,
-                            name: newTenantInfo.name,
-                            owner_email: newTenantInfo.owner_email,
-                            status: selectedStatus,
-                            plan: newTenantInfo.plan,
-                            expires_at: newTenantInfo.expires_at,
-                            created_at: new Date().toISOString(),
-                          })
-                        }
-                        className="btn-whatsapp-share"
-                      >
-                        <span className="material-symbols-outlined">chat</span>
-                        إرسال للعميل عبر واتساب
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          copyActivationSnippet({
-                            id: newTenantInfo.id,
-                            name: newTenantInfo.name,
-                            owner_email: newTenantInfo.owner_email,
-                            status: selectedStatus,
-                            plan: newTenantInfo.plan,
-                            expires_at: newTenantInfo.expires_at,
-                            created_at: new Date().toISOString(),
-                          })
-                        }
-                        className="btn-copy-all"
-                      >
-                        <span className="material-symbols-outlined">content_copy</span>
-                        نسخ رسالة التنشيط
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </main>
-        )}
-
-        {/* TAB 3: PRICING MATRIX REFERENCE */}
-        {activeTab === 'plans' && (
-          <main className="tab-content-card animate-fade-in">
-            <div className="plans-matrix-header">
-              <h2>مصفوفة باقات وخطط اشتراك برنامج الصالات السحابي</h2>
-              <p>استعراض شامل لكافة باقات الأسعار المعتمدة ومميزاتها ونطاق صلاحياتها.</p>
-            </div>
-
-            <div className="plans-showcase-grid">
-              {SUBSCRIPTION_PLANS.map((plan) => (
-                <div
-                  key={plan.id}
-                  className={`plan-showcase-card ${plan.badgeColor} ${plan.isPopular ? 'popular' : ''} ${plan.isBestValue ? 'best-value' : ''
-                    }`}
-                >
-                  {plan.isPopular && <div className="featured-banner">الباقة الأكثر طلباً ⭐</div>}
-                  {plan.isBestValue && <div className="featured-banner gold">أعلى قيمة وأقصى توفير 👑</div>}
-                  {plan.isMobileOnly && <div className="featured-banner purple">📱 مخصصة للموبايل فقط</div>}
-
-                  <div className="showcase-card-top">
-                    <div className="showcase-icon-box">
-                      <span className="material-symbols-outlined">{plan.icon}</span>
-                    </div>
-                    <h3 className="showcase-title">{plan.name}</h3>
-                    <p className="showcase-subtitle">{plan.subtitle}</p>
-
-                    <div className="showcase-price-box">
-                      <span className="currency-val">
-                        {plan.price > 0 ? plan.price : 'مجاناً'}
-                      </span>
-                      {plan.price > 0 && <span className="currency-unit">{plan.currency}</span>}
-                      <span className="period-unit">/ {plan.periodText}</span>
-                    </div>
-                  </div>
-
-                  <p className="showcase-desc">{plan.description}</p>
-
-                  <div className="showcase-features-list">
-                    <h5>المميزات المشمولة:</h5>
-                    <ul>
-                      {plan.features.map((feat, idx) => (
-                        <li key={idx}>
-                          <span className="material-symbols-outlined check-icon">check_circle</span>
-                          <span>{feat}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  <div className="showcase-footer">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedPlan(plan.id);
-                        setActiveTab('add');
-                      }}
-                      className="btn-select-for-add"
-                    >
-                      تسجيل صالة بهذه الباقة
-                    </button>
-                  </div>
+                    );
+                  })}
                 </div>
-              ))}
-            </div>
-          </main>
-        )}
-      </div>
+              </>
+            )}
 
-      {/* EDIT / RENEWAL MODAL */}
-      {editingTenant && (
-        <div className="modal-overlay" onClick={() => setEditingTenant(null)}>
-          <div className="modal-container" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div className="modal-header-title">
-                <span className="material-symbols-outlined modal-header-icon">edit_calendar</span>
-                <div>
-                  <h3>إدارة وتجديد اشتراك الصالة</h3>
-                  <p>{editingTenant.name} ({editingTenant.owner_email})</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingTenant(null)}
-                className="btn-close-modal"
+            {/* Pagination */}
+            {pagination.totalPages > 1 && (
+              <div
+                className="px-4 py-3 flex items-center justify-between text-xs"
+                style={{ borderTop: '1px solid var(--border-default)', color: 'var(--text-secondary)' }}
               >
-                <span className="material-symbols-outlined">close</span>
-              </button>
+                <span>
+                  صفحة {pagination.page} من {pagination.totalPages} (إجمالي {pagination.total})
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="sa-ghost-btn py-1.5 px-3 disabled:opacity-40"
+                  >
+                    السابق
+                  </button>
+                  <button
+                    type="button"
+                    disabled={page >= pagination.totalPages}
+                    onClick={() => setPage((p) => p + 1)}
+                    className="sa-ghost-btn py-1.5 px-3 disabled:opacity-40"
+                  >
+                    التالي
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* ═══════════════════════════════════════════════════════════════════
+            TAB 2: MANUAL REGISTER TENANT
+           ═══════════════════════════════════════════════════════════════════ */}
+        {activeTab === 'add' && (
+          <section className="max-w-2xl mx-auto sa-panel p-5 sm:p-6">
+            <div className="flex items-center gap-3 mb-5 pb-4" style={{ borderBottom: '1px solid var(--border-default)' }}>
+              <div className="sa-section-icon" style={{ background: 'rgba(0, 194, 255, 0.12)', color: '#00C2FF' }}>
+                <span className="material-symbols-outlined" style={{ fontSize: '22px' }}>add_business</span>
+              </div>
+              <div>
+                <h2 className="text-base font-extrabold text-white">تسجيل كافيه جديد يدوياً</h2>
+                <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  إنشاء حساب عميل وتفعيل باقته فوراً بدون الحاجة لانتظار كود OTP.
+                </p>
+              </div>
             </div>
 
-            <form onSubmit={handleSaveTenantEdit} className="modal-body-form">
-              {/* Plan Picker */}
-              <div className="modal-field">
-                <label>تغيير / ترقية باقة الاشتراك:</label>
-                <div className="modal-plans-grid">
-                  {SUBSCRIPTION_PLANS.map((p) => (
-                    <div
-                      key={p.id}
-                      className={`modal-plan-card ${editPlan === p.id ? 'active' : ''} ${p.badgeColor}`}
-                      onClick={() => {
-                        setEditPlan(p.id);
-                        if (p.id === 'trial') {
-                          setEditStatus('trial');
-                          addDaysToEditExpiry(2);
-                        } else {
-                          setEditStatus('active');
-                          addDaysToEditExpiry(p.durationDays);
-                        }
-                      }}
-                    >
-                      <div className="modal-plan-title">
-                        <span className="material-symbols-outlined">{p.icon}</span>
-                        <strong>{p.name}</strong>
-                      </div>
-                      <div className="modal-plan-price">
-                        {p.price > 0 ? `${p.price} ${p.currency}` : 'مجاناً'} ({p.periodText})
-                      </div>
-                    </div>
-                  ))}
+            <form onSubmit={handleManualRegister} className="space-y-4">
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="sa-field-label">اسم الكافيه / الصالة *</label>
+                  <input
+                    required
+                    value={regCafeName}
+                    onChange={(e) => setRegCafeName(e.target.value)}
+                    placeholder="مثال: سايبر الأبطال"
+                    className="ccms-input"
+                  />
+                </div>
+                <div>
+                  <label className="sa-field-label">اسم المالك الكامل *</label>
+                  <input
+                    required
+                    value={regOwnerName}
+                    onChange={(e) => setRegOwnerName(e.target.value)}
+                    placeholder="مثال: أحمد محمد"
+                    className="ccms-input"
+                  />
                 </div>
               </div>
 
-              {/* Status Picker */}
-              <div className="modal-field">
-                <label>حالة الاشتراك الحالية:</label>
-                <div className="status-radio-group">
-                  <label className={`status-radio-card ${editStatus === 'active' ? 'checked active' : ''}`}>
-                    <input
-                      type="radio"
-                      name="edit_status"
-                      checked={editStatus === 'active'}
-                      onChange={() => setEditStatus('active')}
-                    />
-                    <span>نشط / مدفوع</span>
-                  </label>
-
-                  <label className={`status-radio-card ${editStatus === 'trial' ? 'checked trial' : ''}`}>
-                    <input
-                      type="radio"
-                      name="edit_status"
-                      checked={editStatus === 'trial'}
-                      onChange={() => setEditStatus('trial')}
-                    />
-                    <span>فترة تجريبية (يومين)</span>
-                  </label>
-
-                  <label className={`status-radio-card ${editStatus === 'suspended' ? 'checked suspended' : ''}`}>
-                    <input
-                      type="radio"
-                      name="edit_status"
-                      checked={editStatus === 'suspended'}
-                      onChange={() => setEditStatus('suspended')}
-                    />
-                    <span>معطل / مقفل</span>
-                  </label>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="sa-field-label">البريد الإلكتروني *</label>
+                  <input
+                    type="email"
+                    dir="ltr"
+                    required
+                    value={regOwnerEmail}
+                    onChange={(e) => setRegOwnerEmail(e.target.value)}
+                    placeholder="owner@cafe.com"
+                    className="ccms-input"
+                  />
+                </div>
+                <div>
+                  <label className="sa-field-label">رقم الموبايل / واتساب</label>
+                  <input
+                    dir="ltr"
+                    value={regOwnerPhone}
+                    onChange={(e) => setRegOwnerPhone(e.target.value)}
+                    placeholder="010xxxxxxxx"
+                    className="ccms-input"
+                  />
                 </div>
               </div>
 
-              {/* Quick Extend Buttons */}
-              <div className="modal-field">
-                <label>تمديد سريع للصلاحية:</label>
-                <div className="quick-extend-buttons">
-                  <button type="button" onClick={() => addDaysToEditExpiry(2)} className="btn-extend-chip">
-                    + يومين (تجريبي)
-                  </button>
-                  <button type="button" onClick={() => addDaysToEditExpiry(30)} className="btn-extend-chip">
-                    + شهر (30 يوم)
-                  </button>
-                  <button type="button" onClick={() => addDaysToEditExpiry(90)} className="btn-extend-chip">
-                    + 3 شهور (90 يوم)
-                  </button>
-                  <button type="button" onClick={() => addDaysToEditExpiry(365)} className="btn-extend-chip">
-                    + سنة (365 يوم)
-                  </button>
-                </div>
-              </div>
-
-              {/* Expiry Date Input */}
-              <div className="modal-field">
-                <label>تاريخ انتهاء الصلاحية المحدد:</label>
+              <div>
+                <label className="sa-field-label">كلمة المرور * (8 أحرف على الأقل)</label>
                 <input
-                  type="date"
-                  value={editExpiryDate}
-                  onChange={(e) => setEditExpiryDate(e.target.value)}
-                  className="modern-input"
                   required
+                  minLength={8}
+                  value={regOwnerPassword}
+                  onChange={(e) => setRegOwnerPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="ccms-input"
                 />
               </div>
 
-              <div className="modal-footer-actions">
+              <div className="grid sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="sa-field-label">الباقة</label>
+                  <select
+                    value={regPlan}
+                    onChange={(e) => setRegPlan(e.target.value)}
+                    className="ccms-input"
+                  >
+                    {commercialCfg.plans.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name_ar} — {p.price} {commercialCfg.currency_ar}
+                      </option>
+                    ))}
+                    <option value="trial">تجريبي ({licensingCfg.trial_days} أيام)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="sa-field-label">الحالة</label>
+                  <select
+                    value={regPlan === 'trial' ? 'trial' : regStatus}
+                    disabled={regPlan === 'trial'}
+                    onChange={(e) => setRegStatus(e.target.value as 'active' | 'trial')}
+                    className="ccms-input disabled:opacity-50"
+                  >
+                    <option value="active">نشط (Active)</option>
+                    <option value="trial">تجريبي (Trial)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="sa-field-label">تاريخ انتهاء مخصص</label>
+                  <input
+                    type="date"
+                    disabled={regPlan === 'permanent'}
+                    value={regPlan === 'permanent' ? '' : regExpiry}
+                    onChange={(e) => setRegExpiry(e.target.value)}
+                    className="ccms-input disabled:opacity-40"
+                  />
+                </div>
+              </div>
+
+              <button type="submit" disabled={regBusy} className="sa-primary-btn w-full">
+                <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>check_circle</span>
+                <span>{regBusy ? 'جاري التسجيل...' : 'إنشاء الكافيه وتفعيله الآن'}</span>
+              </button>
+            </form>
+          </section>
+        )}
+
+        {/* ═══════════════════════════════════════════════════════════════════
+            TAB 3: SETTINGS (PRICES, WHATSAPP, TRIAL & OFFLINE RULES)
+           ═══════════════════════════════════════════════════════════════════ */}
+        {activeTab === 'settings' && (
+          <form onSubmit={handleSaveSettings} className="max-w-4xl mx-auto space-y-5">
+            {/* Plans */}
+            <div className="sa-panel p-5 sm:p-6 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="sa-section-icon" style={{ background: 'rgba(0, 194, 255, 0.12)', color: '#00C2FF' }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: '20px' }}>payments</span>
+                </div>
+                <div>
+                  <h2 className="text-base font-extrabold text-white">باقات الاشتراك والأسعار</h2>
+                  <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                    تُعرض هذه الأسعار ديناميكياً في شاشة الاشتراك للمستخدمين وصفحة الهبوط
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3.5">
+                {commercialCfg.plans.map((p, idx) => (
+                  <div key={p.id} className="sa-subcard space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="sa-chip-cyan font-mono">{p.id}</span>
+                      <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                        {p.is_permanent ? 'ترخيص دائم' : `${p.duration_days} يوم`}
+                      </span>
+                    </div>
+                    <input
+                      value={p.name_ar}
+                      onChange={(e) => {
+                        const next = [...commercialCfg.plans];
+                        next[idx] = { ...p, name_ar: e.target.value };
+                        setCommercialCfg({ ...commercialCfg, plans: next });
+                      }}
+                      className="ccms-input text-sm"
+                      placeholder="الاسم بالعربي"
+                    />
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        value={p.price}
+                        onChange={(e) => {
+                          const next = [...commercialCfg.plans];
+                          next[idx] = { ...p, price: Number(e.target.value) || 0 };
+                          setCommercialCfg({ ...commercialCfg, plans: next });
+                        }}
+                        className="ccms-input w-32 font-extrabold"
+                      />
+                      <span className="text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                        جنيه مصري (EGP)
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* WhatsApp numbers */}
+            <div className="sa-panel p-5 sm:p-6 space-y-4">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-3">
+                  <div className="sa-section-icon" style={{ background: 'rgba(37, 211, 102, 0.14)', color: '#4ade80' }}>
+                    <WhatsAppIcon size={20} />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-extrabold text-white">أرقام الواتساب للدعم والتفعيل</h2>
+                    <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                      تظهر في شاشة التسجيل، شاشة الاشتراك، ونافذة الدعم الفني
+                    </p>
+                  </div>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setEditingTenant(null)}
-                  className="btn-modal-cancel"
+                  onClick={() =>
+                    setCommercialCfg({
+                      ...commercialCfg,
+                      whatsapp_numbers: [
+                        ...commercialCfg.whatsapp_numbers,
+                        { label: 'دعم جديد', label_en: 'Support', phone: '', wa: '' },
+                      ],
+                    })
+                  }
+                  className="sa-ghost-btn text-xs"
                 >
-                  إلغاء
-                </button>
-
-                <button
-                  type="submit"
-                  disabled={editLoading}
-                  className="btn-modal-save"
-                >
-                  <span className={`material-symbols-outlined ${editLoading ? 'spin-anim' : ''}`}>
-                    {editLoading ? 'progress_activity' : 'save'}
-                  </span>
-                  {editLoading ? 'جاري الحفظ...' : 'حفظ وتحديث الاشتراك'}
+                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>add</span>
+                  <span>إضافة رقم</span>
                 </button>
               </div>
-            </form>
+
+              <div className="space-y-2.5">
+                {commercialCfg.whatsapp_numbers.map((w, idx) => (
+                  <div key={idx} className="sa-subcard grid sm:grid-cols-12 gap-2.5 items-center">
+                    <input
+                      value={w.label}
+                      onChange={(e) => {
+                        const next = [...commercialCfg.whatsapp_numbers];
+                        next[idx] = { ...w, label: e.target.value };
+                        setCommercialCfg({ ...commercialCfg, whatsapp_numbers: next });
+                      }}
+                      placeholder="التسمية (مثلاً: المبيعات والدعم)"
+                      className="ccms-input sm:col-span-4 text-xs"
+                    />
+                    <input
+                      dir="ltr"
+                      value={w.phone}
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/\D/g, '');
+                        const wa = digits.startsWith('01') ? `2${digits}` : digits;
+                        const next = [...commercialCfg.whatsapp_numbers];
+                        next[idx] = { ...w, phone: e.target.value, wa };
+                        setCommercialCfg({ ...commercialCfg, whatsapp_numbers: next });
+                      }}
+                      placeholder="010xxxxxxxx"
+                      className="ccms-input sm:col-span-3 text-xs font-mono"
+                    />
+                    <input
+                      dir="ltr"
+                      value={w.wa}
+                      onChange={(e) => {
+                        const next = [...commercialCfg.whatsapp_numbers];
+                        next[idx] = { ...w, wa: e.target.value.replace(/\D/g, '') };
+                        setCommercialCfg({ ...commercialCfg, whatsapp_numbers: next });
+                      }}
+                      placeholder="2010xxxxxxxx"
+                      className="ccms-input sm:col-span-3 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = commercialCfg.whatsapp_numbers.filter((_, i) => i !== idx);
+                        setCommercialCfg({ ...commercialCfg, whatsapp_numbers: next });
+                      }}
+                      className="sa-danger-soft-btn sm:col-span-2"
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>delete</span>
+                      <span>حذف</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Trial & Offline rules */}
+            <div className="sa-panel p-5 sm:p-6 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="sa-section-icon" style={{ background: 'rgba(139, 92, 246, 0.14)', color: '#c4b5fd' }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: '20px' }}>security</span>
+                </div>
+                <div>
+                  <h2 className="text-base font-extrabold text-white">قواعد التجربة، الأوفلاين، ومنع التحايل</h2>
+                  <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                    تحكم كامل في مدة التجربة ونوافذ العمل بدون إنترنت ونطاقات البريد المؤقت
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="sa-field-label">مدة التجربة المجانية (أيام)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={licensingCfg.trial_days}
+                    onChange={(e) => setLicensingCfg({ ...licensingCfg, trial_days: Number(e.target.value) })}
+                    className="ccms-input"
+                  />
+                </div>
+                <div>
+                  <label className="sa-field-label">أقصى مدة أوفلاين (افتراضي 14 يوم)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={licensingCfg.max_offline_days}
+                    onChange={(e) => setLicensingCfg({ ...licensingCfg, max_offline_days: Number(e.target.value) })}
+                    className="ccms-input"
+                  />
+                </div>
+                <div>
+                  <label className="sa-field-label">أقصى أوفلاين للدائم/السابق (30 يوم)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={180}
+                    value={licensingCfg.max_offline_days_permanent}
+                    onChange={(e) =>
+                      setLicensingCfg({
+                        ...licensingCfg,
+                        max_offline_days_permanent: Number(e.target.value),
+                        max_offline_days_grandfathered: Number(e.target.value),
+                      })
+                    }
+                    className="ccms-input"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2.5 pt-1">
+                <label className="sa-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(licensingCfg.block_duplicate_device_trial)}
+                    onChange={(e) =>
+                      setLicensingCfg({ ...licensingCfg, block_duplicate_device_trial: e.target.checked })
+                    }
+                    className="sa-checkbox"
+                  />
+                  <div>
+                    <div className="text-sm font-semibold text-white">إنهاء التجربة تلقائياً عند تكرار معرف الجهاز (device_id)</div>
+                    <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                      يمكنك تجاوزه يدوياً لأي عميل عبر زر تمديد التجربة
+                    </div>
+                  </div>
+                </label>
+
+                <label className="sa-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(licensingCfg.block_duplicate_phone_trial)}
+                    onChange={(e) =>
+                      setLicensingCfg({ ...licensingCfg, block_duplicate_phone_trial: e.target.checked })
+                    }
+                    className="sa-checkbox"
+                  />
+                  <div>
+                    <div className="text-sm font-semibold text-white">إنهاء التجربة تلقائياً عند تكرار رقم الموبايل</div>
+                    <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                      عند تعطيله، يتم تسجيله كإشارة تحذيرية فقط في سجل النشاط
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              <div>
+                <label className="sa-field-label">نطاقات البريد المؤقت المحظورة (نطاق واحد في كل سطر)</label>
+                <textarea
+                  rows={5}
+                  dir="ltr"
+                  value={disposableText}
+                  onChange={(e) => setDisposableText(e.target.value)}
+                  className="ccms-input font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button type="submit" disabled={savingSettings} className="sa-primary-btn w-full sm:w-auto px-8">
+                <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>save</span>
+                <span>{savingSettings ? 'جاري الحفظ...' : 'حفظ جميع الإعدادات'}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </main>
+
+      {/* ═════════════════════════════════════════════════════════════════════
+          TENANT DETAIL SLIDE-OVER DRAWER (Full-Screen Sheet on Mobile!)
+         ═════════════════════════════════════════════════════════════════════ */}
+      {selectedTenantId && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end"
+          style={{ background: 'rgba(0, 0, 0, 0.78)', backdropFilter: 'blur(6px)' }}
+          onClick={() => setSelectedTenantId(null)}
+        >
+          <div
+            className="sa-drawer"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Sticky Drawer Header */}
+            <div className="sa-drawer-head">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-base sm:text-lg font-extrabold text-white truncate">
+                    {detail?.tenant?.name || 'تفاصيل العميل'}
+                  </h2>
+                  {detail?.license?.effective_status && (() => {
+                    const sm = statusMeta(detail.license.effective_status);
+                    return (
+                      <span
+                        className="sa-status-badge"
+                        style={{ background: sm.bg, color: sm.text, borderColor: sm.border }}
+                      >
+                        <span className="sa-status-dot" style={{ background: sm.dot }} />
+                        {sm.label}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <p className="text-xs font-mono truncate mt-0.5" style={{ color: 'var(--text-secondary)' }} dir="ltr">
+                  {detail?.tenant?.owner_email}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {detail?.tenant?.whatsapp_url && (
+                  <a
+                    href={detail.tenant.whatsapp_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="sa-wa-cta"
+                    title="محادثة واتساب"
+                  >
+                    <WhatsAppIcon size={16} />
+                    <span className="hidden sm:inline">واتساب</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSelectedTenantId(null)}
+                  className="sa-icon-btn"
+                  aria-label="إغلاق"
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize: '20px' }}>close</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Drawer Body */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5">
+              {detailLoading && !detail ? (
+                <div className="py-20 text-center space-y-2" style={{ color: 'var(--text-secondary)' }}>
+                  <span className="material-symbols-outlined animate-spin" style={{ fontSize: '28px', color: 'var(--accent-cyan)' }}>
+                    progress_activity
+                  </span>
+                  <div className="text-sm">جاري تحميل الملف الكامل وسجل النشاط...</div>
+                </div>
+              ) : detail ? (
+                <>
+                  {/* Compact Profile + License Summary */}
+                  <div className="grid sm:grid-cols-3 gap-3 sa-subcard text-xs">
+                    <div className="space-y-1">
+                      <span className="sa-mobile-k">المالك والموبايل</span>
+                      <div className="text-sm font-bold text-white">{detail.tenant.owner_full_name}</div>
+                      <div className="font-mono" style={{ color: 'var(--text-secondary)' }} dir="ltr">
+                        {detail.tenant.phone || 'بدون رقم'}
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <span className="sa-mobile-k">الباقة والانتهاء</span>
+                      <div className="text-sm font-bold text-white">
+                        {planLabel(detail.license.plan, commercialCfg.plans)}
+                      </div>
+                      <div style={{ color: 'var(--text-secondary)' }}>
+                        {detail.license.effective_ends_at
+                          ? `ينتهي: ${fmtDateTime(detail.license.effective_ends_at)}`
+                          : 'دائم / غير محدد'}
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <span className="sa-mobile-k">آخر نشاط وإصدار</span>
+                      <div className="text-white/90">دخول: {fmtDateTime(detail.tenant.last_login_at)}</div>
+                      <div style={{ color: 'var(--text-secondary)' }}>
+                        مزامنة: {fmtDateTime(detail.tenant.last_sync_at || detail.tenant.last_seen_at)}
+                        {detail.tenant.last_app_version ? ` • v${detail.tenant.last_app_version}` : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Usage Telemetry Strip */}
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <h3 className="text-xs font-bold" style={{ color: 'var(--text-secondary)' }}>
+                        مؤشرات الاستخدام الفعلي للنظام
+                      </h3>
+                    </div>
+                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+                      {[
+                        { label: 'الأجهزة', val: detail.usage.devices, icon: 'computer' },
+                        { label: 'الجلسات', val: detail.usage.sessions, icon: 'sports_esports' },
+                        { label: 'الفواتير', val: detail.usage.invoices, icon: 'receipt_long' },
+                        { label: 'الورديات', val: detail.usage.shifts, icon: 'schedule' },
+                        { label: 'الموظفون', val: detail.usage.employees, icon: 'badge' },
+                        { label: 'المنتجات', val: detail.usage.products, icon: 'local_cafe' },
+                      ].map((u) => (
+                        <div key={u.label} className="sa-usage-box">
+                          <span
+                            className="material-symbols-outlined"
+                            style={{ fontSize: '16px', color: u.val > 0 ? '#4ade80' : 'var(--text-muted)' }}
+                          >
+                            {u.icon}
+                          </span>
+                          <div
+                            className="text-lg font-extrabold mt-0.5"
+                            style={{ color: u.val > 0 ? '#4ade80' : 'var(--text-muted)' }}
+                          >
+                            {u.val}
+                          </div>
+                          <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>{u.label}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Drawer Segmented Tabs */}
+                  <div className="sa-drawer-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailTab === 'controls'}
+                      onClick={() => setDetailTab('controls')}
+                      className={`sa-drawer-tab ${detailTab === 'controls' ? 'is-active' : ''}`}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>admin_panel_settings</span>
+                      <span>التحكم والترخيص</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailTab === 'activity'}
+                      onClick={() => setDetailTab('activity')}
+                      className={`sa-drawer-tab ${detailTab === 'activity' ? 'is-active' : ''}`}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>timeline</span>
+                      <span>النشاط ({detail.activity_logs.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailTab === 'history'}
+                      onClick={() => setDetailTab('history')}
+                      className={`sa-drawer-tab ${detailTab === 'history' ? 'is-active' : ''}`}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>history</span>
+                      <span>السجل والملاحظات ({detail.license_history.length + detail.notes.length})</span>
+                    </button>
+                  </div>
+
+                  {/* Drawer Tab 1: Controls */}
+                  {detailTab === 'controls' && (
+                    <div className="grid md:grid-cols-3 gap-3.5">
+                      {/* Activate Paid Plan */}
+                      <form onSubmit={handleActivatePlan} className="sa-action-card" style={{ borderColor: 'rgba(34, 197, 94, 0.28)' }}>
+                        <div className="flex items-center gap-2 text-sm font-bold" style={{ color: '#4ade80' }}>
+                          <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>verified</span>
+                          <span>تفعيل باقة مدفوعة</span>
+                        </div>
+                        <select
+                          value={actPlan}
+                          onChange={(e) => setActPlan(e.target.value)}
+                          className="ccms-input text-xs"
+                        >
+                          {commercialCfg.plans.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name_ar} — {p.price} ج.م
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="date"
+                          disabled={actPlan === 'permanent'}
+                          value={actPlan === 'permanent' ? '' : actEndsAt}
+                          onChange={(e) => setActEndsAt(e.target.value)}
+                          className="ccms-input text-xs disabled:opacity-40"
+                          title="تاريخ انتهاء مخصص (اختياري)"
+                        />
+                        <input
+                          value={actNote}
+                          onChange={(e) => setActNote(e.target.value)}
+                          placeholder="ملاحظة (مثلاً: فودافون كاش)"
+                          className="ccms-input text-xs"
+                        />
+                        <button
+                          type="submit"
+                          disabled={actionBusy}
+                          className="sa-action-submit green"
+                        >
+                          تفعيل الباقة الآن
+                        </button>
+                      </form>
+
+                      {/* Extend Trial */}
+                      <form onSubmit={handleExtendTrial} className="sa-action-card" style={{ borderColor: 'rgba(0, 194, 255, 0.28)' }}>
+                        <div className="flex items-center gap-2 text-sm font-bold" style={{ color: '#38bdf8' }}>
+                          <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>more_time</span>
+                          <span>تمديد الفترة التجريبية</span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {['2', '7', '14'].map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              onClick={() => {
+                                setExtDays(d);
+                                setExtEndsAt('');
+                              }}
+                              className={`py-2 rounded-lg text-xs font-bold transition ${
+                                extDays === d && !extEndsAt
+                                  ? 'bg-[#0066CC] text-white'
+                                  : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+                              }`}
+                            >
+                              +{d} يوم
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          type="date"
+                          value={extEndsAt}
+                          onChange={(e) => setExtEndsAt(e.target.value)}
+                          className="ccms-input text-xs"
+                        />
+                        <input
+                          value={extNote}
+                          onChange={(e) => setExtNote(e.target.value)}
+                          placeholder="سبب التمديد (اختياري)"
+                          className="ccms-input text-xs"
+                        />
+                        <button
+                          type="submit"
+                          disabled={actionBusy}
+                          className="sa-action-submit cyan"
+                        >
+                          تمديد التجربة
+                        </button>
+                      </form>
+
+                      {/* Block / Unblock */}
+                      <div
+                        className="sa-action-card justify-between"
+                        style={{ borderColor: 'rgba(239, 68, 68, 0.28)' }}
+                      >
+                        <div className="space-y-2.5">
+                          <div className="flex items-center gap-2 text-sm font-bold" style={{ color: '#f87171' }}>
+                            <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>
+                              {detail.license.effective_status === 'blocked' ? 'lock_open' : 'block'}
+                            </span>
+                            <span>
+                              {detail.license.effective_status === 'blocked' ? 'فك حظر الحساب' : 'حظر الحساب'}
+                            </span>
+                          </div>
+                          <textarea
+                            rows={3}
+                            value={blockReason}
+                            onChange={(e) => setBlockReason(e.target.value)}
+                            placeholder={
+                              detail.license.effective_status === 'blocked'
+                                ? 'ملاحظة فك الحظر...'
+                                : 'سبب الحظر (مثلاً: إساءة استخدام)...'
+                            }
+                            className="ccms-input text-xs"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={handleToggleBlock}
+                          className={`sa-action-submit ${detail.license.effective_status === 'blocked' ? 'green' : 'red'}`}
+                        >
+                          {detail.license.effective_status === 'blocked' ? 'فك الحظر واستعادة الحساب' : 'حظر الحساب فوراً'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Drawer Tab 2: Activity Timeline */}
+                  {detailTab === 'activity' && (
+                    <div className="sa-subcard space-y-3">
+                      <div className="flex items-center justify-between gap-3 flex-wrap">
+                        <h3 className="text-sm font-bold text-white">
+                          سجل النشاط الزمني ({detail.activity_logs.length})
+                        </h3>
+                        <select
+                          value={activityFilter}
+                          onChange={(e) => setActivityFilter(e.target.value)}
+                          className="ccms-input w-auto text-xs py-1.5 min-h-[36px]"
+                        >
+                          <option value="all">كل الأحداث</option>
+                          {Object.entries(EVENT_LABELS).map(([k, v]) => (
+                            <option key={k} value={k}>
+                              {v.ar} ({k})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {detail.activity_logs.length === 0 ? (
+                        <p className="text-xs py-6 text-center" style={{ color: 'var(--text-muted)' }}>
+                          لا توجد أحداث مسجلة مطابقة للفلتر.
+                        </p>
+                      ) : (
+                        <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
+                          {detail.activity_logs.map((ev: any) => {
+                            const meta = EVENT_LABELS[ev.event_type] || { ar: ev.event_type, color: '#00C2FF' };
+                            return (
+                              <div key={ev.id} className="sa-timeline-item">
+                                <span className="sa-timeline-dot" style={{ background: meta.color }} />
+                                <div className="flex-1 min-w-0">
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-xs font-bold text-white">{meta.ar}</span>
+                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/5" style={{ color: meta.color }}>
+                                        {ev.event_type}
+                                      </span>
+                                    </div>
+                                    <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                      {fmtDateTime(ev.created_at)}
+                                    </span>
+                                  </div>
+                                  {(ev.ip || ev.app_version || ev.device_info) && (
+                                    <div className="text-[11px] font-mono mt-1 flex flex-wrap gap-3" style={{ color: 'var(--text-secondary)' }}>
+                                      {ev.ip && <span>IP: {ev.ip}</span>}
+                                      {ev.app_version && <span>v{ev.app_version}</span>}
+                                      {ev.device_info && <span className="truncate max-w-[260px]">{ev.device_info}</span>}
+                                    </div>
+                                  )}
+                                  {ev.metadata && Object.keys(ev.metadata).length > 0 && (
+                                    <pre dir="ltr" className="sa-meta-pre">
+                                      {JSON.stringify(ev.metadata)}
+                                    </pre>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Drawer Tab 3: License History & Internal Notes */}
+                  {detailTab === 'history' && (
+                    <div className="space-y-4">
+                      {/* Internal Notes */}
+                      <div className="sa-subcard space-y-3">
+                        <h3 className="text-sm font-bold text-white">ملاحظات داخلية (للإدارة فقط)</h3>
+                        <form onSubmit={handleAddNote} className="flex gap-2">
+                          <input
+                            value={newNoteText}
+                            onChange={(e) => setNewNoteText(e.target.value)}
+                            placeholder="أضف ملاحظة متابعة للعميل..."
+                            className="ccms-input text-xs flex-1"
+                          />
+                          <button
+                            type="submit"
+                            disabled={actionBusy || !newNoteText.trim()}
+                            className="sa-primary-btn px-4 text-xs"
+                          >
+                            إضافة
+                          </button>
+                        </form>
+                        {detail.notes.length === 0 ? (
+                          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>لا توجد ملاحظات بعد.</p>
+                        ) : (
+                          <div className="space-y-2 max-h-48 overflow-y-auto">
+                            {detail.notes.map((n: any) => (
+                              <div key={n.id} className="sa-history-item">
+                                <div className="text-xs text-white/90">{n.note}</div>
+                                <div className="text-[10px] mt-1" style={{ color: 'var(--text-muted)' }}>
+                                  {fmtDateTime(n.created_at)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* License History */}
+                      <div className="sa-subcard space-y-3">
+                        <h3 className="text-sm font-bold text-white">
+                          سجل تغييرات الترخيص ({detail.license_history.length})
+                        </h3>
+                        {detail.license_history.length === 0 ? (
+                          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>لا توجد سجلات بعد.</p>
+                        ) : (
+                          <div className="space-y-2 max-h-64 overflow-y-auto">
+                            {detail.license_history.map((h: any) => (
+                              <div key={h.id} className="sa-history-item flex flex-wrap justify-between gap-2">
+                                <div className="text-xs">
+                                  <span className="font-bold" style={{ color: 'var(--accent-cyan)' }}>{h.action}</span>
+                                  <span className="mx-2" style={{ color: 'var(--text-secondary)' }}>
+                                    {h.previous_status || '—'} ← {h.new_status || '—'} ({h.new_plan || '—'})
+                                  </span>
+                                  {h.note && <div className="text-white/85 mt-1">{h.note}</div>}
+                                </div>
+                                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                  {fmtDateTime(h.created_at)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
           </div>
         </div>
       )}
 
-      {/* ══════════════════════════════════════════════════════════════════════════
-         CCMS APPLICATION BRAND IDENTITY & STYLING
-      ══════════════════════════════════════════════════════════════════════════ */}
-      <style>{`
-        /* Root Canvas */
-        .super-admin-root {
-          min-height: 100vh;
-          background-color: var(--bg-base, #0a0a0a);
-          color: var(--text-primary, #ffffff);
-          font-family: 'Alexandria', 'Cairo', 'Inter', system-ui, -apple-system, sans-serif;
-          padding: 24px 32px 80px;
-          direction: rtl;
-          overflow-x: hidden;
-        }
-
-        .portal-wrapper {
-          max-width: 1440px;
-          margin: 0 auto;
-          display: flex;
-          flex-direction: column;
-          gap: 24px;
-        }
-
-        /* ─── Top Header (Matching Main Dashboard Navbar) ─── */
-        .ccms-admin-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 14px;
-          padding: 16px 24px;
-          box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
-          flex-wrap: wrap;
-          gap: 16px;
-        }
-
-        .header-brand-side {
-          display: flex;
-          align-items: center;
-          gap: 14px;
-        }
-
-        .brand-logo-badge {
-          width: 46px;
-          height: 46px;
-          border-radius: 12px;
-          background: #06080a;
-          border: 1px solid rgba(0, 194, 255, 0.35);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          overflow: hidden;
-          flex-shrink: 0;
-        }
-        .brand-logo-badge .brand-logo-img {
-          width: 100%;
-          height: 100%;
-          object-fit: cover;
-        }
-
-        .brand-titles .main-brand-title {
-          margin: 0;
-          font-size: 20px;
-          font-weight: 800;
-          color: #ffffff;
-          display: flex;
-          align-items: center;
-          gap: 10px;
-        }
-        .brand-titles .sub-tag {
-          font-size: 11px;
-          font-weight: 600;
-          color: #a1a1aa;
-          background: rgba(255, 255, 255, 0.06);
-          padding: 3px 8px;
-          border-radius: 6px;
-          border: 1px solid rgba(255, 255, 255, 0.08);
-        }
-        .brand-titles .sub-brand-desc {
-          margin: 3px 0 0;
-          font-size: 12px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-
-        .header-controls-side {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-          flex-wrap: wrap;
-        }
-
-        .cloud-live-pill {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          background: rgba(34, 197, 94, 0.1);
-          border: 1px solid rgba(34, 197, 94, 0.3);
-          color: #22c55e;
-          padding: 8px 14px;
-          border-radius: 20px;
-          font-size: 13px;
-          font-weight: 600;
-        }
-        .live-pulse-dot {
-          width: 8px;
-          height: 8px;
-          background: #22c55e;
-          border-radius: 50%;
-          box-shadow: 0 0 8px #22c55e;
-          animation: pulse-dot 2s infinite;
-        }
-
-        /* ─── Buttons (Exact match to "+ بدء وردية جديدة" and secondary) ─── */
-        .ccms-btn-app-primary {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          gap: 8px;
-          background: #0070f3;
-          color: #ffffff !important;
-          border: none;
-          border-radius: 8px;
-          padding: 10px 18px;
-          font-size: 13px;
-          font-weight: 700;
-          cursor: pointer;
-          transition: all 0.2s ease;
-          box-shadow: 0 0 15px rgba(0, 112, 243, 0.4);
-          text-decoration: none;
-        }
-        .ccms-btn-app-primary:hover:not(:disabled) {
-          background: #0060df;
-          box-shadow: 0 0 25px rgba(0, 112, 243, 0.6);
-          transform: translateY(-1px);
-        }
-        .ccms-btn-app-primary:disabled {
-          opacity: 0.5;
-          cursor: not-allowed;
-          box-shadow: none;
-        }
-
-        .ccms-btn-app-secondary {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          gap: 8px;
-          background: rgba(0, 194, 255, 0.05);
-          border: 1px solid rgba(0, 194, 255, 0.25);
-          color: #ffffff !important;
-          border-radius: 8px;
-          padding: 9px 16px;
-          font-size: 13px;
-          font-weight: 600;
-          cursor: pointer;
-          transition: all 0.2s ease;
-          text-decoration: none;
-        }
-        .ccms-btn-app-secondary:hover:not(:disabled) {
-          background: rgba(0, 194, 255, 0.12);
-          border-color: rgba(0, 194, 255, 0.4);
-          transform: translateY(-1px);
-        }
-        .ccms-btn-app-secondary:disabled {
-          opacity: 0.4;
-          cursor: not-allowed;
-        }
-
-        /* ─── Key Dock Card ─── */
-        .key-dock-card {
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 14px;
-          padding: 18px 24px;
-        }
-        .dock-content-row {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 20px;
-          flex-wrap: wrap;
-        }
-        .dock-label-group {
-          display: flex;
-          align-items: center;
-          gap: 14px;
-          min-width: 300px;
-        }
-        .dock-icon-circle {
-          width: 42px;
-          height: 42px;
-          border-radius: 10px;
-          background: rgba(245, 158, 11, 0.1);
-          border: 1px solid rgba(245, 158, 11, 0.3);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          color: #f59e0b;
-        }
-        .dock-text h3 {
-          margin: 0;
-          font-size: 14px;
-          font-weight: 700;
-          color: #ffffff;
-        }
-        .dock-text p {
-          margin: 3px 0 0;
-          font-size: 12px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .dock-input-group {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-          flex: 1;
-          justify-content: flex-end;
-          min-width: 320px;
-          flex-wrap: wrap;
-        }
-        .secret-field-wrapper {
-          position: relative;
-          flex: 1;
-          max-width: 420px;
-          display: flex;
-          align-items: center;
-        }
-        .field-icon {
-          position: absolute;
-          right: 12px;
-          color: #71717a;
-          font-size: 18px;
-          pointer-events: none;
-        }
-        .secret-input {
-          width: 100%;
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.12));
-          border-radius: 8px;
-          padding: 10px 38px 10px 40px;
-          color: #ffffff;
-          font-size: 13px;
-          outline: none;
-          transition: all 0.2s;
-        }
-        .secret-input:focus {
-          border-color: var(--accent-cyan, #00c2ff);
-          box-shadow: 0 0 12px rgba(0, 194, 255, 0.2);
-        }
-        .btn-toggle-secret {
-          position: absolute;
-          left: 10px;
-          background: none;
-          border: none;
-          color: #a1a1aa;
-          cursor: pointer;
-          padding: 4px;
-          display: flex;
-          align-items: center;
-        }
-        .btn-toggle-secret:hover {
-          color: #ffffff;
-        }
-        .dock-btns-row {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-        }
-
-        /* ─── Metric KPI Cards (Matching StatCard in screenshot) ─── */
-        .metrics-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-          gap: 18px;
-        }
-        .ccms-stat-box {
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 12px;
-          padding: 20px 24px;
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-          position: relative;
-          overflow: hidden;
-          transition: border-color 0.2s ease, transform 0.2s ease;
-        }
-        .ccms-stat-box:hover {
-          border-color: var(--border-glow, rgba(0, 194, 255, 0.3));
-          transform: translateY(-2px);
-        }
-        .stat-box-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-        }
-        .stat-box-label {
-          font-size: 14px;
-          font-weight: 600;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .stat-icon {
-          font-size: 22px;
-        }
-        .stat-box-value-row {
-          display: flex;
-          align-items: baseline;
-          gap: 8px;
-          margin-top: 4px;
-        }
-        .stat-box-val {
-          font-size: 32px;
-          font-weight: 800;
-          color: #ffffff;
-          line-height: 1.1;
-          font-family: 'Space Grotesk', 'JetBrains Mono', sans-serif;
-        }
-        .stat-box-unit {
-          font-size: 13px;
-          color: var(--text-secondary, #a1a1aa);
-          font-weight: 500;
-        }
-        .stat-bottom-line {
-          height: 4px;
-          border-radius: 9999px;
-          margin-top: 14px;
-          transition: width 0.6s ease;
-        }
-
-        /* ─── Plan Breakdown Quick Chips ─── */
-        .plan-stats-bar {
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.08));
-          border-radius: 12px;
-          padding: 14px 20px;
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 14px;
-          flex-wrap: wrap;
-        }
-        .plan-stats-title {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          font-size: 13px;
-          font-weight: 700;
-          color: #ffffff;
-        }
-        .plan-stats-chips {
-          display: flex;
-          align-items: center;
-          gap: 10px;
-          flex-wrap: wrap;
-        }
-        .plan-stat-chip {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          padding: 6px 14px;
-          border-radius: 20px;
-          font-size: 12px;
-          cursor: pointer;
-          transition: all 0.2s;
-          border: 1px solid transparent;
-        }
-        .plan-stat-chip.indigo {
-          background: rgba(99, 102, 241, 0.12);
-          color: #a5b4fc;
-        }
-        .plan-stat-chip.cyan {
-          background: rgba(0, 194, 255, 0.12);
-          color: #67e8f9;
-        }
-        .plan-stat-chip.emerald {
-          background: rgba(34, 197, 94, 0.12);
-          color: #86efac;
-        }
-        .plan-stat-chip.amber {
-          background: rgba(245, 158, 11, 0.12);
-          color: #fde047;
-        }
-        .plan-stat-chip.gray {
-          background: rgba(255, 255, 255, 0.06);
-          color: #d4d4d8;
-        }
-        .plan-stat-chip.active-filter {
-          border-color: #ffffff;
-          box-shadow: 0 0 10px rgba(255, 255, 255, 0.3);
-        }
-
-        /* ─── Main Tabs Navigation (Matching Dashboard style) ─── */
-        .main-tabs-nav {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 12px;
-          padding: 6px;
-        }
-        .tab-btn {
-          flex: 1;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          gap: 8px;
-          background: none;
-          border: none;
-          color: var(--text-secondary, #a1a1aa);
-          padding: 12px 18px;
-          border-radius: 8px;
-          font-size: 14px;
-          font-weight: 700;
-          cursor: pointer;
-          transition: all 0.2s;
-        }
-        .tab-btn:hover {
-          color: #ffffff;
-          background: rgba(255, 255, 255, 0.05);
-        }
-        .tab-btn.active {
-          background: #0070f3;
-          color: #ffffff;
-          box-shadow: 0 0 15px rgba(0, 112, 243, 0.4);
-        }
-        .tab-count {
-          background: rgba(255, 255, 255, 0.2);
-          color: #ffffff;
-          padding: 2px 8px;
-          border-radius: 12px;
-          font-size: 11px;
-          font-weight: 800;
-        }
-
-        /* ─── Tab Content Card ─── */
-        .tab-content-card {
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 14px;
-          padding: 24px;
-          box-shadow: 0 4px 24px rgba(0, 0, 0, 0.3);
-        }
-
-        /* ─── Table Toolbar ─── */
-        .table-toolbar {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 16px;
-          flex-wrap: wrap;
-          margin-bottom: 20px;
-        }
-        .search-and-filters {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-          flex: 1;
-          flex-wrap: wrap;
-        }
-        .search-box-wrapper {
-          position: relative;
-          flex: 1;
-          min-width: 260px;
-          max-width: 380px;
-          display: flex;
-          align-items: center;
-        }
-        .search-icon {
-          position: absolute;
-          right: 12px;
-          color: #71717a;
-          font-size: 20px;
-          pointer-events: none;
-        }
-        .search-input {
-          width: 100%;
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.12));
-          border-radius: 8px;
-          padding: 9px 38px 9px 34px;
-          color: #ffffff;
-          font-size: 13px;
-          outline: none;
-          transition: all 0.2s;
-        }
-        .search-input:focus {
-          border-color: var(--accent-cyan, #00c2ff);
-          box-shadow: 0 0 12px rgba(0, 194, 255, 0.2);
-        }
-        .clear-search-btn {
-          position: absolute;
-          left: 8px;
-          background: none;
-          border: none;
-          color: #71717a;
-          cursor: pointer;
-          padding: 2px;
-        }
-        .clear-search-btn:hover {
-          color: #ffffff;
-        }
-        .status-filter-pills {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          flex-wrap: wrap;
-        }
-        .filter-btn {
-          background: rgba(255, 255, 255, 0.04);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.08));
-          color: var(--text-secondary, #a1a1aa);
-          border-radius: 8px;
-          padding: 7px 12px;
-          font-size: 12px;
-          font-weight: 600;
-          cursor: pointer;
-          transition: all 0.2s;
-        }
-        .filter-btn:hover {
-          background: rgba(255, 255, 255, 0.08);
-          color: #ffffff;
-        }
-        .filter-btn.active {
-          background: rgba(0, 194, 255, 0.15);
-          border-color: var(--accent-cyan, #00c2ff);
-          color: var(--accent-cyan, #00c2ff);
-          font-weight: 700;
-        }
-        .toolbar-actions-group {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-        }
-
-        /* ─── Table ─── */
-        .table-responsive-wrapper {
-          width: 100%;
-          overflow-x: auto;
-        }
-        .tenants-data-table {
-          width: 100%;
-          border-collapse: collapse;
-          text-align: right;
-        }
-        .tenants-data-table th {
-          background: rgba(0, 0, 0, 0.35);
-          color: var(--text-secondary, #a1a1aa);
-          font-size: 12px;
-          font-weight: 700;
-          padding: 14px 16px;
-          border-bottom: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          white-space: nowrap;
-        }
-        .tenants-data-table td {
-          padding: 16px;
-          border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-          vertical-align: middle;
-          color: #ffffff;
-        }
-        .tenants-data-table tbody tr {
-          transition: background 0.15s;
-        }
-        .tenants-data-table tbody tr:hover {
-          background: rgba(255, 255, 255, 0.03);
-        }
-
-        .cafe-identity-cell {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-        }
-        .cafe-avatar-box {
-          width: 38px;
-          height: 38px;
-          border-radius: 8px;
-          background: rgba(0, 194, 255, 0.1);
-          border: 1px solid rgba(0, 194, 255, 0.25);
-          color: var(--accent-cyan, #00c2ff);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        }
-        .cafe-name-group {
-          display: flex;
-          flex-direction: column;
-        }
-        .cafe-title {
-          font-size: 14px;
-          font-weight: 700;
-          color: #ffffff;
-        }
-        .cafe-badge {
-          font-size: 11px;
-          color: var(--text-muted, #71717a);
-        }
-
-        .owner-cell-info {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          color: #d4d4d8;
-          font-size: 13px;
-        }
-        .owner-icon {
-          color: #71717a;
-          font-size: 16px;
-        }
-
-        .tenant-id-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          padding: 6px 10px;
-          border-radius: 8px;
-          cursor: pointer;
-          transition: all 0.2s;
-        }
-        .tenant-id-pill:hover {
-          border-color: var(--accent-cyan, #00c2ff);
-          background: rgba(0, 194, 255, 0.08);
-        }
-        .tenant-id-pill.copied {
-          background: rgba(34, 197, 94, 0.15);
-          border-color: #22c55e;
-          color: #86efac;
-        }
-        .tenant-id-pill code {
-          font-family: 'JetBrains Mono', monospace;
-          font-size: 12px;
-        }
-
-        .plan-badge-tag {
-          display: inline-flex;
-          align-items: center;
-          gap: 8px;
-          padding: 6px 12px;
-          border-radius: 8px;
-          border: 1px solid transparent;
-        }
-        .plan-badge-tag.indigo {
-          background: rgba(99, 102, 241, 0.15);
-          border-color: rgba(99, 102, 241, 0.3);
-          color: #a5b4fc;
-        }
-        .plan-badge-tag.cyan {
-          background: rgba(0, 194, 255, 0.15);
-          border-color: rgba(0, 194, 255, 0.3);
-          color: #67e8f9;
-        }
-        .plan-badge-tag.emerald {
-          background: rgba(34, 197, 94, 0.15);
-          border-color: rgba(34, 197, 94, 0.3);
-          color: #86efac;
-        }
-        .plan-badge-tag.amber {
-          background: rgba(245, 158, 11, 0.15);
-          border-color: rgba(245, 158, 11, 0.3);
-          color: #fde047;
-        }
-        .plan-badge-tag.gray {
-          background: rgba(255, 255, 255, 0.08);
-          border-color: rgba(255, 255, 255, 0.15);
-          color: #d4d4d8;
-        }
-
-        .status-cell-wrapper {
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-        }
-        .status-select {
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.15));
-          color: #ffffff;
-          padding: 6px 10px;
-          border-radius: 8px;
-          font-size: 12px;
-          font-weight: 600;
-          outline: none;
-          cursor: pointer;
-        }
-        .status-select.active {
-          color: #22c55e;
-          border-color: rgba(34, 197, 94, 0.4);
-        }
-        .status-select.trial {
-          color: #f59e0b;
-          border-color: rgba(245, 158, 11, 0.4);
-        }
-        .status-select.suspended {
-          color: #ef4444;
-          border-color: rgba(239, 68, 68, 0.4);
-        }
-
-        .days-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 4px;
-          font-size: 11px;
-          font-weight: 600;
-          padding: 2px 8px;
-          border-radius: 12px;
-          width: fit-content;
-        }
-        .days-pill.green {
-          background: rgba(34, 197, 94, 0.12);
-          color: #86efac;
-        }
-        .days-pill.amber {
-          background: rgba(245, 158, 11, 0.12);
-          color: #fde047;
-        }
-        .days-pill.rose-alert, .days-pill.expired {
-          background: rgba(239, 68, 68, 0.15);
-          color: #fca5a5;
-        }
-
-        /* ─── Table Action Buttons ─── */
-        .table-actions-cell {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-        }
-        .action-icon-btn {
-          display: inline-flex;
-          align-items: center;
-          gap: 5px;
-          padding: 6px 10px;
-          border-radius: 8px;
-          font-size: 12px;
-          font-weight: 600;
-          border: 1px solid transparent;
-          cursor: pointer;
-          transition: all 0.15s;
-        }
-        .action-icon-btn.renew {
-          background: rgba(0, 112, 243, 0.15);
-          border-color: rgba(0, 112, 243, 0.35);
-          color: #60a5fa;
-        }
-        .action-icon-btn.renew:hover {
-          background: #0070f3;
-          color: #ffffff;
-        }
-        .action-icon-btn.whatsapp {
-          background: rgba(37, 211, 102, 0.12);
-          border-color: rgba(37, 211, 102, 0.3);
-          color: #4ade80;
-        }
-        .action-icon-btn.whatsapp:hover {
-          background: #25d366;
-          color: #ffffff;
-        }
-        .action-icon-btn.copy {
-          background: rgba(255, 255, 255, 0.05);
-          border-color: var(--border-default, rgba(255, 255, 255, 0.1));
-          color: #d4d4d8;
-        }
-        .action-icon-btn.copy:hover {
-          background: rgba(255, 255, 255, 0.12);
-          color: #ffffff;
-        }
-
-        /* ─── Form & Add Tenant ─── */
-        .add-tenant-layout {
-          display: grid;
-          grid-template-columns: 1.4fr 1fr;
-          gap: 32px;
-        }
-        @media (max-width: 1024px) {
-          .add-tenant-layout {
-            grid-template-columns: 1fr;
-          }
-        }
-        .form-heading-block h2 {
-          margin: 0;
-          font-size: 20px;
-          font-weight: 800;
-          color: #ffffff;
-        }
-        .form-heading-block p {
-          margin: 4px 0 20px;
-          font-size: 13px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .form-section-title {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          font-size: 14px;
-          font-weight: 700;
-          color: var(--accent-cyan, #00c2ff);
-          margin-bottom: 12px;
-        }
-
-        .plans-selector-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-          gap: 12px;
-        }
-        .plan-select-card {
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 12px;
-          padding: 14px;
-          cursor: pointer;
-          position: relative;
-          display: flex;
-          flex-direction: column;
-          gap: 8px;
-          transition: all 0.2s;
-        }
-        .plan-select-card:hover {
-          border-color: rgba(255, 255, 255, 0.25);
-          transform: translateY(-2px);
-        }
-        .plan-select-card.selected {
-          border-color: #0070f3;
-          background: rgba(0, 112, 243, 0.1);
-          box-shadow: 0 0 15px rgba(0, 112, 243, 0.2);
-        }
-        .card-selection-indicator {
-          position: absolute;
-          top: 12px;
-          left: 12px;
-          color: #71717a;
-        }
-        .plan-select-card.selected .card-selection-indicator {
-          color: #0070f3;
-        }
-        .plan-card-title {
-          margin: 0;
-          font-size: 13px;
-          font-weight: 700;
-          color: #ffffff;
-        }
-        .plan-card-sub {
-          margin: 2px 0 6px;
-          font-size: 11px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .plan-card-price strong {
-          font-size: 16px;
-          color: #ffffff;
-        }
-        .tag-pill-badge {
-          position: absolute;
-          top: -8px;
-          right: 12px;
-          font-size: 10px;
-          font-weight: 800;
-          padding: 2px 8px;
-          border-radius: 8px;
-        }
-        .tag-pill-badge.popular {
-          background: #0070f3;
-          color: #ffffff;
-        }
-        .tag-pill-badge.best {
-          background: #f59e0b;
-          color: #000000;
-        }
-        .tag-pill-badge.mobile {
-          background: #8b5cf6;
-          color: #ffffff;
-        }
-
-        .form-grid-2col {
-          display: grid;
-          grid-template-columns: 1fr 1fr;
-          gap: 16px;
-          margin-bottom: 14px;
-        }
-        @media (max-width: 640px) {
-          .form-grid-2col {
-            grid-template-columns: 1fr;
-          }
-        }
-        .input-group {
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-        }
-        .input-group label {
-          font-size: 13px;
-          font-weight: 600;
-          color: #d4d4d8;
-        }
-        .req { color: #ef4444; }
-        .label-with-button {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-        }
-        .btn-text-gen {
-          background: none;
-          border: none;
-          color: var(--accent-cyan, #00c2ff);
-          font-size: 12px;
-          font-weight: 600;
-          cursor: pointer;
-        }
-        .input-with-icon {
-          position: relative;
-          display: flex;
-          align-items: center;
-        }
-        .input-affix-icon {
-          position: absolute;
-          right: 12px;
-          color: #71717a;
-          font-size: 18px;
-          pointer-events: none;
-        }
-        .modern-input {
-          width: 100%;
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.12));
-          border-radius: 8px;
-          padding: 10px 38px 10px 14px;
-          color: #ffffff;
-          font-size: 13px;
-          outline: none;
-          transition: all 0.2s;
-        }
-        .modern-input:focus {
-          border-color: var(--accent-cyan, #00c2ff);
-          box-shadow: 0 0 12px rgba(0, 194, 255, 0.2);
-        }
-        .btn-toggle-eye {
-          position: absolute;
-          left: 10px;
-          background: none;
-          border: none;
-          color: #71717a;
-          cursor: pointer;
-        }
-        .field-hint {
-          font-size: 11px;
-          color: var(--text-muted, #71717a);
-          margin-top: 4px;
-        }
-
-        .status-radio-group {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-        }
-        .status-radio-card {
-          flex: 1;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          gap: 6px;
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 8px;
-          padding: 9px 8px;
-          font-size: 12px;
-          font-weight: 600;
-          color: var(--text-secondary, #a1a1aa);
-          cursor: pointer;
-          transition: all 0.2s;
-        }
-        .status-radio-card input { display: none; }
-        .status-radio-card.checked.active {
-          background: rgba(34, 197, 94, 0.15);
-          border-color: #22c55e;
-          color: #86efac;
-        }
-        .status-radio-card.checked.trial {
-          background: rgba(245, 158, 11, 0.15);
-          border-color: #f59e0b;
-          color: #fde047;
-        }
-        .status-radio-card.checked.suspended {
-          background: rgba(239, 68, 68, 0.15);
-          border-color: #ef4444;
-          color: #fca5a5;
-        }
-
-        .btn-submit-registration {
-          margin-top: 20px;
-          width: 100%;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          gap: 10px;
-          background: #0070f3;
-          color: #ffffff;
-          border: none;
-          border-radius: 8px;
-          padding: 14px 20px;
-          font-size: 14px;
-          font-weight: 700;
-          cursor: pointer;
-          transition: all 0.2s;
-          box-shadow: 0 0 20px rgba(0, 112, 243, 0.4);
-        }
-        .btn-submit-registration:hover:not(:disabled) {
-          background: #0060df;
-          box-shadow: 0 0 30px rgba(0, 112, 243, 0.6);
-        }
-        .btn-submit-registration:disabled {
-          opacity: 0.5;
-          cursor: not-allowed;
-        }
-
-        /* ─── Digital License Card Preview ─── */
-        .preview-box-header {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          font-size: 14px;
-          font-weight: 700;
-          color: #ffffff;
-          margin-bottom: 14px;
-        }
-        .digital-license-card {
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.12));
-          border-radius: 16px;
-          padding: 24px;
-          display: flex;
-          flex-direction: column;
-          gap: 16px;
-          box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
-        }
-        .card-top-bar {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-        }
-        .card-logo-pill {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          font-size: 11px;
-          font-weight: 800;
-          color: var(--accent-cyan, #00c2ff);
-          background: rgba(0, 194, 255, 0.1);
-          padding: 4px 10px;
-          border-radius: 20px;
-        }
-        .card-status-badge {
-          font-size: 11px;
-          font-weight: 700;
-          padding: 3px 8px;
-          border-radius: 6px;
-        }
-        .card-status-badge.active {
-          background: rgba(34, 197, 94, 0.15);
-          color: #86efac;
-        }
-        .card-status-badge.trial {
-          background: rgba(245, 158, 11, 0.15);
-          color: #fde047;
-        }
-        .card-status-badge.suspended {
-          background: rgba(239, 68, 68, 0.15);
-          color: #fca5a5;
-        }
-        .card-tenant-name {
-          margin: 0 0 8px;
-          font-size: 20px;
-          font-weight: 800;
-          color: #ffffff;
-        }
-        .card-owner-line, .card-email-line {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          font-size: 13px;
-          color: var(--text-secondary, #a1a1aa);
-          margin-bottom: 4px;
-        }
-        .card-plan-highlight {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 8px;
-          padding: 10px 14px;
-        }
-        .highlight-plan-title {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          font-size: 13px;
-          font-weight: 700;
-          color: var(--accent-cyan, #00c2ff);
-        }
-        .highlight-plan-price {
-          font-size: 15px;
-          font-weight: 800;
-          color: #ffffff;
-        }
-        .card-bottom-footer {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          border-top: 1px solid rgba(255, 255, 255, 0.08);
-          padding-top: 12px;
-        }
-        .card-id-block small, .card-expiry-block small {
-          display: block;
-          font-size: 9px;
-          color: #71717a;
-          margin-bottom: 2px;
-        }
-        .card-id-block code {
-          font-family: 'JetBrains Mono', monospace;
-          font-size: 11px;
-          color: var(--accent-cyan, #00c2ff);
-        }
-        .card-expiry-block span {
-          font-size: 12px;
-          font-weight: 700;
-          color: #e4e4e7;
-        }
-
-        /* Success Kit Card */
-        .success-kit-card {
-          margin-top: 20px;
-          background: rgba(34, 197, 94, 0.08);
-          border: 1px solid rgba(34, 197, 94, 0.3);
-          border-radius: 14px;
-          padding: 20px;
-          display: flex;
-          flex-direction: column;
-          gap: 16px;
-        }
-        .success-kit-header {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-        }
-        .success-icon {
-          font-size: 32px;
-          color: #22c55e;
-        }
-        .success-kit-header h4 {
-          margin: 0;
-          font-size: 15px;
-          color: #ffffff;
-        }
-        .success-kit-header p {
-          margin: 2px 0 0;
-          font-size: 12px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .credentials-list {
-          display: flex;
-          flex-direction: column;
-          gap: 10px;
-          background: var(--bg-input, #0a0a0a);
-          border-radius: 8px;
-          padding: 12px;
-        }
-        .credential-row {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          font-size: 13px;
-        }
-        .cred-title { color: #a1a1aa; }
-        .cred-val-box {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-        }
-        .cred-val-box code {
-          font-family: 'JetBrains Mono', monospace;
-          color: var(--accent-cyan, #00c2ff);
-        }
-        .btn-copy-mini {
-          display: flex;
-          align-items: center;
-          gap: 4px;
-          background: rgba(255, 255, 255, 0.1);
-          border: none;
-          color: #ffffff;
-          padding: 3px 8px;
-          border-radius: 6px;
-          font-size: 11px;
-          cursor: pointer;
-        }
-        .pass-pill {
-          background: rgba(245, 158, 11, 0.15);
-          color: #fde047;
-          padding: 2px 8px;
-          border-radius: 6px;
-          font-family: 'JetBrains Mono', monospace;
-        }
-
-        /* ─── Pricing Matrix Tab ─── */
-        .plans-matrix-header {
-          text-align: center;
-          margin-bottom: 32px;
-        }
-        .plans-matrix-header h2 {
-          margin: 0;
-          font-size: 22px;
-          font-weight: 800;
-          color: #ffffff;
-        }
-        .plans-matrix-header p {
-          margin: 6px 0 0;
-          font-size: 14px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .plans-showcase-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-          gap: 20px;
-        }
-        .plan-showcase-card {
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 14px;
-          padding: 24px 20px 20px;
-          display: flex;
-          flex-direction: column;
-          position: relative;
-          transition: transform 0.2s, box-shadow 0.2s;
-        }
-        .plan-showcase-card:hover {
-          transform: translateY(-4px);
-          box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
-          border-color: rgba(255, 255, 255, 0.25);
-        }
-        .plan-showcase-card.popular {
-          border-color: #0070f3;
-        }
-        .plan-showcase-card.best-value {
-          border-color: #f59e0b;
-        }
-        .featured-banner {
-          position: absolute;
-          top: -12px;
-          right: 20px;
-          background: #0070f3;
-          color: #ffffff;
-          font-size: 11px;
-          font-weight: 800;
-          padding: 4px 12px;
-          border-radius: 8px;
-        }
-        .featured-banner.gold { background: #f59e0b; color: #000; }
-        .featured-banner.purple { background: #8b5cf6; }
-        .showcase-icon-box {
-          width: 44px;
-          height: 44px;
-          border-radius: 10px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          margin-bottom: 12px;
-        }
-        .plan-showcase-card.indigo .showcase-icon-box {
-          background: rgba(99, 102, 241, 0.15);
-          color: #a5b4fc;
-        }
-        .plan-showcase-card.cyan .showcase-icon-box {
-          background: rgba(0, 194, 255, 0.15);
-          color: #67e8f9;
-        }
-        .plan-showcase-card.emerald .showcase-icon-box {
-          background: rgba(34, 197, 94, 0.15);
-          color: #86efac;
-        }
-        .plan-showcase-card.amber .showcase-icon-box {
-          background: rgba(245, 158, 11, 0.15);
-          color: #fde047;
-        }
-        .plan-showcase-card.gray .showcase-icon-box {
-          background: rgba(255, 255, 255, 0.08);
-          color: #d4d4d8;
-        }
-        .showcase-title {
-          margin: 0;
-          font-size: 17px;
-          font-weight: 800;
-          color: #ffffff;
-        }
-        .showcase-subtitle {
-          margin: 2px 0 12px;
-          font-size: 12px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .showcase-price-box {
-          display: flex;
-          align-items: baseline;
-          gap: 4px;
-          margin-bottom: 14px;
-        }
-        .currency-val {
-          font-size: 32px;
-          font-weight: 900;
-          color: #ffffff;
-        }
-        .currency-unit {
-          font-size: 16px;
-          font-weight: 700;
-          color: var(--accent-cyan, #00c2ff);
-        }
-        .period-unit {
-          font-size: 12px;
-          color: var(--text-muted, #71717a);
-        }
-        .showcase-desc {
-          font-size: 13px;
-          color: #d4d4d8;
-          line-height: 1.5;
-          margin: 0 0 16px;
-          min-height: 54px;
-        }
-        .showcase-features-list {
-          border-top: 1px solid rgba(255, 255, 255, 0.08);
-          padding-top: 14px;
-          margin-bottom: 20px;
-          flex: 1;
-        }
-        .showcase-features-list h5 {
-          margin: 0 0 10px;
-          font-size: 12px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .showcase-features-list ul {
-          list-style: none;
-          padding: 0;
-          margin: 0;
-          display: flex;
-          flex-direction: column;
-          gap: 8px;
-        }
-        .showcase-features-list li {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          font-size: 12px;
-          color: #e4e4e7;
-        }
-        .check-icon {
-          font-size: 16px;
-          color: #22c55e;
-        }
-        .btn-select-for-add {
-          width: 100%;
-          background: #0070f3;
-          color: #ffffff;
-          border: none;
-          border-radius: 8px;
-          padding: 10px;
-          font-size: 13px;
-          font-weight: 700;
-          cursor: pointer;
-          transition: all 0.2s;
-        }
-        .btn-select-for-add:hover {
-          background: #0060df;
-        }
-
-        /* ─── Modals (Matching CCMS Shift / Expense Modals) ─── */
-        .modal-overlay {
-          position: fixed;
-          inset: 0;
-          background: rgba(0, 0, 0, 0.75);
-          backdrop-filter: blur(6px);
-          z-index: 999;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 20px;
-        }
-        .modal-container {
-          background: var(--bg-surface, #111111);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.15));
-          border-radius: 14px;
-          width: 100%;
-          max-width: 580px;
-          max-height: 90vh;
-          overflow-y: auto;
-          box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
-          direction: rtl;
-        }
-        .modal-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          padding: 18px 24px;
-          border-bottom: 1px solid var(--border-default, rgba(255, 255, 255, 0.08));
-        }
-        .modal-header-title {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-        }
-        .modal-header-icon {
-          font-size: 26px;
-          color: var(--accent-cyan, #00c2ff);
-        }
-        .modal-header-title h3 {
-          margin: 0;
-          font-size: 16px;
-          color: #ffffff;
-        }
-        .modal-header-title p {
-          margin: 2px 0 0;
-          font-size: 12px;
-          color: var(--text-secondary, #a1a1aa);
-        }
-        .btn-close-modal {
-          background: none;
-          border: none;
-          color: #a1a1aa;
-          cursor: pointer;
-        }
-        .btn-close-modal:hover {
-          color: #ffffff;
-        }
-        .modal-body-form {
-          padding: 24px;
-          display: flex;
-          flex-direction: column;
-          gap: 18px;
-        }
-        .modal-field {
-          display: flex;
-          flex-direction: column;
-          gap: 8px;
-        }
-        .modal-field label {
-          font-size: 13px;
-          font-weight: 700;
-          color: #d4d4d8;
-        }
-        .modal-plans-grid {
-          display: grid;
-          grid-template-columns: 1fr 1fr;
-          gap: 10px;
-        }
-        .modal-plan-card {
-          background: var(--bg-input, #0a0a0a);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          border-radius: 8px;
-          padding: 10px 12px;
-          cursor: pointer;
-          transition: all 0.2s;
-        }
-        .modal-plan-card.active {
-          border-color: #0070f3;
-          background: rgba(0, 112, 243, 0.12);
-        }
-        .modal-plan-title {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          font-size: 12px;
-          color: #ffffff;
-          margin-bottom: 2px;
-        }
-        .modal-plan-price {
-          font-size: 11px;
-          color: var(--accent-cyan, #00c2ff);
-        }
-        .quick-extend-buttons {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          flex-wrap: wrap;
-        }
-        .btn-extend-chip {
-          background: rgba(255, 255, 255, 0.06);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.12));
-          color: #d4d4d8;
-          padding: 6px 12px;
-          border-radius: 8px;
-          font-size: 12px;
-          cursor: pointer;
-          transition: all 0.2s;
-        }
-        .btn-extend-chip:hover {
-          background: rgba(0, 194, 255, 0.15);
-          border-color: var(--accent-cyan, #00c2ff);
-          color: var(--accent-cyan, #00c2ff);
-        }
-        .modal-footer-actions {
-          display: flex;
-          align-items: center;
-          justify-content: flex-end;
-          gap: 10px;
-          margin-top: 10px;
-          border-top: 1px solid var(--border-default, rgba(255, 255, 255, 0.08));
-          padding-top: 16px;
-        }
-        .btn-modal-cancel {
-          background: rgba(255, 255, 255, 0.06);
-          border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
-          color: #d4d4d8;
-          padding: 10px 18px;
-          border-radius: 8px;
-          font-size: 13px;
-          font-weight: 600;
-          cursor: pointer;
-        }
-        .btn-modal-save {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          background: #0070f3;
-          color: #ffffff;
-          border: none;
-          padding: 10px 20px;
-          border-radius: 8px;
-          font-size: 13px;
-          font-weight: 700;
-          cursor: pointer;
-        }
-
-        /* ─── Alerts & Spinners ─── */
-        .alert-banner {
-          display: flex;
-          align-items: center;
-          gap: 10px;
-          padding: 12px 16px;
-          border-radius: 8px;
-          font-size: 13px;
-          margin-bottom: 16px;
-        }
-        .error-banner {
-          background: rgba(239, 68, 68, 0.12);
-          border: 1px solid rgba(239, 68, 68, 0.3);
-          color: #f87171;
-        }
-        .empty-state-box {
-          text-align: center;
-          padding: 60px 20px;
-          display: flex;
-          flex-direction: column;
-          align-items: center;
-          gap: 12px;
-        }
-        .empty-icon {
-          font-size: 48px;
-          color: #71717a;
-        }
-        .empty-state-box h4 {
-          margin: 0;
-          font-size: 16px;
-          color: #ffffff;
-        }
-        .empty-state-box p {
-          margin: 0;
-          font-size: 13px;
-          color: var(--text-secondary, #a1a1aa);
-          max-width: 420px;
-        }
-        .spin-anim {
-          animation: spin 1s linear infinite;
-        }
-        .spinner-large {
-          width: 40px;
-          height: 40px;
-          border: 3px solid rgba(0, 194, 255, 0.2);
-          border-top-color: var(--accent-cyan, #00c2ff);
-          border-radius: 50%;
-          animation: spin 1s linear infinite;
-        }
-        .animate-fade-in {
-          animation: fadeIn 0.25s ease-out;
-        }
-        @keyframes fadeIn {
-          from { opacity: 0; transform: translateY(4px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-      `}</style>
+      <style>{saStyles}</style>
     </div>
   );
 }
+
+// ─── KPI Card Subcomponent ────────────────────────────────────────────────────
+
+function KpiCard({
+  icon,
+  accent,
+  title,
+  value,
+  caption,
+  captionTone = 'muted',
+  active = false,
+  onClick,
+}: {
+  icon: string;
+  accent: string;
+  title: string;
+  value: React.ReactNode;
+  caption: string;
+  captionTone?: 'muted' | 'warn';
+  active?: boolean;
+  onClick?: () => void;
+}) {
+  const Tag = onClick ? 'button' : 'div';
+  return (
+    <Tag
+      type={onClick ? 'button' : undefined}
+      onClick={onClick}
+      className={`sa-kpi-card text-right ${onClick ? 'cursor-pointer' : ''} ${active ? 'is-active' : ''}`}
+      style={active ? { borderColor: accent } : undefined}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-secondary)' }}>
+          {title}
+        </span>
+        <span
+          className="sa-kpi-icon"
+          style={{ background: `${accent}1A`, color: accent }}
+        >
+          <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>{icon}</span>
+        </span>
+      </div>
+      <div className="mt-2 tabular-nums">{value}</div>
+      <div
+        className="mt-1 text-[11px] truncate"
+        style={{ color: captionTone === 'warn' ? '#fbbf24' : 'var(--text-muted)' }}
+      >
+        {caption}
+      </div>
+    </Tag>
+  );
+}
+
+// ─── Scoped CCMS-Native Styles ────────────────────────────────────────────────
+
+const saStyles = `
+.sa-root {
+  background-color: var(--bg-base);
+  color: var(--text-primary);
+}
+
+/* Lock screen */
+.sa-lock-card {
+  width: 100%;
+  max-width: 430px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-top: 1px solid rgba(0, 194, 255, 0.32);
+  border-radius: 20px;
+  padding: 28px 24px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.sa-lock-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.sa-lock-logo-wrap {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: var(--bg-base);
+  border: 1px solid rgba(0, 194, 255, 0.3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 0 20px rgba(0, 194, 255, 0.14);
+}
+
+.sa-alert-err {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 11px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  color: #fca5a5;
+  font-size: 13px;
+}
+
+/* Header */
+.sa-header {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: rgba(17, 17, 17, 0.9);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--border-default);
+}
+
+.sa-header-inner {
+  max-width: 1560px;
+  margin: 0 auto;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sa-brand-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  background: var(--bg-base);
+  border: 1px solid rgba(0, 194, 255, 0.3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sa-chip-cyan {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(0, 194, 255, 0.12);
+  color: var(--accent-cyan);
+  border: 1px solid rgba(0, 194, 255, 0.28);
+}
+
+.sa-nav-pills {
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+}
+
+.sa-nav-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  transition: all 0.2s;
+}
+
+.sa-nav-pill:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.sa-nav-pill.is-active {
+  background: #0066CC;
+  color: #ffffff;
+  box-shadow: 0 2px 14px rgba(0, 102, 204, 0.38);
+}
+
+.sa-nav-count {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* Mobile Nav */
+.sa-mobile-nav {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 0 12px 10px;
+}
+
+.sa-mobile-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+  transition: all 0.2s;
+}
+
+.sa-mobile-tab.is-active {
+  background: #0066CC;
+  color: #ffffff;
+  border-color: rgba(0, 194, 255, 0.45);
+}
+
+/* Buttons */
+.sa-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 18px;
+  border-radius: 11px;
+  background: linear-gradient(135deg, #0077e6 0%, #005bb5 100%);
+  color: #ffffff;
+  font-size: 13.5px;
+  font-weight: 700;
+  box-shadow: 0 4px 18px rgba(0, 102, 204, 0.35);
+  transition: filter 0.15s, transform 0.15s;
+}
+
+.sa-primary-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.sa-primary-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sa-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  transition: all 0.15s;
+}
+
+.sa-icon-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-glow);
+}
+
+.sa-lock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  color: #f87171;
+  transition: background 0.15s;
+}
+
+.sa-lock-btn:hover {
+  background: rgba(239, 68, 68, 0.2);
+}
+
+.sa-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 42px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+
+.sa-ghost-btn:hover,
+.sa-ghost-btn.is-active {
+  color: var(--accent-cyan);
+  border-color: rgba(0, 194, 255, 0.4);
+  background: rgba(0, 194, 255, 0.08);
+}
+
+.sa-danger-soft-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 40px;
+  border-radius: 9px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  color: #f87171;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+/* Panels & Cards */
+.sa-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+}
+
+.sa-subcard {
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+  border-radius: 13px;
+  padding: 14px;
+}
+
+.sa-section-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* KPI Cards */
+.sa-kpi-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 15px;
+  padding: 14px 16px;
+  transition: border-color 0.2s, transform 0.15s, background 0.2s;
+  width: 100%;
+}
+
+.sa-kpi-card:hover {
+  border-color: var(--border-glow);
+  background: var(--bg-elevated);
+}
+
+.sa-kpi-card.is-active {
+  background: var(--bg-elevated);
+  box-shadow: 0 0 0 1px rgba(0, 194, 255, 0.2);
+}
+
+.sa-kpi-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* Quick Filter Chips */
+.sa-no-scrollbar::-webkit-scrollbar { display: none; }
+.sa-no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+.sa-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  transition: all 0.15s;
+}
+
+.sa-filter-chip:hover {
+  color: var(--text-primary);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.sa-filter-chip.is-active {
+  background: rgba(0, 194, 255, 0.14);
+  border-color: rgba(0, 194, 255, 0.45);
+  color: #7dd3fc;
+}
+
+.sa-filter-count {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.sa-filter-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #f87171;
+  white-space: nowrap;
+}
+
+.sa-mini-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 5px;
+}
+
+.sa-field-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+/* Table */
+.sa-table-head {
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.sa-table-row {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.sa-table-row:hover {
+  background: rgba(0, 194, 255, 0.04);
+}
+
+.sa-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(0, 194, 255, 0.18), rgba(0, 102, 204, 0.25));
+  border: 1px solid rgba(0, 194, 255, 0.28);
+  color: #7dd3fc;
+  font-weight: 800;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sa-tag-purple {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(139, 92, 246, 0.16);
+  color: #c4b5fd;
+  border: 1px solid rgba(139, 92, 246, 0.3);
+}
+
+.sa-tag-amber {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.sa-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.sa-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.sa-wa-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: rgba(37, 211, 102, 0.14);
+  border: 1px solid rgba(37, 211, 102, 0.32);
+  color: #4ade80;
+  font-size: 11px;
+  font-weight: 700;
+  transition: background 0.15s;
+}
+
+.sa-wa-pill:hover {
+  background: rgba(37, 211, 102, 0.24);
+}
+
+.sa-manage-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  background: rgba(0, 194, 255, 0.1);
+  border: 1px solid rgba(0, 194, 255, 0.28);
+  color: #7dd3fc;
+  font-size: 12px;
+  font-weight: 700;
+  transition: all 0.15s;
+}
+
+.sa-manage-btn:hover {
+  background: rgba(0, 194, 255, 0.2);
+}
+
+/* Mobile Tenant Card */
+.sa-mobile-card {
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  cursor: pointer;
+  transition: border-color 0.2s;
+}
+
+.sa-mobile-card:active {
+  border-color: var(--border-glow);
+}
+
+.sa-mobile-meta-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.sa-mobile-k {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.sa-wa-mobile-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  background: rgba(37, 211, 102, 0.14);
+  border: 1px solid rgba(37, 211, 102, 0.35);
+  color: #4ade80;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+/* Toggle Row */
+.sa-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+  cursor: pointer;
+}
+
+.sa-checkbox {
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  accent-color: var(--accent-cyan);
+  flex-shrink: 0;
+}
+
+/* Drawer */
+.sa-drawer {
+  width: 100%;
+  max-width: 820px;
+  height: 100%;
+  background: var(--bg-surface);
+  border-inline-start: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  box-shadow: -20px 0 60px rgba(0, 0, 0, 0.65);
+}
+
+.sa-drawer-head {
+  padding: 16px 20px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sa-wa-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: #25D366;
+  color: #052e16;
+  font-size: 12.5px;
+  font-weight: 800;
+}
+
+.sa-usage-box {
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+  border-radius: 11px;
+  padding: 10px 8px;
+  text-align: center;
+}
+
+.sa-drawer-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+}
+
+.sa-drawer-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  transition: all 0.15s;
+}
+
+.sa-drawer-tab.is-active {
+  background: #0066CC;
+  color: #ffffff;
+}
+
+.sa-action-card {
+  background: var(--bg-base);
+  border: 1px solid var(--border-default);
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sa-action-submit {
+  width: 100%;
+  min-height: 40px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 800;
+  transition: filter 0.15s;
+}
+.sa-action-submit:hover:not(:disabled) { filter: brightness(1.08); }
+.sa-action-submit:disabled { opacity: 0.5; cursor: not-allowed; }
+.sa-action-submit.green { background: #22C55E; color: #052e16; }
+.sa-action-submit.cyan { background: #0066CC; color: #ffffff; }
+.sa-action-submit.red { background: #EF4444; color: #ffffff; }
+
+.sa-timeline-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+.sa-timeline-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+
+.sa-meta-pre {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-base);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  overflow-x: auto;
+}
+
+.sa-history-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+/* Toast */
+.sa-toast {
+  position: fixed;
+  bottom: calc(20px + var(--safe-bottom, 0px));
+  left: 20px;
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  font-size: 13px;
+  font-weight: 700;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+}
+
+.sa-toast.ok {
+  background: #062816;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  color: #86efac;
+}
+
+.sa-toast.err {
+  background: #2b0a0d;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+`;

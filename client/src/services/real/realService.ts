@@ -153,6 +153,103 @@ export const realService: DataService = {
     return data;
   },
 
+  async getPublicConfig() {
+    const { data } = await http.get('/api/auth/public-config');
+    return data;
+  },
+
+  async getMyLicense() {
+    const { data } = await http.get('/api/auth/license');
+    return data;
+  },
+
+  async signupSelfService(payload) {
+    const { data } = await http.post('/api/auth/signup', payload);
+    return data;
+  },
+
+  async verifySignupOtp(payload) {
+    const { data } = await http.post('/api/auth/signup/verify-otp', payload);
+    return data;
+  },
+
+  async resendSignupOtp(email: string) {
+    const { data } = await http.post('/api/auth/signup/resend-otp', { email });
+    return data;
+  },
+
+  async getSuperAdminOverview(secretKey: string) {
+    const { data } = await http.get('/api/super-admin/overview', {
+      headers: { 'x-super-admin-key': secretKey },
+    });
+    return data;
+  },
+
+  async listSuperAdminTenants(secretKey: string, params = {}) {
+    const { data } = await http.get('/api/super-admin/tenants', {
+      headers: { 'x-super-admin-key': secretKey },
+      params,
+    });
+    return data;
+  },
+
+  async getSuperAdminTenantDetail(secretKey: string, id: string, eventType?: string) {
+    const { data } = await http.get(`/api/super-admin/tenants/${id}`, {
+      headers: { 'x-super-admin-key': secretKey },
+      params: eventType ? { eventType } : undefined,
+    });
+    return data;
+  },
+
+  async superAdminActivatePlan(secretKey: string, id: string, payload) {
+    const { data } = await http.post(`/api/super-admin/tenants/${id}/activate-plan`, payload, {
+      headers: { 'x-super-admin-key': secretKey },
+    });
+    return data;
+  },
+
+  async superAdminExtendTrial(secretKey: string, id: string, payload) {
+    const { data } = await http.post(`/api/super-admin/tenants/${id}/extend-trial`, payload, {
+      headers: { 'x-super-admin-key': secretKey },
+    });
+    return data;
+  },
+
+  async superAdminBlockTenant(secretKey: string, id: string, reason?: string) {
+    const { data } = await http.post(`/api/super-admin/tenants/${id}/block`, { reason }, {
+      headers: { 'x-super-admin-key': secretKey },
+    });
+    return data;
+  },
+
+  async superAdminUnblockTenant(secretKey: string, id: string, payload = {}) {
+    const { data } = await http.post(`/api/super-admin/tenants/${id}/unblock`, payload, {
+      headers: { 'x-super-admin-key': secretKey },
+    });
+    return data;
+  },
+
+  async superAdminAddNote(secretKey: string, id: string, note: string) {
+    const { data } = await http.post(`/api/super-admin/tenants/${id}/notes`, { note }, {
+      headers: { 'x-super-admin-key': secretKey },
+    });
+    return data;
+  },
+
+  async getSuperAdminSettings(secretKey: string) {
+    const { data } = await http.get('/api/super-admin/settings', {
+      headers: { 'x-super-admin-key': secretKey },
+    });
+    return data;
+  },
+
+  async updateSuperAdminSettings(secretKey: string, payload) {
+    const { data } = await http.put('/api/super-admin/settings', payload, {
+      headers: { 'x-super-admin-key': secretKey },
+    });
+    return data;
+  },
+
   async listPublicEmployees() {
     const { data } = await http.get<{ users: User[] }>('/api/auth/employees-public');
     return data.users;

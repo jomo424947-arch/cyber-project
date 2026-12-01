@@ -210,7 +210,7 @@ function ServerOfflineScreen() {
 }
 
 export default function App() {
-  const { isAuthenticated, isActivated, activationStatus, homePath, loading, serverOffline } = useAuth();
+  const { isAuthenticated, isActivated, activationStatus, licenseEnforcementV2, isBlocked, homePath, loading, serverOffline } = useAuth();
   const location = useLocation();
 
   // Show loading spinner while checking auth state
@@ -222,9 +222,15 @@ export default function App() {
   const isSuperAdminRoute = location.pathname === '/super-admin';
   const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
 
-  // Device activation is only required on local offline Desktop Electron terminals
+  // Device activation is only required on local offline Desktop Electron terminals.
+  // Under V2, expired/sync_required/clock_tampered stay accessible in read-only mode
+  // with the Subscribe modal rather than kicking the user out of their data.
   if (isElectron && !isActivated && !isSuperAdminRoute) {
-    return <AuthPage forceView={activationStatus === 'suspended' ? 'suspended' : 'activate'} />;
+    return <AuthPage forceView={activationStatus === 'suspended' || activationStatus === 'blocked' ? 'suspended' : 'activate'} />;
+  }
+
+  if (licenseEnforcementV2 && isBlocked && !isSuperAdminRoute) {
+    return <AuthPage forceView="suspended" />;
   }
 
   // isAuthenticated drives the route guards below. When the user logs in

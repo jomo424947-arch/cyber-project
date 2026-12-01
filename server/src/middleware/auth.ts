@@ -4,25 +4,102 @@ import { cloudSupabase } from '../lib/cloud-supabase';
 import { unauthorized, forbidden, ApiError } from '../lib/errors';
 import type { Role } from '../lib/types';
 import { verifyToken } from '../lib/local-auth';
-import { isSubscriptionExpired } from './license';
+import { isSubscriptionExpired, isAllowedDuringExpiredReadOnly } from './license';
+import { isLicenseEnforcementV2Enabled } from '../lib/env';
+import { fetchTenantLicense, type ResolvedLicense } from '../lib/license-service';
+import { logActivity, touchTenantUserActivity } from '../lib/activity-log';
 
 interface CachedTenantStatus {
   status: string | null;
   expires_at: string | null;
+  resolvedLicense?: ResolvedLicense | null;
   checkedAt: number;
 }
 
-const TENANT_STATUS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const TENANT_STATUS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes (legacy V1)
+const TENANT_LICENSE_V2_CACHE_TTL_MS = 60 * 1000; // 1 minute (V2 for prompt admin activation pickup)
 const tenantStatusCache = new Map<string, CachedTenantStatus>();
+const lastSeenTouchMap = new Map<string, number>();
+const lastLicenseFailLogMap = new Map<string, number>();
 
 export function invalidateTenantStatusCache(tenantId?: string) {
   if (tenantId) tenantStatusCache.delete(tenantId);
   else tenantStatusCache.clear();
 }
 
-async function checkCloudTenantSubscription(tenantId: string): Promise<void> {
+async function checkCloudTenantSubscription(tenantId: string, req: Request): Promise<void> {
   if (process.env.OFFLINE_MODE === 'true' || !cloudSupabase || !tenantId) return;
 
+  // ─── V2 ENFORCEMENT PATH (behind LICENSE_ENFORCEMENT_V2=true) ────────────
+  if (isLicenseEnforcementV2Enabled()) {
+    const cached = tenantStatusCache.get(tenantId);
+    let license: ResolvedLicense | null = null;
+
+    if (cached?.resolvedLicense && Date.now() - cached.checkedAt < TENANT_LICENSE_V2_CACHE_TTL_MS) {
+      license = cached.resolvedLicense;
+    } else {
+      try {
+        license = await fetchTenantLicense(tenantId);
+        if (license) {
+          tenantStatusCache.set(tenantId, {
+            status: license.effective_status,
+            expires_at: license.effective_ends_at,
+            resolvedLicense: license,
+            checkedAt: Date.now(),
+          });
+        }
+      } catch (err) {
+        console.warn('[auth] Cloud V2 license check skipped due to error:', err);
+        return;
+      }
+    }
+
+    // Throttled last_seen_at / app_version update (every 5 minutes)
+    const lastTouch = lastSeenTouchMap.get(tenantId) || 0;
+    if (Date.now() - lastTouch > 5 * 60 * 1000) {
+      lastSeenTouchMap.set(tenantId, Date.now());
+      void touchTenantUserActivity(tenantId, null, { req });
+    }
+
+    if (!license) return;
+
+    const targetPath = req.originalUrl || req.path;
+
+    if (license.effective_status === 'blocked') {
+      throw new ApiError(
+        403,
+        'Your account has been blocked. Please contact support.',
+        'ACCOUNT_BLOCKED'
+      );
+    }
+
+    if (license.effective_status === 'expired') {
+      if (isAllowedDuringExpiredReadOnly(req.method, targetPath)) {
+        return;
+      }
+
+      const logKey = `${tenantId}:expired`;
+      if (Date.now() - (lastLicenseFailLogMap.get(logKey) || 0) > 5 * 60 * 1000) {
+        lastLicenseFailLogMap.set(logKey, Date.now());
+        void logActivity({
+          tenantId,
+          eventType: 'license_check_failed',
+          metadata: { code: 'LICENSE_EXPIRED', method: req.method, path: targetPath.split('?')[0] },
+          req,
+        });
+      }
+
+      throw new ApiError(
+        402,
+        'Your trial or subscription has expired. Existing data stays read-only until you subscribe.',
+        'LICENSE_EXPIRED'
+      );
+    }
+
+    return;
+  }
+
+  // ─── LEGACY V1 PATH (LICENSE_ENFORCEMENT_V2 OFF — default) ───────────────
   const cached = tenantStatusCache.get(tenantId);
   let status: string | null = null;
   let expiresAt: string | null = null;
@@ -61,16 +138,11 @@ async function checkCloudTenantSubscription(tenantId: string): Promise<void> {
  * Verifies the `Authorization: Bearer <token>` header or `sb-access-token` cookie
  * against local JWT signing, then loads the user's role and tenant_id.
  *
- * FIX: tenant_id is now read directly from the JWT payload (where it is embedded
- * at login time). This prevents the previous bug where multiple cafés on the same
- * local machine could see each other's data because the server was falling back
- * to the global `tenant_config` table (which only holds the LAST activated tenant).
- *
  * Attaches { id, email, role, tenant_id } to req.user.
  */
 export async function verifyJWT(req: Request, _res: Response, next: NextFunction) {
   try {
-    let token =
+    const token =
       (req.headers.authorization && req.headers.authorization.toLowerCase().startsWith('bearer ')
         ? req.headers.authorization.slice(7).trim()
         : null) ||
@@ -88,8 +160,6 @@ export async function verifyJWT(req: Request, _res: Response, next: NextFunction
     try {
       const decoded = verifyToken(token);
       userId = decoded.id;
-      // FIX: Read tenant_id from the JWT payload directly.
-      // This was missing before, causing tenant isolation failures.
       tokenTenantId = decoded.tenant_id ?? null;
     } catch {
       // Fallback to Supabase Cloud verification if local JWT check fails
@@ -99,14 +169,11 @@ export async function verifyJWT(req: Request, _res: Response, next: NextFunction
           throw unauthorized('Invalid or expired token');
         }
         userId = data.user.id;
-        // Cloud tokens don't carry tenant_id — will be loaded from DB below
       } else {
         throw unauthorized('Invalid or expired token');
       }
     }
 
-    // Load user profile from DB to get role and validate the user still exists.
-    // Also used to get tenant_id when the token doesn't carry it (cloud JWT case).
     let userRow: any = null;
     try {
       const { data } = await supabase
@@ -132,20 +199,24 @@ export async function verifyJWT(req: Request, _res: Response, next: NextFunction
       throw unauthorized('User not found');
     }
 
-    // FIX: Determine the effective tenant_id with a strict priority order:
-    //  1. JWT payload (most reliable — set at login time, café-specific)
-    //  2. DB user row (reliable if user was created with correct tenant_id)
-    //  3. Reject the request — do NOT fall back to global tenant_config,
-    //     as that would give café A the data of café B (last activated tenant).
     const effectiveTenantId: string | null =
-      tokenTenantId ||         // from JWT (most trusted source)
-      userRow.tenant_id ||     // from DB user row
-      null;                    // ← intentionally null; controllers will filter accordingly
+      tokenTenantId ||
+      userRow.tenant_id ||
+      null;
+
+    const url = req.originalUrl || req.path || '';
+    const skipLicenseCheck = isLicenseEnforcementV2Enabled()
+      ? url.startsWith('/api/auth/logout') ||
+      url.startsWith('/api/auth/license') ||
+      url.startsWith('/api/auth/me') ||
+      url.startsWith('/api/auth/cloud-sync/pull') ||
+      url.startsWith('/api/auth/sync')
+      : url.startsWith('/api/auth/logout') || url.startsWith('/api/auth/license');
 
     if (!effectiveTenantId) {
       console.warn(`[auth] User ${userId} has no tenant_id. Access will be restricted.`);
-    } else if (!req.originalUrl?.startsWith('/api/auth/logout')) {
-      await checkCloudTenantSubscription(effectiveTenantId);
+    } else if (!skipLicenseCheck) {
+      await checkCloudTenantSubscription(effectiveTenantId, req);
     }
 
     req.user = {

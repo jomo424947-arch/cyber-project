@@ -1,11 +1,8 @@
-import dotenv from 'dotenv';
-import path from 'path';
+import { loadServerEnv, isLicenseEnforcementV2Enabled } from './lib/env';
+loadServerEnv();
 
-// Load env variables from multiple locations to handle different execution cwd environments
-dotenv.config(); // CWD
-dotenv.config({ path: path.join(__dirname, '.env') }); // same directory (for packaged Electron)
-dotenv.config({ path: path.join(__dirname, '../.env') }); // server/.env
-dotenv.config({ path: path.join(__dirname, '../../.env') }); // workspace root/.env
+import path from 'path';
+import jwt from 'jsonwebtoken';
 
 import express from 'express';
 import cors from 'cors';
@@ -14,7 +11,7 @@ import morgan from 'morgan';
 import fs from 'fs';
 
 import cookieParser from 'cookie-parser';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
 import authRoutes from './routes/auth.routes';
 import deviceRoutes from './routes/devices.routes';
@@ -33,6 +30,7 @@ import roomRoutes from './routes/rooms.routes';
 import cafeTableRoutes from './routes/cafe-tables.routes';
 import shiftRoutes from './routes/shifts.routes';
 import monthlyClosingsRoutes from './routes/monthly-closings.routes';
+import superAdminRoutes from './routes/super-admin.routes';
 import { errorHandler, notFoundHandler } from './middleware/error';
 import { supabase } from './lib/supabase';
 import { csrfProtection } from './middleware/csrf';
@@ -40,6 +38,7 @@ import { cloudSupabase } from './lib/cloud-supabase';
 import { initDatabase, startAutoSave } from './lib/database';
 import { startSyncEngine } from './lib/sync-engine';
 import { licenseCheck } from './middleware/license';
+import { cleanupStaleUnverifiedSignups } from './lib/signup-otp';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -67,10 +66,27 @@ const allowedOrigins = new Set([
   ...extraOrigins,
 ]);
 
-// General API Rate Limiting to prevent DOS/brute-force
+// General API Rate Limiting to prevent DOS/brute-force.
+// When LICENSE_ENFORCEMENT_V2=true, key by IP + tenant/email with generous limits
+// so many staff devices sharing one café NAT IP never hit each other's quotas.
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 2000,
+  max: () => (isLicenseEnforcementV2Enabled() ? 3000 : 2000),
+  keyGenerator: (req) => {
+    const ip = ipKeyGenerator(req.ip || 'unknown');
+    if (!isLicenseEnforcementV2Enabled()) return ip;
+    try {
+      const token =
+        (req.headers.authorization?.toLowerCase().startsWith('bearer ')
+          ? req.headers.authorization.slice(7).trim()
+          : null) || req.cookies?.['sb-access-token'];
+      if (token) {
+        const decoded = jwt.decode(token) as { tenant_id?: string; id?: string } | null;
+        if (decoded?.tenant_id) return `${ip}:t:${decoded.tenant_id}:${decoded.id || ''}`;
+      }
+    } catch { }
+    return ip;
+  },
   skip: (req) => req.path === '/api/kitchen-orders/events',
   message: {
     error: {
@@ -84,7 +100,14 @@ const apiLimiter = rateLimit({
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 30, // 30 login attempts per 15 minutes
+  max: () => (isLicenseEnforcementV2Enabled() ? 40 : 30),
+  skipSuccessfulRequests: isLicenseEnforcementV2Enabled(),
+  keyGenerator: (req) => {
+    const ip = ipKeyGenerator(req.ip || 'unknown');
+    if (!isLicenseEnforcementV2Enabled()) return ip;
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    return email ? `${ip}:e:${email}` : ip;
+  },
   message: {
     error: {
       message: 'Too many authentication attempts, please try again later.',
@@ -165,6 +188,7 @@ app.use('/api/rooms', roomRoutes);
 app.use('/api/cafe-tables', cafeTableRoutes);
 app.use('/api/shifts', shiftRoutes);
 app.use('/api/financial-closings', monthlyClosingsRoutes);
+app.use('/api/super-admin', superAdminRoutes);
 
 // Serve Static Frontend if compiled client/dist exists
 const possibleDistPaths = [
@@ -197,6 +221,11 @@ async function startServer() {
     await initDatabase();
     startAutoSave(5000); // Save to disk every 5 seconds
     startSyncEngine(60000); // Run background Sync Engine every 60 seconds (1 minute)
+  } else if (cloudSupabase) {
+    // Periodically clean up unverified pending signups older than 24 hours
+    setInterval(() => {
+      void cleanupStaleUnverifiedSignups();
+    }, 60 * 60 * 1000).unref();
   }
 
   const server = app.listen(PORT, HOST, () => {

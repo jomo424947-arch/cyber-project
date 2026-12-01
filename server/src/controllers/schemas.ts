@@ -7,9 +7,23 @@ export const loginSchema = z.object({
 });
 
 export const signupSchema = z.object({
-  email: z.string().email('Valid email required'),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
-  fullName: z.string().min(2, 'Full name required').max(120).optional(),
+  email: z.string().trim().email('Please enter a valid email address / يرجى إدخال بريد إلكتروني صحيح'),
+  password: z.string().min(8, 'Password must be at least 8 characters / كلمة المرور يجب أن تكون 8 أحرف على الأقل').max(128),
+  fullName: z.string().trim().min(2, 'Full name is required / الاسم الكامل مطلوب').max(120),
+  cafeName: z.string().trim().min(2, 'Café name is required / اسم المكان مطلوب').max(120),
+  phone: z.string().trim().min(1, 'Mobile number is required / رقم الموبايل مطلوب').max(30),
+  deviceId: z.string().trim().max(128).optional(),
+});
+
+export const verifySignupOtpSchema = z.object({
+  email: z.string().trim().email('Valid email required'),
+  code: z.string().trim().regex(/^\d{6}$/, 'Verification code must be 6 digits / كود التفعيل يجب أن يتكون من 6 أرقام'),
+  password: z.string().min(1).max(128).optional(), // Optional: used only by desktop offline cache after cloud verification
+  deviceId: z.string().trim().max(128).optional(),
+});
+
+export const resendSignupOtpSchema = z.object({
+  email: z.string().trim().email('Valid email required'),
 });
 
 export const forgotPasswordSchema = z.object({

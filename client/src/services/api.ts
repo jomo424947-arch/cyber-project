@@ -80,13 +80,112 @@ export interface DataService {
     ownerFullName: string;
     ownerEmail: string;
     ownerPassword: string;
+    ownerPhone?: string;
     status?: string;
     plan?: string;
-    expires_at?: string;
+    expires_at?: string | null;
     secretKey: string;
-  }): Promise<{ success: boolean; tenant: { id: string; name: string; owner_email: string; plan?: string; expires_at?: string; status?: string } }>;
+  }): Promise<{ success: boolean; tenant: { id: string; name: string; owner_email: string; phone?: string | null; plan?: string; expires_at?: string | null; status?: string } }>;
   getTenants(secretKey: string): Promise<{ success: boolean; tenants: any[] }>;
   updateTenantStatus(id: string, updates: { status?: string; plan?: string; expires_at?: string } | string, secretKey: string): Promise<{ success: boolean; tenant?: any }>;
+
+  // Public commercial config & self-service OTP signup
+  getPublicConfig(): Promise<{
+    commercial: {
+      currency: string;
+      currency_ar: string;
+      trial_days: number;
+      whatsapp_numbers: Array<{ label: string; label_en: string; phone: string; wa: string }>;
+      plans: Array<{
+        id: string;
+        name_ar: string;
+        name_en: string;
+        price: number;
+        duration_days: number | null;
+        is_popular?: boolean;
+        is_best_value?: boolean;
+        is_permanent?: boolean;
+      }>;
+    };
+    publicKeys?: Record<string, string>;
+    licenseEnforcementV2: boolean;
+    serverTime: string;
+  }>;
+  getMyLicense(): Promise<{
+    license: any;
+    signedLicenseToken: string | null;
+    licenseKeyId: string | null;
+    commercial: any;
+    publicKeys?: Record<string, string>;
+    licenseEnforcementV2: boolean;
+    serverTime: string;
+  }>;
+  signupSelfService(payload: {
+    fullName: string;
+    cafeName: string;
+    phone: string;
+    email: string;
+    password: string;
+    deviceId?: string;
+  }): Promise<{
+    requiresVerification: boolean;
+    email: string;
+    expiresInSeconds: number;
+    resendCooldownSeconds: number;
+    message: string;
+  }>;
+  verifySignupOtp(payload: {
+    email: string;
+    code: string;
+    password?: string;
+    deviceId?: string;
+  }): Promise<{
+    user: User;
+    tenant: any;
+    license: any;
+    signedLicenseToken?: string | null;
+    trialBlocked?: boolean;
+    message: string;
+  }>;
+  resendSignupOtp(email: string): Promise<{
+    message: string;
+    expiresInSeconds?: number;
+    resendCooldownSeconds: number;
+  }>;
+
+  // Super Admin V2 visibility & actions
+  getSuperAdminOverview(secretKey: string): Promise<{ success: boolean; overview: any }>;
+  listSuperAdminTenants(
+    secretKey: string,
+    params?: {
+      search?: string;
+      status?: string;
+      plan?: string;
+      from?: string;
+      to?: string;
+      sortBy?: string;
+      sortDir?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    }
+  ): Promise<{ success: boolean; tenants: any[]; pagination: { page: number; pageSize: number; total: number; totalPages: number } }>;
+  getSuperAdminTenantDetail(secretKey: string, id: string, eventType?: string): Promise<{
+    success: boolean;
+    tenant: any;
+    license: any;
+    users: any[];
+    usage: { devices: number; sessions: number; invoices: number; shifts: number; employees: number; products: number };
+    license_history: any[];
+    notes: any[];
+    activity_logs: any[];
+  }>;
+  superAdminActivatePlan(secretKey: string, id: string, payload: { plan: string; endsAt?: string | null; note?: string }): Promise<{ success: boolean; license: any }>;
+  superAdminExtendTrial(secretKey: string, id: string, payload: { days?: number; endsAt?: string; note?: string }): Promise<{ success: boolean; license: any }>;
+  superAdminBlockTenant(secretKey: string, id: string, reason?: string): Promise<{ success: boolean; license: any }>;
+  superAdminUnblockTenant(secretKey: string, id: string, payload?: { restoreStatus?: string; note?: string }): Promise<{ success: boolean; license: any }>;
+  superAdminAddNote(secretKey: string, id: string, note: string): Promise<{ success: boolean; note: any }>;
+  getSuperAdminSettings(secretKey: string): Promise<{ success: boolean; settings: { commercial_config: any; licensing_config: any; disposable_email_domains: string[] } }>;
+  updateSuperAdminSettings(secretKey: string, payload: { commercial_config?: any; licensing_config?: any; disposable_email_domains?: string[] }): Promise<{ success: boolean; updatedKeys: string[] }>;
   listPublicEmployees(): Promise<User[]>;
   syncCloud?(): Promise<{ success: boolean; message: string }>;
 

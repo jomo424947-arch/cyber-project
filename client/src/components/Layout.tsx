@@ -10,6 +10,7 @@ import { dataService } from '../services';
 import { formatCurrency } from '../utils/format';
 import { StartShiftModal, CloseShiftModal } from './ShiftModals';
 import { SupportModal } from './SupportModal';
+import { SubscriptionPaywallModal } from './SubscriptionPaywallModal';
 import type { Shift } from '../types';
 
 interface LayoutProps {
@@ -22,7 +23,21 @@ interface LayoutProps {
 
 export function Layout({ title, subtitle, actions, children, currentShift }: LayoutProps) {
   const isMobile = useIsMobile();
-  const { user, isAdmin, logout, tenant, activationStatus, refreshActivationStatus } = useAuth();
+  const {
+    user,
+    isAdmin,
+    logout,
+    tenant,
+    licenseInfo,
+    publicConfig,
+    isReadOnly,
+    showSubscribeModal,
+    openSubscribeModal,
+    closeSubscribeModal,
+    refreshLicenseNow,
+    activationStatus,
+    refreshActivationStatus,
+  } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
   const [showMoreMenu, setShowMoreMenu] = useState(false);
@@ -33,10 +48,12 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
   const { language, setLanguage, t, isRtl } = useLanguage();
   const { theme, toggleTheme } = useTheme();
 
-  const isTrial = activationStatus === 'trial' || tenant?.status === 'trial' || tenant?.plan === 'trial';
-  const expiresAt = tenant?.expires_at;
-  const daysRemaining = expiresAt ? Math.ceil((new Date(expiresAt).getTime() - Date.now()) / (1000 * 60 * 60 * 24)) : null;
-  const isExpiringSoon = daysRemaining !== null && daysRemaining <= 3;
+  const trialDaysDefault = publicConfig.commercial.trial_days || 2;
+  const effStatus = licenseInfo?.effective_status || licenseInfo?.status || tenant?.status || activationStatus;
+  const isTrial = !isReadOnly && (effStatus === 'trial' || tenant?.plan === 'trial');
+  const expiresAt = licenseInfo?.effective_ends_at ?? tenant?.expires_at;
+  const daysRemaining = expiresAt ? Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / (1000 * 60 * 60 * 24))) : null;
+  const isExpiringSoon = !isReadOnly && daysRemaining !== null && daysRemaining <= 3;
 
   const effectiveShift = currentShift !== undefined ? currentShift : activeShift;
 
@@ -168,8 +185,64 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
             ) : null}
           </div>
 
-          {/* Middle: Trial or Expiry Warning Banner (Circled in red in screenshot) */}
-          {(isTrial || isExpiringSoon) && (
+          {/* Middle: Read-Only Expired / Sync Banner OR Trial Warning Banner */}
+          {isReadOnly ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                padding: '6px 14px',
+                borderRadius: '20px',
+                background: 'rgba(239, 68, 68, 0.16)',
+                border: '1px solid rgba(239, 68, 68, 0.45)',
+                color: '#fca5a5',
+              }}
+            >
+              <span className="material-symbols-outlined" style={{ fontSize: '18px', color: '#f87171' }}>
+                lock_clock
+              </span>
+              <span style={{ fontSize: '12px', fontWeight: 700 }}>
+                {effStatus === 'clock_tampered'
+                  ? (language === 'ar' ? 'تغيير ساعة الجهاز — مطلوب مزامنة' : 'Clock rollback — sync required')
+                  : effStatus === 'sync_required'
+                    ? (language === 'ar' ? 'مطلوب مزامنة سحابية للترخيص' : 'Online sync required')
+                    : (language === 'ar' ? 'انتهت الفترة التجريبية — وضع القراءة فقط' : 'License Expired — Read-Only Mode')}
+              </span>
+              <button
+                type="button"
+                onClick={openSubscribeModal}
+                style={{
+                  background: '#ef4444',
+                  color: '#ffffff',
+                  border: 'none',
+                  padding: '4px 12px',
+                  borderRadius: '12px',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                {language === 'ar' ? 'اشترك وفعّل الآن' : 'Subscribe Now'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void refreshLicenseNow()}
+                style={{
+                  background: 'rgba(255,255,255,0.1)',
+                  color: '#ffffff',
+                  border: '1px solid rgba(255,255,255,0.2)',
+                  padding: '4px 10px',
+                  borderRadius: '12px',
+                  fontSize: '11px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {language === 'ar' ? 'تحديث' : 'Sync'}
+              </button>
+            </div>
+          ) : (isTrial || isExpiringSoon) && (
             <div
               style={{
                 display: 'flex',
@@ -202,28 +275,24 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: 700 }}>
                 <span>
                   {isTrial
-                    ? (language === 'ar' ? 'الفترة التجريبية تقترب من الانتهاء' : 'Trial period ending soon')
+                    ? (language === 'ar' ? 'الفترة التجريبية' : 'Free Trial')
                     : (language === 'ar' ? 'تنبيه: اقتراب انتهاء الاشتراك' : 'Subscription Expiring Soon')}
                 </span>
 
                 <span style={{ opacity: 0.6 }}>•</span>
 
                 <span style={{ color: daysRemaining === 0 ? '#ef4444' : 'inherit' }}>
-                  {isTrial
+                  {daysRemaining !== null
                     ? (daysRemaining === 0
                         ? (language === 'ar' ? 'تنتهي اليوم!' : 'Expires Today!')
-                        : (language === 'ar' ? 'صالحة لمدة يومين' : 'Valid for 2 days'))
-                    : (daysRemaining !== null
-                        ? (daysRemaining === 0
-                            ? (language === 'ar' ? 'تنتهي اليوم!' : 'Expires Today!')
-                            : (language === 'ar' ? `متبقي ${daysRemaining} يوم` : `${daysRemaining} days left`))
-                        : (language === 'ar' ? 'صالحة لمدة يومين' : 'Valid for 2 days'))}
+                        : (language === 'ar' ? `متبقي ${daysRemaining} يوم` : `${daysRemaining} day(s) left`))
+                    : (language === 'ar' ? `صالحة لمدة ${trialDaysDefault} أيام` : `Valid for ${trialDaysDefault} days`)}
                 </span>
               </div>
 
               <button
                 type="button"
-                onClick={() => setShowSupportModal(true)}
+                onClick={openSubscribeModal}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -250,7 +319,7 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
                   e.currentTarget.style.background = isTrial ? 'rgba(245, 158, 11, 0.2)' : 'rgba(239, 68, 68, 0.2)';
                   e.currentTarget.style.color = '#ffffff';
                 }}
-                title={language === 'ar' ? 'تواصل مع الدعم الفني لتفعيل وترقية الحساب' : 'Contact support to activate full license'}
+                title={language === 'ar' ? 'عرض الباقات وتفعيل الاشتراك الكامل' : 'View pricing plans and activate full license'}
               >
                 <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>
                   upgrade
@@ -1094,6 +1163,7 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
         }}
       />
       <SupportModal open={showSupportModal} onClose={() => setShowSupportModal(false)} />
+      <SubscriptionPaywallModal open={showSubscribeModal} onClose={closeSubscribeModal} />
     </div>
   );
 }

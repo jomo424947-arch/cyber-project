@@ -2,6 +2,7 @@ import { Modal } from './ui/Modal';
 import { Button } from './ui/Button';
 import { useLanguage } from '../context/LanguageContext';
 import { useToast } from '../context/ToastContext';
+import { useAuth } from '../context/AuthContext';
 
 interface SupportModalProps {
   open: boolean;
@@ -11,13 +12,18 @@ interface SupportModalProps {
 export function SupportModal({ open, onClose }: SupportModalProps) {
   const { language } = useLanguage();
   const { toast } = useToast();
+  const { publicConfig } = useAuth();
   const isAr = language === 'ar';
 
-  const phone1 = '01032778056';
-  const phone2 = '01098213323';
+  const contacts = publicConfig.commercial.whatsapp_numbers || [];
+  const c1 = contacts[0] || { label: 'واتساب 1', label_en: 'WhatsApp 1', phone: '01032778056', wa: '201032778056' };
+  const c2 = contacts[1] || { label: 'واتساب 2', label_en: 'WhatsApp 2', phone: '01098213323', wa: '201098213323' };
 
-  const waUrl1 = `https://wa.me/201032778056?text=${encodeURIComponent(isAr ? 'مرحباً، أحتاج مساعدة في نظام إدارة السايبر' : 'Hello, I need support with CCMS system')}`;
-  const waUrl2 = `https://wa.me/201098213323?text=${encodeURIComponent(isAr ? 'مرحباً، أحتاج مساعدة في نظام إدارة السايبر' : 'Hello, I need support with CCMS system')}`;
+  const phone1 = c1.phone;
+  const phone2 = c2.phone;
+
+  const waUrl1 = `https://wa.me/${c1.wa}?text=${encodeURIComponent(isAr ? 'مرحباً، أحتاج مساعدة في نظام إدارة السايبر' : 'Hello, I need support with CCMS system')}`;
+  const waUrl2 = `https://wa.me/${c2.wa}?text=${encodeURIComponent(isAr ? 'مرحباً، أحتاج مساعدة في نظام إدارة السايبر' : 'Hello, I need support with CCMS system')}`;
 
   const handleCopy = (num: string) => {
     navigator.clipboard.writeText(num);

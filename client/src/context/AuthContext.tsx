@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
+import { verifyClientLicenseToken } from '../utils/licenseToken';
 import type { Role, User } from '../types';
 
 export function getRoleHomePath(role?: Role | null): string {
@@ -20,14 +21,71 @@ export interface ActiveTenantInfo {
   tenant_id: string;
   name: string;
   owner_email: string;
+  phone?: string | null;
   status?: string;
   plan?: string;
   expires_at?: string | null;
+  trial_started_at?: string | null;
+  trial_ends_at?: string | null;
+  plan_ends_at?: string | null;
+  is_grandfathered?: boolean;
 }
+
+export interface CommercialConfig {
+  currency: string;
+  currency_ar: string;
+  trial_days: number;
+  whatsapp_numbers: Array<{ label: string; label_en: string; phone: string; wa: string }>;
+  plans: Array<{
+    id: string;
+    name_ar: string;
+    name_en: string;
+    price: number;
+    duration_days: number | null;
+    is_popular?: boolean;
+    is_best_value?: boolean;
+    is_permanent?: boolean;
+  }>;
+}
+
+export interface PublicConfigState {
+  commercial: CommercialConfig;
+  publicKeys?: Record<string, string>;
+  licenseEnforcementV2: boolean;
+  serverTime?: string;
+}
+
+const DEFAULT_PUBLIC_CONFIG: PublicConfigState = {
+  licenseEnforcementV2: false,
+  commercial: {
+    currency: 'EGP',
+    currency_ar: 'ج.م',
+    trial_days: 2,
+    whatsapp_numbers: [
+      { label: 'المبيعات والدعم 1', label_en: 'Sales & Support 1', phone: '01032778056', wa: '201032778056' },
+      { label: 'المبيعات والدعم 2', label_en: 'Sales & Support 2', phone: '01098213323', wa: '201098213323' },
+    ],
+    plans: [
+      { id: 'monthly', name_ar: 'الباقة الشهرية', name_en: 'Monthly Plan', price: 299, duration_days: 30, is_popular: true },
+      { id: 'quarterly', name_ar: 'باقة 3 شهور', name_en: '3 Months Plan', price: 799, duration_days: 90 },
+      { id: 'yearly', name_ar: 'الباقة السنوية', name_en: 'Yearly Plan', price: 2299, duration_days: 365, is_best_value: true },
+      { id: 'permanent', name_ar: 'ترخيص دائم', name_en: 'Permanent License', price: 4500, duration_days: null, is_permanent: true },
+    ],
+  },
+};
 
 interface AuthContextValue {
   user: User | null;
   tenant: ActiveTenantInfo | null;
+  licenseInfo: any | null;
+  publicConfig: PublicConfigState;
+  licenseEnforcementV2: boolean;
+  isReadOnly: boolean;
+  isBlocked: boolean;
+  showSubscribeModal: boolean;
+  openSubscribeModal: () => void;
+  closeSubscribeModal: () => void;
+  refreshLicenseNow: () => Promise<any>;
   loading: boolean;
   serverOffline: boolean;
   isAuthenticated: boolean;
@@ -49,34 +107,108 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 /**
- * AuthProvider — cookie-based session management.
- *
- * On mount:
- *  1. Checks GET /api/auth/status for desktop licensing.
- *  2. Calls GET /api/auth/me to rehydrate the session from the HttpOnly cookie.
- *  3. If /me returns 401, automatically attempts POST /api/auth/refresh once.
+ * AuthProvider — cookie-based session management + dynamic commercial settings
+ * + license state (read-only on expiry when LICENSE_ENFORCEMENT_V2 is ON).
  */
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [tenant, setTenant] = useState<ActiveTenantInfo | null>(null);
+  const [licenseInfo, setLicenseInfo] = useState<any | null>(null);
+  const [publicConfig, setPublicConfig] = useState<PublicConfigState>(DEFAULT_PUBLIC_CONFIG);
+  const [showSubscribeModal, setShowSubscribeModal] = useState(false);
+
   const [isActivated, setIsActivated] = useState<boolean>(true);
   const [activationStatus, setActivationStatus] = useState<string>('active');
   const [loading, setLoading] = useState(true);
   const [serverOffline, setServerOffline] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
+  const loadPublicConfig = useCallback(async () => {
+    try {
+      const cfg = await dataService.getPublicConfig();
+      if (cfg?.commercial) {
+        setPublicConfig(cfg);
+      }
+    } catch {
+      // Fallback defaults stay active when offline before first fetch
+    }
+  }, []);
+
+  const loadMyLicense = useCallback(async () => {
+    try {
+      const res = await dataService.getMyLicense();
+      if (res?.commercial) {
+        setPublicConfig((prev) => ({
+          ...prev,
+          commercial: res.commercial,
+          publicKeys: res.publicKeys || prev.publicKeys,
+          licenseEnforcementV2: Boolean(res.licenseEnforcementV2),
+          serverTime: res.serverTime,
+        }));
+      }
+      if (res?.license) {
+        let nextLic = { ...res.license };
+        // Client-side Ed25519 multi-key verification when signed token is present
+        if (res.signedLicenseToken && res.licenseEnforcementV2) {
+          const v = await verifyClientLicenseToken(res.signedLicenseToken, res.publicKeys || {});
+          if (!v.valid && v.reason === 'invalid_signature') {
+            nextLic = { ...nextLic, effective_status: 'signature_invalid', read_only: true };
+          }
+        }
+        setLicenseInfo(nextLic);
+        if (nextLic.tenant_id) {
+          setTenant((prev) => ({
+            tenant_id: nextLic.tenant_id,
+            name: nextLic.tenant_name || prev?.name || '',
+            owner_email: nextLic.owner_email || prev?.owner_email || '',
+            phone: nextLic.phone ?? prev?.phone ?? null,
+            status: nextLic.effective_status || nextLic.status,
+            plan: nextLic.plan,
+            expires_at: nextLic.effective_ends_at ?? nextLic.plan_ends_at ?? nextLic.trial_ends_at ?? null,
+            trial_started_at: nextLic.trial_started_at ?? null,
+            trial_ends_at: nextLic.trial_ends_at ?? null,
+            plan_ends_at: nextLic.plan_ends_at ?? null,
+            is_grandfathered: Boolean(nextLic.is_grandfathered),
+          }));
+        }
+        return nextLic;
+      }
+    } catch {
+      // ignore when unauthenticated or endpoint unavailable
+    }
+    return null;
+  }, []);
+
   const refreshActivationStatus = useCallback(async () => {
     try {
-      const statusRes = await dataService.getActivationStatus();
+      const statusRes: any = await dataService.getActivationStatus();
       setActivationStatus(statusRes.status);
-      setIsActivated(statusRes.status === 'active' || statusRes.status === 'trial');
+      const v2 = Boolean(statusRes.licenseEnforcementV2);
+      const allowedInApp =
+        statusRes.status === 'active' ||
+        statusRes.status === 'trial' ||
+        (v2 && (statusRes.status === 'expired' || statusRes.status === 'sync_required' || statusRes.status === 'clock_tampered'));
+      setIsActivated(allowedInApp);
       if (statusRes.tenant) {
         setTenant(statusRes.tenant);
+      }
+      if (user) {
+        await loadMyLicense();
       }
     } catch {
       // ignore
     }
-  }, []);
+  }, [user, loadMyLicense]);
+
+  const refreshLicenseNow = useCallback(async () => {
+    try {
+      if (dataService.syncCloud) {
+        await dataService.syncCloud().catch(() => { });
+      }
+    } catch { }
+    await refreshActivationStatus();
+    return loadMyLicense();
+  }, [refreshActivationStatus, loadMyLicense]);
 
   const logout = useCallback(async () => {
     try {
@@ -85,26 +217,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Ignore — cookies will be cleared by the backend.
     }
     setUser(null);
+    setLicenseInfo(null);
+    setShowSubscribeModal(false);
   }, []);
 
   const activate = useCallback(async (email: string, password: string) => {
-    try {
-      const res = await dataService.activateTenant(email, password);
-      if (res.success) {
-        setIsActivated(true);
-        setActivationStatus('active');
-        // Refresh full tenant status info
-        await refreshActivationStatus();
-        // Now try logging in with the same credentials locally
-        try {
-          const loginRes = await dataService.login(email, password);
-          setUser(loginRes.user);
-        } catch (loginErr) {
-          // If login fails, user just goes to login screen
-        }
+    const res = await dataService.activateTenant(email, password);
+    if (res.success) {
+      setIsActivated(true);
+      setActivationStatus(res.tenant?.status || 'active');
+      await refreshActivationStatus();
+      try {
+        const loginRes = await dataService.login(email, password);
+        setUser(loginRes.user);
+      } catch {
+        // If login fails, user just goes to login screen
       }
-    } catch (err: any) {
-      throw err;
     }
   }, [refreshActivationStatus]);
 
@@ -114,23 +242,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRetryCount((c) => c + 1);
   }, []);
 
+  // Load license details whenever authenticated user changes
+  useEffect(() => {
+    if (user) {
+      void loadMyLicense();
+    }
+  }, [user, loadMyLicense]);
+
+  // Listen to global 402 license-required events from http interceptor
+  useEffect(() => {
+    const onLicenseRequired = () => {
+      setShowSubscribeModal(true);
+      void loadMyLicense();
+    };
+    window.addEventListener('ccms:license-required', onLicenseRequired);
+    return () => window.removeEventListener('ccms:license-required', onLicenseRequired);
+  }, [loadMyLicense]);
+
   useEffect(() => {
     let cancelled = false;
 
-    /** Returns true if the error is a network/timeout error (server unreachable). */
     function isNetworkError(err: unknown): boolean {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const a = err as any;
-      // Axios sets code to ERR_NETWORK or ECONNABORTED on timeout/connection refused
       if (a?.code === 'ERR_NETWORK' || a?.code === 'ECONNABORTED') return true;
-      // No response at all means server didn't respond
       if (a?.message && !a?.response) return true;
       return false;
     }
 
     async function initSession() {
       try {
-        // Step 0: Check activation status with graceful auto-retry (gives embedded server time to boot)
+        void loadPublicConfig();
+
         let statusRes: any = null;
         let lastErr: any = null;
         for (let attempt = 0; attempt < 5; attempt++) {
@@ -151,32 +294,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           throw lastErr;
         }
 
+        const v2 = Boolean(statusRes.licenseEnforcementV2);
+        const canEnterApp =
+          statusRes.status === 'active' ||
+          statusRes.status === 'trial' ||
+          (v2 && (statusRes.status === 'expired' || statusRes.status === 'sync_required' || statusRes.status === 'clock_tampered'));
+
         if (!cancelled) {
           setServerOffline(false);
           setActivationStatus(statusRes.status);
-          setIsActivated(statusRes.status === 'active' || statusRes.status === 'trial');
+          setIsActivated(canEnterApp);
           if (statusRes.tenant) {
             setTenant(statusRes.tenant);
           }
         }
 
-        if (statusRes.status === 'unactivated' || statusRes.status === 'suspended') {
+        if (!canEnterApp) {
           if (!cancelled) setLoading(false);
           return;
         }
 
-        // Step 1: Try to restore session from the HttpOnly cookie.
         const u = await dataService.getMe();
         if (!cancelled) setUser(u);
       } catch (err) {
         if (isNetworkError(err)) {
-          // Server is unreachable — show offline screen.
           if (!cancelled) {
             setServerOffline(true);
             setUser(null);
           }
         } else {
-          // Step 2: getMe returned 401. Try refreshing the token.
           try {
             const { user: refreshedUser } = await dataService.refresh();
             if (!cancelled) setUser(refreshedUser);
@@ -184,7 +330,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (isNetworkError(refreshErr)) {
               if (!cancelled) setServerOffline(true);
             }
-            // Step 3: Refresh also failed — user is logged out.
             if (!cancelled) setUser(null);
           }
         }
@@ -195,13 +340,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     initSession();
     return () => { cancelled = true; };
-  }, [retryCount]);
+  }, [retryCount, loadPublicConfig]);
+
+  const licenseEnforcementV2 = Boolean(publicConfig.licenseEnforcementV2);
+  const effStatus = licenseInfo?.effective_status || licenseInfo?.status || activationStatus;
+  const isReadOnly =
+    licenseEnforcementV2 &&
+    (Boolean(licenseInfo?.read_only) ||
+      effStatus === 'expired' ||
+      effStatus === 'sync_required' ||
+      effStatus === 'clock_tampered' ||
+      effStatus === 'signature_invalid');
+  const isBlocked = licenseEnforcementV2 && (Boolean(licenseInfo?.blocked_all) || effStatus === 'blocked');
 
   return (
     <AuthContext.Provider
       value={{
         user,
         tenant,
+        licenseInfo,
+        publicConfig,
+        licenseEnforcementV2,
+        isReadOnly,
+        isBlocked,
+        showSubscribeModal,
+        openSubscribeModal: () => setShowSubscribeModal(true),
+        closeSubscribeModal: () => setShowSubscribeModal(false),
+        refreshLicenseNow,
         loading,
         serverOffline,
         isAuthenticated: !!user,
@@ -232,5 +397,4 @@ export function useAuth() {
   return ctx;
 }
 
-// Re-export for convenience so pages don't need to import apiErrorMessage separately.
 export { apiErrorMessage };

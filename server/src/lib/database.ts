@@ -61,9 +61,20 @@ CREATE TABLE IF NOT EXISTS tenant_config (
   tenant_id TEXT NOT NULL,
   tenant_name TEXT NOT NULL,
   owner_email TEXT NOT NULL,
+  phone TEXT,
   status TEXT NOT NULL DEFAULT 'active',
   plan TEXT NOT NULL DEFAULT 'monthly_full',
   expires_at TEXT,
+  trial_started_at TEXT,
+  trial_ends_at TEXT,
+  plan_ends_at TEXT,
+  is_grandfathered INTEGER NOT NULL DEFAULT 0,
+  signed_license_token TEXT,
+  license_key_id TEXT,
+  last_server_time_at TEXT,
+  last_local_check_at TEXT,
+  last_successful_sync_at TEXT,
+  clock_tampered INTEGER NOT NULL DEFAULT 0,
   sync_token TEXT,
   activated_at TEXT,
   last_checked_at TEXT
@@ -76,6 +87,8 @@ CREATE TABLE IF NOT EXISTS users (
   full_name     TEXT,
   role          TEXT NOT NULL DEFAULT 'staff' CHECK (role IN ('admin','staff','waiter','kitchen')),
   password_hash TEXT,                       -- bcrypt hash for local auth
+  phone         TEXT,
+  last_login_at TEXT,
   tenant_id     TEXT,
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
@@ -510,6 +523,31 @@ CREATE TABLE IF NOT EXISTS sync_state (
   last_synced_at TEXT NOT NULL,
   PRIMARY KEY (table_name, tenant_id)
 );
+
+-- activity_logs (local mirror synced upstream to Supabase activity_logs)
+CREATE TABLE IF NOT EXISTS activity_logs (
+  id          TEXT PRIMARY KEY,
+  tenant_id   TEXT,
+  user_id     TEXT,
+  event_type  TEXT NOT NULL,
+  metadata    TEXT NOT NULL DEFAULT '{}',
+  ip          TEXT,
+  app_version TEXT,
+  device_info TEXT,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  synced      INTEGER NOT NULL DEFAULT 0,
+  synced_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_tenant_time ON activity_logs(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_logs_event_type  ON activity_logs(event_type);
+
+-- app_settings_cache (local cache of system_settings commercial/licensing config for offline UI)
+CREATE TABLE IF NOT EXISTS app_settings_cache (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `;
 
 /**
@@ -598,7 +636,11 @@ function salvageMalformedDatabase(SQL: any, malformedBuf: Buffer): SqlJsDatabase
       'standalone_orders',
       'session_transfers',
       'session_pauses',
+      'session_audit_log',
       'reservations',
+      'monthly_closings',
+      'activity_logs',
+      'app_settings_cache',
       'sync_state'
     ];
 
@@ -811,6 +853,19 @@ export function deduplicateProductCategories(db: SqlJsDatabase): number {
     console.warn('[database] deduplicateProductCategories skipped:', err?.message || err);
     return 0;
   }
+}
+
+/** Test-only helper: closes the cached SQLite instance so initDatabase() reloads from CCMS_DB_DIR. */
+export function resetDatabaseForTest(): void {
+  if (_saveDebounceTimer) {
+    clearTimeout(_saveDebounceTimer);
+    _saveDebounceTimer = null;
+  }
+  if (_db) {
+    try { _db.close(); } catch { }
+    _db = null;
+  }
+  _isDirty = false;
 }
 
 export async function initDatabase(): Promise<SqlJsDatabase> {
@@ -1489,6 +1544,65 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
     console.error('[database] Migration 020 (waiter/kitchen) failed:', m20Err.message);
   }
 
+  // Auto-migration 021: self-service signup, signed license token, clock watermark, activity_logs, settings cache
+  try {
+    const tc21Info = _db.exec("PRAGMA table_info(tenant_config)");
+    const tc21Cols = tc21Info[0]?.values.map(v => v[1] as string) || [];
+    const tc21Additions: Array<[string, string]> = [
+      ['phone', 'TEXT'],
+      ['trial_started_at', 'TEXT'],
+      ['trial_ends_at', 'TEXT'],
+      ['plan_ends_at', 'TEXT'],
+      ['is_grandfathered', 'INTEGER NOT NULL DEFAULT 0'],
+      ['signed_license_token', 'TEXT'],
+      ['license_key_id', 'TEXT'],
+      ['last_server_time_at', 'TEXT'],
+      ['last_local_check_at', 'TEXT'],
+      ['last_successful_sync_at', 'TEXT'],
+      ['clock_tampered', 'INTEGER NOT NULL DEFAULT 0'],
+    ];
+    for (const [colName, colDef] of tc21Additions) {
+      if (!tc21Cols.includes(colName)) {
+        _db.run(`ALTER TABLE tenant_config ADD COLUMN ${colName} ${colDef};`);
+      }
+    }
+
+    const u21Info = _db.exec("PRAGMA table_info(users)");
+    const u21Cols = u21Info[0]?.values.map(v => v[1] as string) || [];
+    if (!u21Cols.includes('phone')) {
+      _db.run('ALTER TABLE users ADD COLUMN phone TEXT;');
+    }
+    if (!u21Cols.includes('last_login_at')) {
+      _db.run('ALTER TABLE users ADD COLUMN last_login_at TEXT;');
+    }
+
+    executeSchemaSafe(_db, `
+      CREATE TABLE IF NOT EXISTS activity_logs (
+        id          TEXT PRIMARY KEY,
+        tenant_id   TEXT,
+        user_id     TEXT,
+        event_type  TEXT NOT NULL,
+        metadata    TEXT NOT NULL DEFAULT '{}',
+        ip          TEXT,
+        app_version TEXT,
+        device_info TEXT,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        synced      INTEGER NOT NULL DEFAULT 0,
+        synced_at   TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_activity_logs_tenant_time ON activity_logs(tenant_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_activity_logs_event_type  ON activity_logs(event_type);
+
+      CREATE TABLE IF NOT EXISTS app_settings_cache (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+  } catch (m21Err: any) {
+    console.error('[database] Migration 021 (licensing/activity_logs) failed:', m21Err.message);
+  }
+
   // Re-enable foreign keys after all schema updates and migrations have safely completed
   try {
     _db.run('PRAGMA foreign_keys = ON;');
@@ -1644,9 +1758,20 @@ export interface TenantConfig {
   tenant_id: string;
   tenant_name: string;
   owner_email: string;
+  phone?: string | null;
   status: string;
   plan?: string;
   expires_at?: string | null;
+  trial_started_at?: string | null;
+  trial_ends_at?: string | null;
+  plan_ends_at?: string | null;
+  is_grandfathered?: number;
+  signed_license_token?: string | null;
+  license_key_id?: string | null;
+  last_server_time_at?: string | null;
+  last_local_check_at?: string | null;
+  last_successful_sync_at?: string | null;
+  clock_tampered?: number;
   sync_token?: string | null;
   activated_at: string | null;
   last_checked_at: string | null;
@@ -1656,9 +1781,18 @@ export interface TenantConfigInput {
   tenant_id: string;
   tenant_name: string;
   owner_email: string;
+  phone?: string | null;
   status?: string;
   plan?: string;
   expires_at?: string | null;
+  trial_started_at?: string | null;
+  trial_ends_at?: string | null;
+  plan_ends_at?: string | null;
+  is_grandfathered?: boolean;
+  signed_license_token?: string | null;
+  license_key_id?: string | null;
+  last_server_time_at?: string | null;
+  last_successful_sync_at?: string | null;
   sync_token?: string | null;
 }
 
@@ -1744,17 +1878,57 @@ export function setActiveTenantConfig(config: TenantConfigInput, database?: SqlJ
   const db = database || getDb();
   const status = config.status || 'active';
   const plan = config.plan || 'monthly_full';
-  const expiresAt = config.expires_at || null;
+  const expiresAt = config.expires_at ?? null;
   const existing = getActiveTenantConfig(db);
+  const sameTenant = existing?.tenant_id === config.tenant_id;
+
   const syncToken = config.sync_token !== undefined
     ? config.sync_token
-    : (existing?.tenant_id === config.tenant_id ? (existing.sync_token || null) : null);
+    : (sameTenant ? (existing?.sync_token || null) : null);
+  const phone = config.phone !== undefined
+    ? config.phone
+    : (sameTenant ? (existing?.phone || null) : null);
+  const trialStartedAt = config.trial_started_at !== undefined
+    ? config.trial_started_at
+    : (sameTenant ? (existing?.trial_started_at || null) : null);
+  const trialEndsAt = config.trial_ends_at !== undefined
+    ? config.trial_ends_at
+    : (sameTenant ? (existing?.trial_ends_at || null) : null);
+  const planEndsAt = config.plan_ends_at !== undefined
+    ? config.plan_ends_at
+    : (sameTenant ? (existing?.plan_ends_at || null) : null);
+  const isGrandfathered = config.is_grandfathered !== undefined
+    ? (config.is_grandfathered ? 1 : 0)
+    : (sameTenant ? (existing?.is_grandfathered ? 1 : 0) : 0);
+  const signedToken = config.signed_license_token !== undefined
+    ? config.signed_license_token
+    : (sameTenant ? (existing?.signed_license_token || null) : null);
+  const keyId = config.license_key_id !== undefined
+    ? config.license_key_id
+    : (sameTenant ? (existing?.license_key_id || null) : null);
+  const serverTime = config.last_server_time_at !== undefined
+    ? config.last_server_time_at
+    : (sameTenant ? (existing?.last_server_time_at || null) : null);
+  const lastSync = config.last_successful_sync_at !== undefined
+    ? config.last_successful_sync_at
+    : (sameTenant ? (existing?.last_successful_sync_at || null) : null);
+  const nowIso = new Date().toISOString();
 
   db.run('DELETE FROM tenant_config');
   db.run(
-    `INSERT INTO tenant_config (tenant_id, tenant_name, owner_email, status, plan, expires_at, sync_token, activated_at, last_checked_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
-    [config.tenant_id, config.tenant_name, config.owner_email, status, plan, expiresAt, syncToken]
+    `INSERT INTO tenant_config (
+       tenant_id, tenant_name, owner_email, phone, status, plan, expires_at,
+       trial_started_at, trial_ends_at, plan_ends_at, is_grandfathered,
+       signed_license_token, license_key_id, last_server_time_at,
+       last_local_check_at, last_successful_sync_at, clock_tampered,
+       sync_token, activated_at, last_checked_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, datetime('now'), datetime('now'))`,
+    [
+      config.tenant_id, config.tenant_name, config.owner_email, phone, status, plan, expiresAt,
+      trialStartedAt, trialEndsAt, planEndsAt, isGrandfathered,
+      signedToken, keyId, serverTime, nowIso, lastSync, syncToken,
+    ]
   );
   saveDatabase();
 }
@@ -1784,4 +1958,125 @@ export function updateActiveTenantStatus(status: string, database?: SqlJsDatabas
     );
   }
   saveDatabase();
+}
+
+/**
+ * Persists a freshly verified signed license token and authoritative cloud server
+ * time into SQLite tenant_config, clearing any prior clock_tampered flag.
+ */
+export function updateLocalSignedLicense(
+  params: {
+    status: string;
+    plan?: string;
+    expires_at?: string | null;
+    trial_started_at?: string | null;
+    trial_ends_at?: string | null;
+    plan_ends_at?: string | null;
+    is_grandfathered?: boolean;
+    signed_license_token?: string | null;
+    license_key_id?: string | null;
+    server_time_iso?: string;
+  },
+  database?: SqlJsDatabase
+): void {
+  const db = database || getDb();
+  const activeTenantId = getActiveTenantId(db);
+  if (!activeTenantId) return;
+
+  const nowIso = params.server_time_iso || new Date().toISOString();
+  db.run(
+    `UPDATE tenant_config
+     SET status = ?,
+         plan = COALESCE(?, plan),
+         expires_at = ?,
+         trial_started_at = ?,
+         trial_ends_at = ?,
+         plan_ends_at = ?,
+         is_grandfathered = ?,
+         signed_license_token = COALESCE(?, signed_license_token),
+         license_key_id = COALESCE(?, license_key_id),
+         last_server_time_at = ?,
+         last_local_check_at = ?,
+         last_successful_sync_at = ?,
+         clock_tampered = 0,
+         last_checked_at = datetime('now')
+     WHERE tenant_id = ?`,
+    [
+      params.status,
+      params.plan ?? null,
+      params.expires_at ?? null,
+      params.trial_started_at ?? null,
+      params.trial_ends_at ?? null,
+      params.plan_ends_at ?? null,
+      params.is_grandfathered ? 1 : 0,
+      params.signed_license_token ?? null,
+      params.license_key_id ?? null,
+      nowIso,
+      nowIso,
+      nowIso,
+      activeTenantId,
+    ]
+  );
+  saveDatabase();
+}
+
+/** Updates monotonic local clock check watermark and optional tamper state. */
+export function updateLocalClockCheck(
+  opts: { lastLocalCheckAt?: string; clockTampered?: boolean },
+  database?: SqlJsDatabase
+): void {
+  const db = database || getDb();
+  const activeTenantId = getActiveTenantId(db);
+  if (!activeTenantId) return;
+
+  if (opts.clockTampered !== undefined && opts.lastLocalCheckAt) {
+    db.run(
+      `UPDATE tenant_config SET last_local_check_at = ?, clock_tampered = ? WHERE tenant_id = ?`,
+      [opts.lastLocalCheckAt, opts.clockTampered ? 1 : 0, activeTenantId]
+    );
+  } else if (opts.clockTampered !== undefined) {
+    db.run(
+      `UPDATE tenant_config SET clock_tampered = ? WHERE tenant_id = ?`,
+      [opts.clockTampered ? 1 : 0, activeTenantId]
+    );
+  } else if (opts.lastLocalCheckAt) {
+    db.run(
+      `UPDATE tenant_config SET last_local_check_at = ? WHERE tenant_id = ?`,
+      [opts.lastLocalCheckAt, activeTenantId]
+    );
+  }
+  saveDatabase();
+}
+
+/** Reads a cached JSON setting from SQLite app_settings_cache (used offline). */
+export function getCachedSetting<T = unknown>(key: string, database?: SqlJsDatabase): T | null {
+  try {
+    const db = database || getDb();
+    const stmt = db.prepare('SELECT value FROM app_settings_cache WHERE key = ?');
+    stmt.bind([key]);
+    let raw: string | null = null;
+    if (stmt.step()) {
+      const row = stmt.getAsObject();
+      raw = typeof row.value === 'string' ? row.value : null;
+    }
+    stmt.free();
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Stores a JSON setting into SQLite app_settings_cache for offline access. */
+export function setCachedSetting(key: string, value: unknown, database?: SqlJsDatabase): void {
+  try {
+    const db = database || getDb();
+    db.run(
+      `INSERT INTO app_settings_cache (key, value, updated_at) VALUES (?, ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+      [key, JSON.stringify(value)]
+    );
+    saveDatabase();
+  } catch (err: any) {
+    console.warn('[database] Failed to cache setting:', key, err?.message || err);
+  }
 }
