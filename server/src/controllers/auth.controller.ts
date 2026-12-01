@@ -328,7 +328,14 @@ export async function login(req: Request, res: Response) {
       }
     }
 
-    if (!cloudSupabase && cloudApiUrl && (!localTenantConfig || !localTenantConfig.sync_token || localTenantConfig.tenant_id !== user.tenant_id)) {
+    // Always refresh desktop sync_token in background when an admin/staff signs in (upgrades any prior waiter/kitchen sync_token)
+    const shouldRefreshProxyToken =
+      !localTenantConfig ||
+      !localTenantConfig.sync_token ||
+      localTenantConfig.tenant_id !== user.tenant_id ||
+      user.role === 'admin' ||
+      user.role === 'staff';
+    if (!cloudSupabase && cloudApiUrl && shouldRefreshProxyToken) {
       // Existing upgraded Desktop terminal missing sync_token (or switching local user): bootstrap sync_token cleanly
       void tryCloudProxyAuth().then((proxyRes) => {
         if (proxyRes.ok && proxyRes.syncToken) {
