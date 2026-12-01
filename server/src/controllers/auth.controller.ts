@@ -1492,9 +1492,11 @@ export async function cloudSyncPull(req: Request, res: Response) {
   if (!tenantId) throw unauthorized('Missing tenant scope');
   const isStaffOrAdmin = userRole === 'admin' || userRole === 'staff';
 
+  const pickOrNull = (set: Set<string>, id: string | null | undefined) => (id && set.has(id) ? id : null);
+
   if (!isStaffOrAdmin) {
     // Waiter & Kitchen terminals pull only operational tables needed for sessions, menu, and kitchen orders
-    const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, sessionsRes, kitchenOrdersRes, kitchenItemsRes] =
+    const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, activeSessionsRes, kitchenOrdersRes, kitchenItemsRes] =
       await Promise.all([
         cloudSupabase.from('tenants').select('status, plan, expires_at').eq('id', tenantId).maybeSingle(),
         cloudSupabase.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId),
@@ -1505,24 +1507,89 @@ export async function cloudSyncPull(req: Request, res: Response) {
         cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('cafe_tables').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).eq('status', 'active'),
-        cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId),
-        cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }).limit(200),
+        cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }).limit(500),
       ]);
+
+    const users = usersRes.data || [];
+    const devices = devicesRes.data || [];
+    const customers = customersRes.data || [];
+    const categories = categoriesRes.data || [];
+    const rawProducts = productsRes.data || [];
+    const rawRooms = roomsRes.data || [];
+    const rawTables = tablesRes.data || [];
+    const activeSessions = activeSessionsRes.data || [];
+    const rawKitchenOrders = kitchenOrdersRes.data || [];
+    const rawKitchenItems = kitchenItemsRes.data || [];
+
+    // Also include parent sessions referenced by recent kitchen_orders so SQLite FK (kitchen_orders.session_id) never fails
+    const activeSessionIds = new Set<string>(activeSessions.map((s: any) => s.id));
+    const missingKoSessionIds = Array.from(
+      new Set<string>(
+        rawKitchenOrders
+          .map((ko: any) => ko.session_id)
+          .filter((sid: any): sid is string => Boolean(sid) && !activeSessionIds.has(sid))
+      )
+    );
+    let extraSessions: any[] = [];
+    if (missingKoSessionIds.length > 0) {
+      const extraRes = await cloudSupabase
+        .from('sessions')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .in('id', missingKoSessionIds.slice(0, 200));
+      extraSessions = extraRes.data || [];
+    }
+
+    const userIds = new Set<string>(users.map((u: any) => u.id));
+    const deviceIds = new Set<string>(devices.map((d: any) => d.id));
+    const customerIds = new Set<string>(customers.map((c: any) => c.id));
+    const categoryIds = new Set<string>(categories.map((c: any) => c.id));
+
+    const products = rawProducts.map((p: any) => ({ ...p, category_id: pickOrNull(categoryIds, p.category_id) }));
+    const productIds = new Set<string>(products.map((p: any) => p.id));
+    const rooms = rawRooms.map((r: any) => ({ ...r, device_id: pickOrNull(deviceIds, r.device_id) }));
+    const cafe_tables = rawTables.map((t: any) => ({ ...t, device_id: pickOrNull(deviceIds, t.device_id) }));
+
+    const sessions = [...activeSessions, ...extraSessions]
+      .filter((s: any) => s.device_id && deviceIds.has(s.device_id))
+      .map((s: any) => ({
+        ...s,
+        customer_id: pickOrNull(customerIds, s.customer_id),
+        created_by: pickOrNull(userIds, s.created_by),
+      }));
+    const sessionIds = new Set<string>(sessions.map((s: any) => s.id));
+
+    const kitchen_orders = rawKitchenOrders
+      .filter((ko: any) => ko.session_id && sessionIds.has(ko.session_id))
+      .map((ko: any) => ({
+        ...ko,
+        created_by: pickOrNull(userIds, ko.created_by),
+        preparing_by: pickOrNull(userIds, ko.preparing_by),
+        ready_by: pickOrNull(userIds, ko.ready_by),
+        delivered_by: pickOrNull(userIds, ko.delivered_by),
+        cancelled_by: pickOrNull(userIds, ko.cancelled_by),
+      }));
+    const kitchenOrderIds = new Set<string>(kitchen_orders.map((ko: any) => ko.id));
+
+    const kitchen_order_items = rawKitchenItems
+      .filter((ki: any) => ki.order_id && kitchenOrderIds.has(ki.order_id) && ki.product_id && productIds.has(ki.product_id))
+      .map((ki: any) => ({ ...ki, category_id: pickOrNull(categoryIds, ki.category_id) }));
 
     res.json({
       success: true,
       tenant: tenantRes.data || null,
       data: {
-        users: usersRes.data || [],
-        devices: devicesRes.data || [],
-        customers: customersRes.data || [],
-        product_categories: categoriesRes.data || [],
-        products: productsRes.data || [],
-        rooms: roomsRes.data || [],
-        cafe_tables: tablesRes.data || [],
-        sessions: sessionsRes.data || [],
-        kitchen_orders: kitchenOrdersRes.data || [],
-        kitchen_order_items: kitchenItemsRes.data || [],
+        users,
+        devices,
+        customers,
+        product_categories: categories,
+        products,
+        rooms,
+        cafe_tables,
+        sessions,
+        kitchen_orders,
+        kitchen_order_items,
       },
     });
     return;
@@ -1538,45 +1605,142 @@ export async function cloudSyncPull(req: Request, res: Response) {
       cloudSupabase.from('products').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('cafe_tables').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('invoices').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false }),
+      cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false }),
+      cloudSupabase.from('invoices').select('*').eq('tenant_id', tenantId).order('issued_at', { ascending: false }),
       cloudSupabase.from('reservations').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('shift_expenses').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }),
       cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('session_orders').select('*, session:sessions!inner(tenant_id)').eq('session.tenant_id', tenantId),
       cloudSupabase.from('standalone_orders').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('session_transfers').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('session_pauses').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('product_stock_logs').select('*').eq('tenant_id', tenantId),
+      cloudSupabase.from('product_stock_logs').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }),
       cloudSupabase.from('monthly_closings').select('*').eq('tenant_id', tenantId),
     ]);
+
+  // Enforce strict FK integrity across the returned snapshot so Desktop SQLite (PRAGMA foreign_keys = ON) never rejects any row
+  const users = usersRes.data || [];
+  const devices = devicesRes.data || [];
+  const customers = customersRes.data || [];
+  const categories = categoriesRes.data || [];
+  const userIds = new Set<string>(users.map((u: any) => u.id));
+  const deviceIds = new Set<string>(devices.map((d: any) => d.id));
+  const customerIds = new Set<string>(customers.map((c: any) => c.id));
+  const categoryIds = new Set<string>(categories.map((c: any) => c.id));
+
+  const products = (productsRes.data || []).map((p: any) => ({ ...p, category_id: pickOrNull(categoryIds, p.category_id) }));
+  const productIds = new Set<string>(products.map((p: any) => p.id));
+  const rooms = (roomsRes.data || []).map((r: any) => ({ ...r, device_id: pickOrNull(deviceIds, r.device_id) }));
+  const cafe_tables = (tablesRes.data || []).map((t: any) => ({ ...t, device_id: pickOrNull(deviceIds, t.device_id) }));
+
+  const shifts = (shiftsRes.data || []).filter((sh: any) => sh.user_id && userIds.has(sh.user_id));
+  const shiftIds = new Set<string>(shifts.map((sh: any) => sh.id));
+
+  const sessions = (sessionsRes.data || [])
+    .filter((s: any) => s.device_id && deviceIds.has(s.device_id))
+    .map((s: any) => ({
+      ...s,
+      customer_id: pickOrNull(customerIds, s.customer_id),
+      created_by: pickOrNull(userIds, s.created_by),
+    }));
+  const sessionIds = new Set<string>(sessions.map((s: any) => s.id));
+
+  const invoices = (invoicesRes.data || [])
+    .filter((inv: any) => inv.session_id && sessionIds.has(inv.session_id))
+    .map((inv: any) => ({
+      ...inv,
+      shift_id: pickOrNull(shiftIds, inv.shift_id),
+      created_by: pickOrNull(userIds, inv.created_by),
+    }));
+
+  const reservations = (reservationsRes.data || [])
+    .filter((r: any) => r.device_id && deviceIds.has(r.device_id))
+    .map((r: any) => ({
+      ...r,
+      customer_id: pickOrNull(customerIds, r.customer_id),
+      created_by: pickOrNull(userIds, r.created_by),
+    }));
+
+  const shift_expenses = (expensesRes.data || [])
+    .filter((ex: any) => ex.shift_id && shiftIds.has(ex.shift_id))
+    .map((ex: any) => ({ ...ex, created_by: pickOrNull(userIds, ex.created_by) }));
+
+  const kitchen_orders = (kitchenOrdersRes.data || [])
+    .filter((ko: any) => ko.session_id && sessionIds.has(ko.session_id))
+    .map((ko: any) => ({
+      ...ko,
+      created_by: pickOrNull(userIds, ko.created_by),
+      preparing_by: pickOrNull(userIds, ko.preparing_by),
+      ready_by: pickOrNull(userIds, ko.ready_by),
+      delivered_by: pickOrNull(userIds, ko.delivered_by),
+      cancelled_by: pickOrNull(userIds, ko.cancelled_by),
+    }));
+  const kitchenOrderIds = new Set<string>(kitchen_orders.map((ko: any) => ko.id));
+
+  const kitchen_order_items = (kitchenItemsRes.data || [])
+    .filter((ki: any) => ki.order_id && kitchenOrderIds.has(ki.order_id) && ki.product_id && productIds.has(ki.product_id))
+    .map((ki: any) => ({ ...ki, category_id: pickOrNull(categoryIds, ki.category_id) }));
+  const kitchenItemIds = new Set<string>(kitchen_order_items.map((ki: any) => ki.id));
+
+  const session_orders = (ordersRes.data || [])
+    .filter((so: any) => so.session_id && sessionIds.has(so.session_id) && so.product_id && productIds.has(so.product_id))
+    .map((so: any) => ({ ...so, kitchen_order_item_id: pickOrNull(kitchenItemIds, so.kitchen_order_item_id) }));
+
+  const standalone_orders = (standaloneRes.data || [])
+    .filter((st: any) => st.product_id && productIds.has(st.product_id))
+    .map((st: any) => ({
+      ...st,
+      shift_id: pickOrNull(shiftIds, st.shift_id),
+      created_by: pickOrNull(userIds, st.created_by),
+    }));
+
+  const session_transfers = (transfersRes.data || [])
+    .filter((tr: any) => tr.session_id && sessionIds.has(tr.session_id) && tr.from_device_id && deviceIds.has(tr.from_device_id) && tr.to_device_id && deviceIds.has(tr.to_device_id))
+    .map((tr: any) => ({ ...tr, transferred_by: pickOrNull(userIds, tr.transferred_by) }));
+
+  const session_pauses = (pausesRes.data || [])
+    .filter((p: any) => p.session_id && sessionIds.has(p.session_id))
+    .map((p: any) => ({
+      ...p,
+      paused_by: pickOrNull(userIds, p.paused_by),
+      resumed_by: pickOrNull(userIds, p.resumed_by),
+    }));
+
+  const product_stock_logs = (stockLogsRes.data || [])
+    .filter((sl: any) => sl.product_id && productIds.has(sl.product_id))
+    .map((sl: any) => ({ ...sl, actor_id: pickOrNull(userIds, sl.actor_id) }));
+
+  const monthly_closings = (closingsRes.data || []).map((mc: any) => ({
+    ...mc,
+    closed_by: pickOrNull(userIds, mc.closed_by),
+  }));
 
   res.json({
     success: true,
     tenant: tenantRes.data || null,
     data: {
-      users: usersRes.data || [],
-      devices: devicesRes.data || [],
-      customers: customersRes.data || [],
-      product_categories: categoriesRes.data || [],
-      products: productsRes.data || [],
-      rooms: roomsRes.data || [],
-      cafe_tables: tablesRes.data || [],
-      shifts: shiftsRes.data || [],
-      sessions: sessionsRes.data || [],
-      invoices: invoicesRes.data || [],
-      reservations: reservationsRes.data || [],
-      shift_expenses: expensesRes.data || [],
-      kitchen_orders: kitchenOrdersRes.data || [],
-      kitchen_order_items: kitchenItemsRes.data || [],
-      session_orders: ordersRes.data || [],
-      standalone_orders: standaloneRes.data || [],
-      session_transfers: transfersRes.data || [],
-      session_pauses: pausesRes.data || [],
-      product_stock_logs: stockLogsRes.data || [],
-      monthly_closings: closingsRes.data || [],
+      users,
+      devices,
+      customers,
+      product_categories: categories,
+      products,
+      rooms,
+      cafe_tables,
+      shifts,
+      sessions,
+      invoices,
+      reservations,
+      shift_expenses,
+      kitchen_orders,
+      kitchen_order_items,
+      session_orders,
+      standalone_orders,
+      session_transfers,
+      session_pauses,
+      product_stock_logs,
+      monthly_closings,
     },
   });
 }
