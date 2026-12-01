@@ -1495,8 +1495,9 @@ export async function cloudSyncPull(req: Request, res: Response) {
   const pickOrNull = (set: Set<string>, id: string | null | undefined) => (id && set.has(id) ? id : null);
 
   if (!isStaffOrAdmin) {
-    // Waiter & Kitchen terminals pull only operational tables needed for sessions, menu, and kitchen orders
-    const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, activeSessionsRes, kitchenOrdersRes, kitchenItemsRes] =
+    // Waiter & Kitchen terminals pull operational tables including recent ended sessions
+    // so sessions closed on Cashier/Cloud immediately transition from 'active' -> 'ended' locally
+    const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, activeSessionsRes, recentSessionsRes, kitchenOrdersRes, kitchenItemsRes] =
       await Promise.all([
         cloudSupabase.from('tenants').select('status, plan, expires_at').eq('id', tenantId).maybeSingle(),
         cloudSupabase.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId),
@@ -1507,6 +1508,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
         cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('cafe_tables').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).eq('status', 'active'),
+        cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false }).limit(100),
         cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }).limit(200),
         cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }).limit(500),
       ]);
@@ -1518,17 +1520,20 @@ export async function cloudSyncPull(req: Request, res: Response) {
     const rawProducts = productsRes.data || [];
     const rawRooms = roomsRes.data || [];
     const rawTables = tablesRes.data || [];
-    const activeSessions = activeSessionsRes.data || [];
+    const sessionMap = new Map<string, any>();
+    for (const s of [...(recentSessionsRes.data || []), ...(activeSessionsRes.data || [])]) {
+      sessionMap.set(s.id, s);
+    }
+    const baseSessions = Array.from(sessionMap.values());
     const rawKitchenOrders = kitchenOrdersRes.data || [];
     const rawKitchenItems = kitchenItemsRes.data || [];
 
     // Also include parent sessions referenced by recent kitchen_orders so SQLite FK (kitchen_orders.session_id) never fails
-    const activeSessionIds = new Set<string>(activeSessions.map((s: any) => s.id));
     const missingKoSessionIds = Array.from(
       new Set<string>(
         rawKitchenOrders
           .map((ko: any) => ko.session_id)
-          .filter((sid: any): sid is string => Boolean(sid) && !activeSessionIds.has(sid))
+          .filter((sid: any): sid is string => Boolean(sid) && !sessionMap.has(sid))
       )
     );
     let extraSessions: any[] = [];
@@ -1551,7 +1556,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
     const rooms = rawRooms.map((r: any) => ({ ...r, device_id: pickOrNull(deviceIds, r.device_id) }));
     const cafe_tables = rawTables.map((t: any) => ({ ...t, device_id: pickOrNull(deviceIds, t.device_id) }));
 
-    const sessions = [...activeSessions, ...extraSessions]
+    const sessions = [...baseSessions, ...extraSessions]
       .filter((s: any) => s.device_id && deviceIds.has(s.device_id))
       .map((s: any) => ({
         ...s,
