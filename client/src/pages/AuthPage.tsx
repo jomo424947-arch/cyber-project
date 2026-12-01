@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth, getRoleHomePath } from '../context/AuthContext';
 import { dataService } from '../services';
@@ -11,12 +11,25 @@ import type { User } from '../types';
 
 const REMEMBER_ME_KEY = 'ccms_remember_me';
 const REMEMBERED_EMAIL_KEY = 'ccms_remembered_email';
+const SLIDE_DURATION_MS = 4400;
 
 // ─── View Types ──────────────────────────────────────────────────────────────
 type View = 'login' | 'signup' | 'verify-otp' | 'forgot' | 'reset' | 'verify' | 'activate' | 'suspended';
 
 interface AuthPageProps {
   forceView?: 'activate' | 'suspended';
+}
+
+interface ShowcaseSlide {
+  id: string;
+  eyebrowAr: string;
+  eyebrowEn: string;
+  titleAr: string;
+  titleEn: string;
+  descAr: string;
+  descEn: string;
+  icon: string;
+  metrics: Array<{ labelAr: string; labelEn: string; value: string; accent: string }>;
 }
 
 // ─── Main Component ──────────────────────────────────────────────────────────
@@ -30,12 +43,84 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
   const trialDays = publicConfig.commercial.trial_days || 2;
   const whatsappNumbers = publicConfig.commercial.whatsapp_numbers || [];
 
-  // Determine initial view from URL search params (e.g. ?view=reset&token=…)
   const initialView = (searchParams.get('view') as View | null) ?? 'login';
   const urlToken = searchParams.get('token') ?? '';
   const oauthError = searchParams.get('error');
 
   const [view, setView] = useState<View>(forceView || initialView);
+  const [activeSlide, setActiveSlide] = useState(0);
+  const [slidePaused, setSlidePaused] = useState(false);
+
+  const slides = useMemo<ShowcaseSlide[]>(
+    () => [
+      {
+        id: 'control',
+        eyebrowAr: 'تحكم لحظي ذكي',
+        eyebrowEn: 'LIVE LOUNGE CONTROL',
+        titleAr: 'أدِر صالتك بالكامل… من شاشة واحدة',
+        titleEn: 'Run your entire lounge from one screen',
+        descAr: 'أجهزة البلايستيشن والكمبيوتر، التايمر التلقائي، وحساب الوقت بدقة الثانية بدون أي أخطاء بشرية.',
+        descEn: 'PlayStation & PC stations, automated timers, and per-second billing with zero manual mistakes.',
+        icon: 'sports_esports',
+        metrics: [
+          { labelAr: 'PS5 — غرفة VIP', labelEn: 'PS5 — VIP Room', value: '01:42:18', accent: '#00C2FF' },
+          { labelAr: 'إجمالي الجلسات', labelEn: 'Active Sessions', value: '18 / 20', accent: '#818CF8' },
+        ],
+      },
+      {
+        id: 'offline',
+        eyebrowAr: 'استمرارية بلا توقف',
+        eyebrowEn: 'OFFLINE-FIRST ENGINE',
+        titleAr: 'شغلك لا يتوقف أبداً… حتى لو انقطع الإنترنت',
+        titleEn: 'Zero downtime — even when internet drops',
+        descAr: 'قاعدة بيانات محلية فائقة السرعة تحفظ فواتيرك ووردياتك وتزامنها تلقائياً للسحابة فور عودة الاتصال.',
+        descEn: 'Ultra-fast local database keeps billing & shifts running smoothly and auto-syncs to the cloud.',
+        icon: 'cloud_sync',
+        metrics: [
+          { labelAr: 'التشغيل المحلي', labelEn: 'Local Uptime', value: '100%', accent: '#00C2FF' },
+          { labelAr: 'المزامنة السحابية', labelEn: 'Cloud Sync', value: 'تلقائي', accent: '#A78BFA' },
+        ],
+      },
+      {
+        id: 'cafe',
+        eyebrowAr: 'كافيه ومطبخ متكامل',
+        eyebrowEn: 'CAFÉ & KITCHEN SYNC',
+        titleAr: 'طلبات الكافيه والمطبخ تصل في نفس اللحظة',
+        titleEn: 'Café & kitchen orders synced in real time',
+        descAr: 'الويتر يرسل الطلب من الموبايل، يظهر فوراً في شاشة المطبخ، ويُضاف تلقائياً على فاتورة الجهاز.',
+        descEn: 'Waiters send orders from mobile, kitchen sees them instantly, and invoices update automatically.',
+        icon: 'local_cafe',
+        metrics: [
+          { labelAr: 'شاشة المطبخ', labelEn: 'Kitchen Display', value: 'لحظي', accent: '#38BDF8' },
+          { labelAr: 'تقارير الوردية', labelEn: 'Shift Reports', value: 'دقيقة 100%', accent: '#818CF8' },
+        ],
+      },
+      {
+        id: 'trial',
+        eyebrowAr: 'ابدأ في أقل من دقيقة',
+        eyebrowEn: 'START IN 60 SECONDS',
+        titleAr: `تجربة مجانية ${trialDays} أيام… بدون بطاقة بنكية`,
+        titleEn: `Free ${trialDays}-day trial — no credit card`,
+        descAr: 'فعّل حسابك فوراً وجرّب النظام بالكامل على المتصفح، تطبيق Windows، وتطبيق Android مع دعم فني مباشر.',
+        descEn: 'Verify your email and test the complete system across Web, Windows Desktop & Android.',
+        icon: 'rocket_launch',
+        metrics: [
+          { labelAr: 'المنصات المدعومة', labelEn: 'Platforms', value: 'Web • Win • APK', accent: '#00C2FF' },
+          { labelAr: 'تفعيل الحساب', labelEn: 'Setup Time', value: '< 60s', accent: '#A78BFA' },
+        ],
+      },
+    ],
+    [trialDays]
+  );
+
+  // Auto-rotate showcase slides smoothly
+  useEffect(() => {
+    if (slidePaused) return;
+    const id = setInterval(() => {
+      setActiveSlide((prev) => (prev + 1) % slides.length);
+    }, SLIDE_DURATION_MS);
+    return () => clearInterval(id);
+  }, [slidePaused, slides.length]);
 
   useEffect(() => {
     if (forceView) {
@@ -113,7 +198,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     [resetForm]
   );
 
-  // Countdown timer for OTP resend cooldown
   useEffect(() => {
     if (resendCooldown <= 0) return;
     const timer = setInterval(() => {
@@ -122,7 +206,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     return () => clearInterval(timer);
   }, [resendCooldown]);
 
-  // If email was remembered, automatically shift focus to the password field
   useEffect(() => {
     if (view === 'login' && email.trim()) {
       const timer = setTimeout(() => {
@@ -132,7 +215,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     }
   }, [view]);
 
-  // Focus first OTP box when entering verify-otp view
   useEffect(() => {
     if (view === 'verify-otp') {
       const timer = setTimeout(() => {
@@ -142,7 +224,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     }
   }, [view]);
 
-  // Auto-detect reset password token from URL hash (Supabase email links)
   useEffect(() => {
     const hash = window.location.hash;
     if (hash) {
@@ -337,7 +418,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     }
   };
 
-  // Segmented 6-box OTP input handlers
   const handleOtpDigitChange = (index: number, rawVal: string) => {
     const digits = rawVal.replace(/\D/g, '');
     if (!digits) {
@@ -378,7 +458,7 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     }
   };
 
-  // ─── Forgot Password ──────────────────────────────────────────────────────
+  // ─── Forgot / Reset / Verify / Activate ──────────────────────────────────
   const handleForgot = async (e: React.FormEvent) => {
     e.preventDefault();
     resetForm();
@@ -398,7 +478,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     }
   };
 
-  // ─── Reset Password ───────────────────────────────────────────────────────
   const handleReset = async (e: React.FormEvent) => {
     e.preventDefault();
     resetForm();
@@ -423,7 +502,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     }
   };
 
-  // ─── Verify Email ─────────────────────────────────────────────────────────
   const handleVerifyToken = async (token: string) => {
     setLoading(true);
     try {
@@ -437,7 +515,6 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
     }
   };
 
-  // ─── License Activation ───────────────────────────────────────────────────
   const handleActivate = async (e: React.FormEvent) => {
     e.preventDefault();
     resetForm();
@@ -463,21 +540,24 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
   const primaryWa = whatsappNumbers[0];
   const displayLogo = systemLogoUrl || ccmsLogo;
   const displayBrand = systemName && systemName !== 'CCMS' ? systemName : 'CCMS';
+  const currentSlide = slides[activeSlide];
 
   // ─── Render ───────────────────────────────────────────────────────────────
   return (
     <div className="auth-split-shell" dir={isAr ? 'rtl' : 'ltr'}>
-      {/* ─── FORM PANEL (Primary interactive side) ────────────────────────── */}
+      {/* ─── FORM PANEL ──────────────────────────────────────────────────── */}
       <main className="auth-form-pane">
         <div className="auth-form-inner">
-          {/* Top Brand + Quick Mode Switcher */}
+          {/* Top Brand (Larger crisp logo) + Mode Switcher */}
           <header className="auth-top-bar">
             <div className="auth-brand-row">
-              <img src={displayLogo} alt={displayBrand} className="auth-brand-logo" />
+              <div className="auth-brand-logo-frame">
+                <img src={displayLogo} alt={displayBrand} className="auth-brand-logo" />
+              </div>
               <div className="auth-brand-meta">
                 <span className="auth-brand-name">{displayBrand}</span>
                 <span className="auth-brand-tag">
-                  {isAr ? 'إدارة صالات الألعاب والكافيهات' : 'Cyber Café Management'}
+                  {isAr ? 'نظام إدارة صالات الألعاب والكافيهات' : 'Cyber Café Management'}
                 </span>
               </div>
             </div>
@@ -505,6 +585,19 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
               </div>
             )}
           </header>
+
+          {/* Compact Animated Phrase Ticker on Mobile (< 960px) */}
+          <div className="auth-mobile-spotlight" aria-live="polite">
+            <div key={currentSlide.id} className="auth-mobile-slide-anim">
+              <span className="material-symbols-outlined auth-mobile-slide-icon">
+                {currentSlide.icon}
+              </span>
+              <div className="auth-mobile-slide-copy">
+                <strong>{isAr ? currentSlide.titleAr : currentSlide.titleEn}</strong>
+                <span>{isAr ? currentSlide.eyebrowAr : currentSlide.eyebrowEn}</span>
+              </div>
+            </div>
+          </div>
 
           {/* ── Login View ── */}
           {view === 'login' && (
@@ -610,7 +703,7 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
             </div>
           )}
 
-          {/* ── Sign Up View (Brevo-inspired crisp layout) ── */}
+          {/* ── Sign Up View ── */}
           {view === 'signup' && (
             <div className="auth-view-fade">
               <div className="auth-head-block">
@@ -623,12 +716,12 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                   </span>
                 </div>
                 <h1 className="auth-main-title">
-                  {isAr ? 'إدارة صالتك بأبسط طريقة' : 'Café management made simple'}
+                  {isAr ? 'ابدأ إدارة صالتك باحترافية' : 'Café management made simple'}
                 </h1>
                 <p className="auth-main-subtitle">
                   {isAr
-                    ? 'أنشئ حساب الكافيه الخاص بك في أقل من دقيقة وابدأ التجربة فوراً.'
-                    : 'Create your lounge account in under a minute and start right away.'}
+                    ? 'سجّل بيانات الكافيه في أقل من دقيقة واحصل على حسابك فوراً.'
+                    : 'Register your lounge in under a minute and get started immediately.'}
                 </p>
               </div>
 
@@ -744,22 +837,20 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                 </button>
               </form>
 
-              {/* Inline WhatsApp Help Banner for users needing assistance */}
+              {/* Subtle Obsidian-Glass Inline WhatsApp Help Row (NO loud green box!) */}
               {primaryWa && (
-                <div className="auth-wa-inline">
-                  <div className="auth-wa-inline-text">
-                    <WhatsAppSvg size={18} />
-                    <span>
-                      {isAr ? 'واجهت مشكلة أو لم تعرف كيفية التسجيل؟' : 'Need help registering your account?'}
-                    </span>
-                  </div>
+                <div className="auth-wa-subtle-row">
+                  <span className="auth-wa-subtle-copy">
+                    {isAr ? 'تواجه صعوبة في التسجيل؟' : 'Need help registering?'}
+                  </span>
                   <a
                     href={buildWhatsAppLink(primaryWa.wa)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="auth-wa-inline-link"
+                    className="auth-wa-subtle-btn"
                   >
-                    {isAr ? 'تواصل واتساب' : 'WhatsApp Support'}
+                    <WhatsAppSvg size={15} />
+                    <span>{isAr ? 'مساعدة عبر واتساب' : 'WhatsApp Help'}</span>
                   </a>
                 </div>
               )}
@@ -800,9 +891,7 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                   {isAr ? 'أدخل كود التفعيل' : 'Verify your email'}
                 </h1>
                 <p className="auth-main-subtitle">
-                  {isAr
-                    ? `أرسلنا كوداً مكوناً من 6 أرقام إلى `
-                    : `We sent a 6-digit verification code to `}
+                  {isAr ? 'أرسلنا كوداً مكوناً من 6 أرقام إلى ' : 'We sent a 6-digit verification code to '}
                   <strong dir="ltr" style={{ color: 'var(--text-primary)' }}>
                     {email || (isAr ? 'بريدك الإلكتروني' : 'your email')}
                   </strong>
@@ -877,7 +966,7 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                     href={buildWhatsAppLink(primaryWa.wa)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="auth-wa-otp-help"
+                    className="auth-wa-subtle-btn"
                   >
                     <WhatsAppSvg size={15} />
                     <span>{isAr ? 'مشكلة في وصول الكود؟ تواصل واتساب' : 'Code not arriving? Chat on WhatsApp'}</span>
@@ -1011,7 +1100,7 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
             </div>
           )}
 
-          {/* ── License Activation (Desktop Device Link) ── */}
+          {/* ── License Activation ── */}
           {view === 'activate' && (
             <div className="auth-view-fade">
               <button type="button" className="auth-back-link" onClick={() => switchView('login')}>
@@ -1113,116 +1202,188 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
         </div>
       </main>
 
-      {/* ─── VISUAL SHOWCASE PANEL (Brevo-inspired geometric art + trust card) ── */}
-      <aside className="auth-showcase-pane" aria-hidden="false">
-        {/* Flowing geometric line + sparkle accents mirroring reference layout */}
-        <svg className="auth-showcase-lines" viewBox="0 0 600 900" fill="none" preserveAspectRatio="none">
+      {/* ─── CREATIVE ANIMATED SHOWCASE SIDE (Pure Obsidian • Electric Cyan • Royal Indigo) ── */}
+      <aside
+        className="auth-showcase-pane"
+        onMouseEnter={() => setSlidePaused(true)}
+        onMouseLeave={() => setSlidePaused(false)}
+      >
+        {/* Subtle Architectural Cyber-Grid */}
+        <div className="auth-grid-bg" aria-hidden="true" />
+
+        {/* Ambient Floating Light Orbs (Cyan & Indigo ONLY — zero green) */}
+        <div className="auth-orb auth-orb-cyan" aria-hidden="true" />
+        <div className="auth-orb auth-orb-indigo" aria-hidden="true" />
+
+        {/* Animated Circuit Lines with Traveling Light Signals */}
+        <svg className="auth-showcase-lines" viewBox="0 0 640 900" fill="none" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="ccmsLineCyan" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#00C2FF" stopOpacity="0.12" />
+              <stop offset="50%" stopColor="#00C2FF" stopOpacity="0.55" />
+              <stop offset="100%" stopColor="#6366F1" stopOpacity="0.15" />
+            </linearGradient>
+            <linearGradient id="ccmsPulse" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="#00C2FF" stopOpacity="0" />
+              <stop offset="50%" stopColor="#38BDF8" stopOpacity="1" />
+              <stop offset="100%" stopColor="#818CF8" stopOpacity="0" />
+            </linearGradient>
+          </defs>
+
+          {/* Upper geometric circuit */}
           <path
-            d="M 600 130 L 470 130 Q 430 130 430 170 L 430 390 Q 430 430 390 430 L 310 430"
-            stroke="rgba(0, 194, 255, 0.35)"
-            strokeWidth="1.5"
+            d="M 640 120 L 500 120 Q 456 120 456 164 L 456 355 Q 456 399 412 399 L 330 399"
+            stroke="url(#ccmsLineCyan)"
+            strokeWidth="1.4"
           />
           <path
-            d="M 190 540 L 130 540 Q 90 540 90 580 L 90 900"
-            stroke="rgba(34, 197, 94, 0.35)"
-            strokeWidth="1.5"
+            className="auth-signal-travel"
+            d="M 640 120 L 500 120 Q 456 120 456 164 L 456 355 Q 456 399 412 399 L 330 399"
+            stroke="url(#ccmsPulse)"
+            strokeWidth="2.4"
+            strokeLinecap="round"
           />
-          {/* Top Sparkle */}
+
+          {/* Lower geometric circuit */}
           <path
-            d="M 430 250 L 436 268 L 454 274 L 436 280 L 430 298 L 424 280 L 406 274 L 424 268 Z"
-            fill="#07111a"
-            stroke="#00C2FF"
-            strokeWidth="1.5"
+            d="M 210 580 L 144 580 Q 100 580 100 624 L 100 900"
+            stroke="url(#ccmsLineCyan)"
+            strokeWidth="1.4"
           />
-          {/* Bottom Sparkle */}
           <path
-            d="M 90 675 L 96 691 L 112 697 L 96 703 L 90 719 L 84 703 L 68 697 L 84 691 Z"
-            fill="#07111a"
-            stroke="#22C55E"
-            strokeWidth="1.5"
+            className="auth-signal-travel delay"
+            d="M 210 580 L 144 580 Q 100 580 100 624 L 100 900"
+            stroke="url(#ccmsPulse)"
+            strokeWidth="2.4"
+            strokeLinecap="round"
           />
+
+          {/* Animated Sparkle Stars (Cyan & Violet) */}
+          <g className="auth-sparkle-float">
+            <path
+              d="M 456 226 L 462 246 L 482 252 L 462 258 L 456 278 L 450 258 L 430 252 L 450 246 Z"
+              fill="#070B14"
+              stroke="#00C2FF"
+              strokeWidth="1.5"
+            />
+          </g>
+          <g className="auth-sparkle-float delay">
+            <path
+              d="M 100 706 L 106 724 L 124 730 L 106 736 L 100 754 L 94 736 L 76 730 L 94 724 Z"
+              fill="#070B14"
+              stroke="#818CF8"
+              strokeWidth="1.5"
+            />
+          </g>
         </svg>
 
-        <div className="auth-showcase-content">
-          {/* Central Floating Trust & Social Proof Card */}
-          <div className="auth-trust-card">
-            <div className="auth-trust-head">
-              <div className="auth-trust-badge">
-                <img src={ccmsLogo} alt="CCMS" className="auth-trust-logo" />
-                <span>CCMS CLOUD &amp; DESKTOP</span>
+        <div className="auth-showcase-stage">
+          {/* HERO BIG LOGO with Orbital Halo */}
+          <div className="auth-hero-emblem">
+            <div className="auth-emblem-ring outer" />
+            <div className="auth-emblem-ring inner" />
+            <div className="auth-emblem-core">
+              <img src={ccmsLogo} alt="CCMS" className="auth-emblem-img" />
+            </div>
+          </div>
+
+          <div className="auth-hero-brand-line">
+            <span className="auth-hero-wordmark">CCMS</span>
+            <span className="auth-hero-sep">•</span>
+            <span className="auth-hero-sub">NEXT-GEN CYBER CAFÉ OS</span>
+          </div>
+
+          {/* ANIMATED ROTATING SPOTLIGHT CARD (Fade-out & Slide-in Phrases) */}
+          <div className="auth-spotlight-card">
+            <div key={currentSlide.id} className="auth-slide-stage">
+              <div className="auth-slide-eyebrow-row">
+                <span className="auth-slide-icon-box">
+                  <span className="material-symbols-outlined" style={{ fontSize: '20px' }}>
+                    {currentSlide.icon}
+                  </span>
+                </span>
+                <span className="auth-slide-eyebrow">
+                  {isAr ? currentSlide.eyebrowAr : currentSlide.eyebrowEn}
+                </span>
               </div>
-              <h2 className="auth-trust-title">
-                {isAr
-                  ? 'موثوق من أصحاب صالات الألعاب والكافيهات في مصر'
-                  : 'Trusted by gaming lounges & cyber cafés'}
+
+              <h2 className="auth-slide-title">
+                {isAr ? currentSlide.titleAr : currentSlide.titleEn}
               </h2>
-            </div>
 
-            <div className="auth-trust-pills">
-              <div className="auth-trust-pill">
-                <span className="auth-pill-icon cyan">
-                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>bolt</span>
-                </span>
-                <div className="auth-pill-body">
-                  <strong>{isAr ? `تجربة مجانية ${trialDays} أيام تلقائياً` : `${trialDays}-day automatic free trial`}</strong>
-                  <span>{isAr ? 'تفعيل فوري بعد تأكيد البريد بدون بطاقة' : 'Instant activation, no credit card'}</span>
-                </div>
-              </div>
+              <p className="auth-slide-desc">
+                {isAr ? currentSlide.descAr : currentSlide.descEn}
+              </p>
 
-              <div className="auth-trust-pill">
-                <span className="auth-pill-icon green">
-                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>cloud_done</span>
-                </span>
-                <div className="auth-pill-body">
-                  <strong>{isAr ? 'يعمل أوفلاين 100% + مزامنة سحابية' : '100% Offline-first + Cloud sync'}</strong>
-                  <span>{isAr ? 'صالتك لا تتوقف أبداً عند انقطاع الإنترنت' : 'Zero downtime if internet drops'}</span>
-                </div>
-              </div>
-
-              <div className="auth-trust-pill">
-                <span className="auth-pill-icon purple">
-                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>devices</span>
-                </span>
-                <div className="auth-pill-body">
-                  <strong>{isAr ? 'إدارة الأجهزة، الفواتير، المطبخ والورديات' : 'PCs, Billing, Kitchen & Shifts'}</strong>
-                  <span>{isAr ? 'متاح على الويب، Windows، وتطبيق Android' : 'Web, Windows Desktop & Android APK'}</span>
-                </div>
+              {/* Mini Live Telemetry Pills */}
+              <div className="auth-slide-metrics">
+                {currentSlide.metrics.map((m, idx) => (
+                  <div key={idx} className="auth-metric-chip">
+                    <span className="auth-metric-dot" style={{ background: m.accent, boxShadow: `0 0 10px ${m.accent}` }} />
+                    <div className="auth-metric-text">
+                      <span className="auth-metric-label">{isAr ? m.labelAr : m.labelEn}</span>
+                      <strong className="auth-metric-val" style={{ color: m.accent }} dir="ltr">
+                        {m.value}
+                      </strong>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
 
-            {/* Direct WhatsApp Support Strip inside Showcase Card */}
-            {primaryWa && (
-              <a
-                href={buildWhatsAppLink(primaryWa.wa)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="auth-trust-wa"
-              >
-                <span className="auth-trust-wa-icon">
-                  <WhatsAppSvg size={18} />
-                </span>
-                <div className="auth-trust-wa-text">
-                  <strong>{isAr ? 'دعم فني مباشر عبر واتساب' : 'Direct WhatsApp Support'}</strong>
-                  <span dir="ltr">{primaryWa.phone}</span>
-                </div>
-                <span className="material-symbols-outlined" style={{ fontSize: '18px', opacity: 0.7 }}>
-                  {isAr ? 'arrow_back' : 'arrow_forward'}
-                </span>
-              </a>
-            )}
+            {/* Interactive Animated Progress Bars */}
+            <div className="auth-slide-bars" role="tablist" aria-label="Feature highlights">
+              {slides.map((s, idx) => {
+                const isActive = idx === activeSlide;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    aria-label={isAr ? s.eyebrowAr : s.eyebrowEn}
+                    onClick={() => setActiveSlide(idx)}
+                    className={`auth-slide-bar-track ${isActive ? 'is-active' : ''}`}
+                  >
+                    <span
+                      key={isActive ? `fill-${activeSlide}-${slidePaused}` : `idle-${idx}`}
+                      className={`auth-slide-bar-fill ${isActive ? (slidePaused ? 'paused' : 'running') : ''}`}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Sleek Bottom Trust Counters */}
+          <div className="auth-bottom-badges">
+            <div className="auth-mini-stat">
+              <span className="material-symbols-outlined">offline_bolt</span>
+              <span>{isAr ? 'أوفلاين 100%' : '100% Offline'}</span>
+            </div>
+            <div className="auth-mini-stat">
+              <span className="material-symbols-outlined">verified_user</span>
+              <span>{isAr ? 'حماية سحابية' : 'Cloud Secured'}</span>
+            </div>
+            <div className="auth-mini-stat">
+              <span className="material-symbols-outlined">devices</span>
+              <span>{isAr ? 'ويندوز وموبايل' : 'Win & Mobile'}</span>
+            </div>
           </div>
         </div>
       </aside>
 
-      {/* ─── FLOATING WHATSAPP SUPPORT WIDGET (Always accessible on desktop & mobile) ─── */}
+      {/* ─── SLEEK DARK-GLASS WHATSAPP SUPPORT WIDGET (Tasteful icon, NO neon green blob) ─── */}
       {whatsappNumbers.length > 0 && (
         <div className="auth-wa-fab-wrap">
           {waMenuOpen && (
             <div className="auth-wa-popover" role="dialog" aria-label="WhatsApp Support">
               <div className="auth-wa-pop-head">
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <WhatsAppSvg size={18} />
-                  <strong>{isAr ? 'مساعدة التسجيل والدعم الفني' : 'Signup Help & Support'}</strong>
+                  <span className="auth-wa-icon-dot">
+                    <WhatsAppSvg size={15} />
+                  </span>
+                  <strong>{isAr ? 'تحتاج مساعدة في التسجيل؟' : 'Need help signing up?'}</strong>
                 </div>
                 <button
                   type="button"
@@ -1235,8 +1396,8 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
               </div>
               <p className="auth-wa-pop-sub">
                 {isAr
-                  ? 'لم تعرف كيفية إنشاء الحساب أو واجهت مشكلة؟ راسلنا مباشرة على واتساب:'
-                  : 'Need help creating your account? Message our team directly on WhatsApp:'}
+                  ? 'فريق الدعم الفني جاهز لمساعدتك فوراً في إنشاء وتفعيل حسابك عبر واتساب:'
+                  : 'Our support team is ready to help you register and activate your account on WhatsApp:'}
               </p>
               <div className="auth-wa-pop-list">
                 {whatsappNumbers.map((w, idx) => (
@@ -1252,8 +1413,8 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
                       <div className="auth-wa-pop-phone" dir="ltr">{w.phone}</div>
                     </div>
                     <span className="auth-wa-pop-go">
-                      <WhatsAppSvg size={16} />
-                      <span>{isAr ? 'محادثة' : 'Chat'}</span>
+                      <WhatsAppSvg size={15} />
+                      <span>{isAr ? 'راسلنا' : 'Chat'}</span>
                     </span>
                   </a>
                 ))}
@@ -1267,10 +1428,12 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
               target="_blank"
               rel="noopener noreferrer"
               className="auth-wa-fab"
-              title={isAr ? 'تواصل مع الدعم على واتساب' : 'WhatsApp Support'}
+              title={isAr ? 'دعم واتساب للمساعدة في التسجيل' : 'WhatsApp Support'}
             >
-              <WhatsAppSvg size={22} />
-              <span className="auth-wa-fab-label">{isAr ? 'دعم واتساب' : 'WhatsApp Help'}</span>
+              <span className="auth-wa-fab-badge">
+                <WhatsAppSvg size={19} />
+              </span>
+              <span className="auth-wa-fab-label">{isAr ? 'مساعدة واتساب' : 'WhatsApp Help'}</span>
             </a>
           ) : (
             <button
@@ -1278,10 +1441,12 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
               onClick={() => setWaMenuOpen((o) => !o)}
               className="auth-wa-fab"
               aria-expanded={waMenuOpen}
-              title={isAr ? 'تواصل مع الدعم على واتساب' : 'WhatsApp Support'}
+              title={isAr ? 'دعم واتساب للمساعدة في التسجيل' : 'WhatsApp Support'}
             >
-              <WhatsAppSvg size={22} />
-              <span className="auth-wa-fab-label">{isAr ? 'دعم واتساب' : 'WhatsApp Help'}</span>
+              <span className="auth-wa-fab-badge">
+                <WhatsAppSvg size={19} />
+              </span>
+              <span className="auth-wa-fab-label">{isAr ? 'مساعدة واتساب' : 'WhatsApp Help'}</span>
             </button>
           )}
         </div>
@@ -1337,7 +1502,7 @@ function Spinner() {
 function PasswordStrength({ password, isAr }: { password: string; isAr: boolean }) {
   const score = getPasswordScore(password);
   const labels = isAr ? ['ضعيفة', 'متوسطة', 'جيدة', 'قوية'] : ['Weak', 'Fair', 'Good', 'Strong'];
-  const colors = ['#ef4444', '#f97316', '#eab308', '#22c55e'];
+  const colors = ['#ef4444', '#f97316', '#38bdf8', '#00C2FF'];
   return (
     <div className="pw-strength">
       <div className="pw-strength-bars">
@@ -1398,8 +1563,8 @@ const authStyles = `
 .auth-split-shell {
   min-height: 100vh;
   display: grid;
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
-  background: var(--bg-base);
+  grid-template-columns: minmax(0, 1.04fr) minmax(0, 0.96fr);
+  background: #080A0F;
   color: var(--text-primary);
   position: relative;
 }
@@ -1410,14 +1575,14 @@ const authStyles = `
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  padding: 32px 24px 88px;
+  padding: 28px 24px 86px;
   background: var(--bg-surface);
-  border-inline-end: 1px solid var(--border-default);
+  border-inline-end: 1px solid rgba(255, 255, 255, 0.07);
 }
 
 .auth-form-inner {
   width: 100%;
-  max-width: 470px;
+  max-width: 472px;
 }
 
 .auth-top-bar {
@@ -1425,57 +1590,68 @@ const authStyles = `
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 28px;
+  margin-bottom: 24px;
 }
 
 .auth-brand-row {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 13px;
+}
+
+.auth-brand-logo-frame {
+  width: 54px;
+  height: 54px;
+  border-radius: 15px;
+  background: linear-gradient(145deg, #0b1220 0%, #070a10 100%);
+  border: 1px solid rgba(0, 194, 255, 0.35);
+  padding: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow:
+    0 0 24px rgba(0, 194, 255, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
 }
 
 .auth-brand-logo {
-  width: 40px;
-  height: 40px;
-  border-radius: 11px;
+  width: 100%;
+  height: 100%;
   object-fit: contain;
-  background: #0A0A0A;
-  border: 1px solid rgba(0, 194, 255, 0.28);
-  padding: 4px;
-  box-shadow: 0 0 18px rgba(0, 194, 255, 0.14);
 }
 
 .auth-brand-meta {
   display: flex;
   flex-direction: column;
-  line-height: 1.25;
+  line-height: 1.3;
 }
 
 .auth-brand-name {
-  font-size: 17px;
+  font-size: 20px;
   font-weight: 800;
   color: var(--text-primary);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
 }
 
 .auth-brand-tag {
-  font-size: 11px;
-  color: var(--text-muted);
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 
 .auth-mode-tabs {
   display: inline-flex;
   padding: 3px;
-  border-radius: 10px;
+  border-radius: 11px;
   background: var(--bg-base);
   border: 1px solid var(--border-default);
 }
 
 .auth-mode-tab {
-  padding: 6px 13px;
-  border-radius: 7px;
-  font-size: 12px;
-  font-weight: 600;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
   color: var(--text-secondary);
   transition: all 0.2s ease;
 }
@@ -1485,9 +1661,14 @@ const authStyles = `
 }
 
 .auth-mode-tab.is-active {
-  background: #0066CC;
+  background: linear-gradient(135deg, #0077e6 0%, #005bb5 100%);
   color: #ffffff;
-  box-shadow: 0 2px 10px rgba(0, 102, 204, 0.35);
+  box-shadow: 0 2px 12px rgba(0, 102, 204, 0.4);
+}
+
+/* Mobile Compact Spotlight */
+.auth-mobile-spotlight {
+  display: none;
 }
 
 .auth-view-fade {
@@ -1500,17 +1681,17 @@ const authStyles = `
 }
 
 .auth-head-block {
-  margin-bottom: 22px;
+  margin-bottom: 20px;
 }
 
 .auth-trial-pill {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 12px;
+  padding: 5px 13px;
   border-radius: 999px;
-  background: rgba(0, 194, 255, 0.09);
-  border: 1px solid rgba(0, 194, 255, 0.26);
+  background: rgba(0, 194, 255, 0.1);
+  border: 1px solid rgba(0, 194, 255, 0.3);
   color: #7dd3fc;
   font-size: 12px;
   font-weight: 600;
@@ -1521,8 +1702,14 @@ const authStyles = `
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #22C55E;
-  box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
+  background: #00C2FF;
+  box-shadow: 0 0 10px #00C2FF;
+  animation: ccmsDotPulse 2s ease-in-out infinite;
+}
+
+@keyframes ccmsDotPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.8); }
 }
 
 .auth-main-title {
@@ -1542,7 +1729,7 @@ const authStyles = `
 .auth-form-grid {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 13px;
 }
 
 .auth-two-col {
@@ -1580,22 +1767,17 @@ const authStyles = `
   border: 1px solid var(--border-default);
   color: var(--text-primary);
   font-size: 14px;
-  transition: border-color 0.2s, box-shadow 0.2s, background 0.2s;
+  transition: border-color 0.2s, box-shadow 0.2s;
 }
 
 .auth-input:focus {
   outline: none;
   border-color: var(--accent-cyan);
-  box-shadow: 0 0 0 3px rgba(0, 194, 255, 0.14);
+  box-shadow: 0 0 0 3px rgba(0, 194, 255, 0.16);
 }
 
-.auth-pw-wrap {
-  position: relative;
-}
-
-.auth-input-pw {
-  padding-inline-end: 42px;
-}
+.auth-pw-wrap { position: relative; }
+.auth-input-pw { padding-inline-end: 42px; }
 
 .auth-pw-btn {
   position: absolute;
@@ -1609,17 +1791,11 @@ const authStyles = `
   border-radius: 6px;
   transition: color 0.15s;
 }
+.auth-pw-btn:hover { color: var(--text-primary); }
 
-.auth-pw-btn:hover {
-  color: var(--text-primary);
-}
-
-.auth-hint {
-  font-size: 11.5px;
-  line-height: 1.4;
-}
+.auth-hint { font-size: 11.5px; line-height: 1.4; }
 .auth-hint.tone-muted { color: var(--text-muted); }
-.auth-hint.tone-ok { color: #4ade80; font-weight: 600; }
+.auth-hint.tone-ok { color: #38bdf8; font-weight: 600; }
 .auth-hint.tone-err { color: #f87171; font-weight: 600; }
 
 .auth-inline-row {
@@ -1653,7 +1829,7 @@ const authStyles = `
   margin-top: 4px;
   padding: 12px 18px;
   border-radius: 12px;
-  background: linear-gradient(135deg, #0077e6 0%, #005bb5 100%);
+  background: linear-gradient(135deg, #0088ff 0%, #0055cc 60%, #4f46e5 100%);
   color: #ffffff;
   font-size: 14.5px;
   font-weight: 700;
@@ -1661,13 +1837,13 @@ const authStyles = `
   align-items: center;
   justify-content: center;
   gap: 8px;
-  box-shadow: 0 6px 22px rgba(0, 102, 204, 0.35);
+  box-shadow: 0 8px 26px rgba(0, 118, 255, 0.32);
   transition: transform 0.15s, box-shadow 0.2s, filter 0.2s;
 }
 
 .auth-cta-btn:hover:not(:disabled) {
   filter: brightness(1.08);
-  box-shadow: 0 8px 28px rgba(0, 194, 255, 0.35);
+  box-shadow: 0 10px 32px rgba(0, 194, 255, 0.36);
   transform: translateY(-1px);
 }
 
@@ -1683,19 +1859,8 @@ const authStyles = `
   gap: 12px;
   margin: 18px 0 14px;
 }
-
-.auth-divider span {
-  flex: 1;
-  height: 1px;
-  background: var(--border-default);
-}
-
-.auth-divider em {
-  font-style: normal;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-muted);
-}
+.auth-divider span { flex: 1; height: 1px; background: var(--border-default); }
+.auth-divider em { font-style: normal; font-size: 11.5px; font-weight: 600; color: var(--text-muted); }
 
 .auth-secondary-cta {
   width: 100%;
@@ -1703,7 +1868,7 @@ const authStyles = `
   padding: 10px 14px;
   border-radius: 12px;
   background: rgba(0, 194, 255, 0.08);
-  border: 1px solid rgba(0, 194, 255, 0.3);
+  border: 1px solid rgba(0, 194, 255, 0.28);
   color: #7dd3fc;
   font-size: 13px;
   font-weight: 700;
@@ -1713,9 +1878,8 @@ const authStyles = `
   gap: 8px;
   transition: background 0.2s, border-color 0.2s;
 }
-
 .auth-secondary-cta:hover {
-  background: rgba(0, 194, 255, 0.15);
+  background: rgba(0, 194, 255, 0.14);
   border-color: rgba(0, 194, 255, 0.5);
 }
 
@@ -1737,18 +1901,15 @@ const authStyles = `
   color: var(--text-secondary);
   transition: background 0.15s, color 0.15s;
 }
+.auth-util-btn:hover { background: rgba(255, 255, 255, 0.04); color: var(--accent-cyan); }
 
-.auth-util-btn:hover {
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--accent-cyan);
-}
-
-.auth-wa-inline {
-  margin-top: 16px;
-  padding: 11px 14px;
+/* Subtle dark-glass WhatsApp help row (blends cleanly with obsidian theme) */
+.auth-wa-subtle-row {
+  margin-top: 14px;
+  padding: 10px 14px;
   border-radius: 12px;
-  background: rgba(37, 211, 102, 0.08);
-  border: 1px solid rgba(37, 211, 102, 0.25);
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1756,32 +1917,35 @@ const authStyles = `
   flex-wrap: wrap;
 }
 
-.auth-wa-inline-text {
+.auth-wa-subtle-copy {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.auth-wa-subtle-btn {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: #bbf7d0;
-}
-
-.auth-wa-inline-text svg {
-  color: #25D366;
-  flex-shrink: 0;
-}
-
-.auth-wa-inline-link {
+  gap: 7px;
   padding: 6px 12px;
-  border-radius: 8px;
-  background: #25D366;
-  color: #052e16;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
   white-space: nowrap;
-  transition: filter 0.15s;
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
 }
 
-.auth-wa-inline-link:hover {
-  filter: brightness(1.08);
+.auth-wa-subtle-btn svg {
+  color: #38bdf8;
+  transition: color 0.2s;
+}
+
+.auth-wa-subtle-btn:hover {
+  border-color: rgba(0, 194, 255, 0.45);
+  background: rgba(0, 194, 255, 0.1);
+  color: #7dd3fc;
 }
 
 .auth-bottom-switch {
@@ -1797,11 +1961,7 @@ const authStyles = `
   font-size: 13px;
   transition: opacity 0.15s;
 }
-
-.auth-text-link:hover {
-  opacity: 0.8;
-  text-decoration: underline;
-}
+.auth-text-link:hover { opacity: 0.8; text-decoration: underline; }
 
 .auth-back-link {
   display: inline-flex;
@@ -1812,10 +1972,7 @@ const authStyles = `
   margin-bottom: 18px;
   transition: color 0.15s;
 }
-
-.auth-back-link:hover {
-  color: var(--text-primary);
-}
+.auth-back-link:hover { color: var(--text-primary); }
 
 /* ─── OTP Steps & 6-Box Input ─────────────────────────────── */
 .auth-step-indicator {
@@ -1836,9 +1993,9 @@ const authStyles = `
 }
 
 .auth-step.done {
-  background: rgba(34, 197, 94, 0.14);
-  color: #4ade80;
-  border: 1px solid rgba(34, 197, 94, 0.3);
+  background: rgba(99, 102, 241, 0.16);
+  color: #a5b4fc;
+  border: 1px solid rgba(99, 102, 241, 0.35);
 }
 
 .auth-step.active {
@@ -1847,11 +2004,7 @@ const authStyles = `
   border: 1px solid rgba(0, 194, 255, 0.35);
 }
 
-.auth-step-line {
-  flex: 1;
-  height: 1px;
-  background: var(--border-default);
-}
+.auth-step-line { flex: 1; height: 1px; background: var(--border-default); }
 
 .auth-otp-boxes {
   display: grid;
@@ -1874,7 +2027,7 @@ const authStyles = `
 
 .auth-otp-box.filled {
   border-color: rgba(0, 194, 255, 0.55);
-  background: rgba(0, 194, 255, 0.05);
+  background: rgba(0, 194, 255, 0.06);
 }
 
 .auth-otp-box:focus {
@@ -1891,23 +2044,6 @@ const authStyles = `
   gap: 12px;
 }
 
-.auth-wa-otp-help {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
-  color: #4ade80;
-  padding: 7px 14px;
-  border-radius: 999px;
-  background: rgba(37, 211, 102, 0.1);
-  border: 1px solid rgba(37, 211, 102, 0.28);
-  transition: background 0.2s;
-}
-
-.auth-wa-otp-help:hover {
-  background: rgba(37, 211, 102, 0.18);
-}
-
 /* ─── Alerts & Strength ───────────────────────────────────── */
 .auth-alert {
   display: flex;
@@ -1918,44 +2054,21 @@ const authStyles = `
   font-size: 13px;
   line-height: 1.55;
 }
-
 .auth-alert-error {
   background: rgba(239, 68, 68, 0.12);
   border: 1px solid rgba(239, 68, 68, 0.32);
   color: #fca5a5;
 }
-
 .auth-alert-success {
-  background: rgba(34, 197, 94, 0.12);
-  border: 1px solid rgba(34, 197, 94, 0.32);
-  color: #86efac;
+  background: rgba(0, 194, 255, 0.12);
+  border: 1px solid rgba(0, 194, 255, 0.35);
+  color: #bae6fd;
 }
 
-.pw-strength {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.pw-strength-bars {
-  display: flex;
-  gap: 4px;
-  flex: 1;
-}
-
-.pw-strength-bar {
-  flex: 1;
-  height: 4px;
-  border-radius: 99px;
-  transition: background 0.3s;
-}
-
-.pw-strength-label {
-  font-size: 11.5px;
-  font-weight: 700;
-  min-width: 44px;
-  text-align: end;
-}
+.pw-strength { display: flex; align-items: center; gap: 8px; }
+.pw-strength-bars { display: flex; gap: 4px; flex: 1; }
+.pw-strength-bar { flex: 1; height: 4px; border-radius: 99px; transition: background 0.3s; }
+.pw-strength-label { font-size: 11.5px; font-weight: 700; min-width: 44px; text-align: end; }
 
 .auth-spinner {
   display: inline-block;
@@ -1985,7 +2098,7 @@ const authStyles = `
   justify-content: center;
 }
 .auth-state-circle.info { background: rgba(0, 194, 255, 0.12); color: #38bdf8; border: 1px solid rgba(0, 194, 255, 0.3); }
-.auth-state-circle.ok { background: rgba(34, 197, 94, 0.12); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.3); }
+.auth-state-circle.ok { background: rgba(0, 194, 255, 0.14); color: #38bdf8; border: 1px solid rgba(0, 194, 255, 0.35); }
 .auth-state-circle.err { background: rgba(239, 68, 68, 0.12); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
 
 .auth-wa-block-btn {
@@ -1995,27 +2108,73 @@ const authStyles = `
   gap: 10px;
   padding: 12px 16px;
   border-radius: 12px;
-  background: rgba(37, 211, 102, 0.14);
-  border: 1px solid rgba(37, 211, 102, 0.4);
-  color: #4ade80;
+  background: rgba(0, 194, 255, 0.1);
+  border: 1px solid rgba(0, 194, 255, 0.35);
+  color: #7dd3fc;
   font-weight: 700;
   font-size: 13.5px;
   transition: background 0.2s;
 }
-.auth-wa-block-btn:hover { background: rgba(37, 211, 102, 0.22); }
+.auth-wa-block-btn:hover { background: rgba(0, 194, 255, 0.18); }
 
-/* ─── Visual Showcase Side (Brevo-inspired split art in CCMS palette) ── */
+/* ═══════════════════════════════════════════════════════════════════════
+   CREATIVE ANIMATED SHOWCASE PANEL (Obsidian • Electric Cyan • Indigo)
+   ═══════════════════════════════════════════════════════════════════════ */
 .auth-showcase-pane {
   position: relative;
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 40px 32px;
+  padding: 44px 36px;
   background:
-    radial-gradient(circle at 20% 20%, rgba(0, 194, 255, 0.18) 0%, transparent 48%),
-    radial-gradient(circle at 80% 82%, rgba(34, 197, 94, 0.16) 0%, transparent 50%),
-    linear-gradient(155deg, #07111b 0%, #091825 48%, #071412 100%);
+    radial-gradient(circle at 22% 18%, rgba(0, 194, 255, 0.17) 0%, transparent 45%),
+    radial-gradient(circle at 82% 80%, rgba(99, 102, 241, 0.2) 0%, transparent 48%),
+    linear-gradient(155deg, #050811 0%, #081020 50%, #090717 100%);
+}
+
+/* Subtle perspective dot-grid */
+.auth-grid-bg {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(0, 194, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 194, 255, 0.045) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(circle at 50% 50%, rgba(0, 0, 0, 0.9) 15%, transparent 78%);
+  pointer-events: none;
+}
+
+/* Floating ambient light orbs */
+.auth-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(75px);
+  pointer-events: none;
+  opacity: 0.42;
+}
+
+.auth-orb-cyan {
+  width: 300px;
+  height: 300px;
+  top: -70px;
+  right: -60px;
+  background: #00C2FF;
+  animation: ccmsOrbFloat 11s ease-in-out infinite alternate;
+}
+
+.auth-orb-indigo {
+  width: 320px;
+  height: 320px;
+  bottom: -90px;
+  left: -70px;
+  background: #6366F1;
+  animation: ccmsOrbFloat 13s ease-in-out infinite alternate-reverse;
+}
+
+@keyframes ccmsOrbFloat {
+  from { transform: translate(0, 0) scale(1); }
+  to   { transform: translate(24px, -22px) scale(1.12); }
 }
 
 .auth-showcase-lines {
@@ -2026,164 +2185,325 @@ const authStyles = `
   pointer-events: none;
 }
 
-.auth-showcase-content {
+/* Traveling luminous data pulse along SVG circuits */
+.auth-signal-travel {
+  stroke-dasharray: 85 520;
+  stroke-dashoffset: 605;
+  animation: ccmsCircuitTravel 5.5s linear infinite;
+}
+
+.auth-signal-travel.delay {
+  animation-delay: 2.6s;
+  animation-duration: 6.2s;
+}
+
+@keyframes ccmsCircuitTravel {
+  to { stroke-dashoffset: -120; }
+}
+
+.auth-sparkle-float {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ccmsSparklePulse 3.6s ease-in-out infinite;
+}
+
+.auth-sparkle-float.delay {
+  animation-delay: 1.8s;
+}
+
+@keyframes ccmsSparklePulse {
+  0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.85; }
+  50%      { transform: scale(1.14) rotate(12deg); opacity: 1; }
+}
+
+/* Stage Wrapper */
+.auth-showcase-stage {
   position: relative;
   z-index: 2;
   width: 100%;
-  max-width: 400px;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
 }
 
-.auth-trust-card {
-  background: rgba(14, 18, 24, 0.88);
-  backdrop-filter: blur(16px);
-  border: 1px solid rgba(0, 194, 255, 0.22);
-  border-radius: 24px;
-  padding: 28px 24px;
+/* HERO BIG LOGO + ORBITAL RINGS */
+.auth-hero-emblem {
+  position: relative;
+  width: 124px;
+  height: 124px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.auth-emblem-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.auth-emblem-ring.outer {
+  border: 1.5px solid transparent;
+  border-top-color: rgba(0, 194, 255, 0.75);
+  border-right-color: rgba(99, 102, 241, 0.45);
+  animation: ccmsOrbit 10s linear infinite;
+}
+
+.auth-emblem-ring.inner {
+  inset: 10px;
+  border: 1px dashed rgba(0, 194, 255, 0.28);
+  animation: ccmsOrbit 16s linear infinite reverse;
+}
+
+@keyframes ccmsOrbit {
+  to { transform: rotate(360deg); }
+}
+
+.auth-emblem-core {
+  width: 92px;
+  height: 92px;
+  border-radius: 26px;
+  background: linear-gradient(145deg, rgba(13, 21, 36, 0.96) 0%, rgba(7, 10, 18, 0.98) 100%);
+  border: 1px solid rgba(0, 194, 255, 0.4);
+  padding: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   box-shadow:
-    0 24px 64px rgba(0, 0, 0, 0.55),
-    0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+    0 0 42px rgba(0, 194, 255, 0.28),
+    0 18px 40px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.auth-emblem-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  filter: drop-shadow(0 0 12px rgba(0, 194, 255, 0.35));
+}
+
+.auth-hero-brand-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: -6px;
+}
+
+.auth-hero-wordmark {
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: 0.16em;
+  color: #ffffff;
+}
+
+.auth-hero-sep {
+  color: #00C2FF;
+}
+
+.auth-hero-sub {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #7dd3fc;
+}
+
+/* ANIMATED ROTATING SPOTLIGHT CARD */
+.auth-spotlight-card {
+  width: 100%;
+  background: rgba(11, 15, 25, 0.78);
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(0, 194, 255, 0.22);
+  border-top: 1px solid rgba(0, 194, 255, 0.42);
+  border-radius: 24px;
+  padding: 26px 24px 20px;
+  box-shadow:
+    0 28px 68px rgba(0, 0, 0, 0.58),
+    0 0 40px rgba(0, 194, 255, 0.08);
   display: flex;
   flex-direction: column;
   gap: 20px;
 }
 
-.auth-trust-head {
-  text-align: center;
+.auth-slide-stage {
+  min-height: 214px;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 12px;
+  gap: 13px;
+  animation: ccmsSlideReveal 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.auth-trust-badge {
+@keyframes ccmsSlideReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.985);
+    filter: blur(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: blur(0);
+  }
+}
+
+.auth-slide-eyebrow-row {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: #7dd3fc;
-}
-
-.auth-trust-logo {
-  width: 20px;
-  height: 20px;
-  object-fit: contain;
-}
-
-.auth-trust-title {
-  font-size: 18px;
-  font-weight: 800;
-  line-height: 1.45;
-  color: #ffffff;
-}
-
-.auth-trust-pills {
-  display: flex;
-  flex-direction: column;
   gap: 10px;
 }
 
-.auth-trust-pill {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 16px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  transition: border-color 0.2s, transform 0.2s;
-}
-
-.auth-trust-pill:hover {
-  border-color: rgba(0, 194, 255, 0.3);
-  transform: translateY(-1px);
-}
-
-.auth-pill-icon {
+.auth-slide-icon-box {
   width: 36px;
   height: 36px;
   border-radius: 11px;
+  background: linear-gradient(135deg, rgba(0, 194, 255, 0.18), rgba(99, 102, 241, 0.22));
+  border: 1px solid rgba(0, 194, 255, 0.32);
+  color: #38bdf8;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex-shrink: 0;
 }
 
-.auth-pill-icon.cyan { background: rgba(0, 194, 255, 0.14); color: #38bdf8; }
-.auth-pill-icon.green { background: rgba(34, 197, 94, 0.14); color: #4ade80; }
-.auth-pill-icon.purple { background: rgba(139, 92, 246, 0.16); color: #c4b5fd; }
-
-.auth-pill-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.auth-pill-body strong {
-  font-size: 13px;
+.auth-slide-eyebrow {
+  font-size: 12px;
   font-weight: 700;
-  color: #f8fafc;
+  color: #7dd3fc;
+  letter-spacing: 0.04em;
 }
 
-.auth-pill-body span {
-  font-size: 11.5px;
+.auth-slide-title {
+  font-size: 22px;
+  font-weight: 800;
+  line-height: 1.4;
+  background: linear-gradient(120deg, #ffffff 10%, #bae6fd 65%, #c7d2fe 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+.auth-slide-desc {
+  font-size: 13.5px;
+  line-height: 1.7;
   color: #94a3b8;
 }
 
-.auth-trust-wa {
+.auth-slide-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.auth-metric-chip {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
+  gap: 10px;
+  padding: 10px 12px;
   border-radius: 14px;
-  background: rgba(37, 211, 102, 0.1);
-  border: 1px solid rgba(37, 211, 102, 0.3);
-  color: #dcfce7;
-  transition: background 0.2s, transform 0.15s;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-.auth-trust-wa:hover {
-  background: rgba(37, 211, 102, 0.18);
-  transform: translateY(-1px);
-}
-
-.auth-trust-wa-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: #25D366;
-  color: #052e16;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.auth-metric-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
   flex-shrink: 0;
 }
 
-.auth-trust-wa-text {
+.auth-metric-text {
   display: flex;
   flex-direction: column;
-  flex: 1;
-  line-height: 1.3;
+  gap: 2px;
+  min-width: 0;
 }
 
-.auth-trust-wa-text strong {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: #ffffff;
+.auth-metric-label {
+  font-size: 10.5px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.auth-trust-wa-text span {
-  font-size: 12px;
-  color: #86efac;
+.auth-metric-val {
+  font-size: 13px;
+  font-weight: 800;
   font-family: 'JetBrains Mono', monospace;
 }
 
-/* ─── Floating WhatsApp Support FAB & Popover ─────────────── */
+/* Story-style Progress Indicator Bars */
+.auth-slide-bars {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+.auth-slide-bar-track {
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  position: relative;
+  transition: background 0.2s;
+}
+
+.auth-slide-bar-track:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.auth-slide-bar-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #00C2FF, #818CF8);
+}
+
+.auth-slide-bar-fill.running {
+  animation: ccmsBarFill ${SLIDE_DURATION_MS}ms linear forwards;
+}
+
+.auth-slide-bar-fill.paused {
+  width: 100%;
+}
+
+@keyframes ccmsBarFill {
+  from { width: 0%; }
+  to   { width: 100%; }
+}
+
+/* Bottom Trust Pills */
+.auth-bottom-badges {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.auth-mini-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.auth-mini-stat .material-symbols-outlined {
+  font-size: 16px;
+  color: #00C2FF;
+}
+
+/* ─── Sleek Dark-Glass Floating WhatsApp Support FAB ──────── */
 .auth-wa-fab-wrap {
   position: fixed;
   bottom: calc(20px + var(--safe-bottom, 0px));
@@ -2199,28 +2519,43 @@ const authStyles = `
   display: inline-flex;
   align-items: center;
   gap: 9px;
-  padding: 11px 16px;
+  padding: 7px 14px 7px 8px;
   border-radius: 999px;
-  background: #25D366;
-  color: #052e16;
-  font-size: 13px;
-  font-weight: 800;
-  box-shadow: 0 8px 26px rgba(37, 211, 102, 0.38);
-  transition: transform 0.18s ease, box-shadow 0.2s ease;
+  background: rgba(14, 18, 28, 0.92);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(0, 194, 255, 0.35);
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 700;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55), 0 0 18px rgba(0, 194, 255, 0.15);
+  transition: transform 0.18s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .auth-wa-fab:hover {
   transform: translateY(-2px);
-  box-shadow: 0 12px 32px rgba(37, 211, 102, 0.5);
+  border-color: rgba(0, 194, 255, 0.65);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), 0 0 24px rgba(0, 194, 255, 0.28);
+}
+
+.auth-wa-fab-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #0088ff 0%, #4f46e5 100%);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .auth-wa-popover {
-  width: min(320px, calc(100vw - 32px));
-  background: #111111;
-  border: 1px solid rgba(37, 211, 102, 0.35);
+  width: min(324px, calc(100vw - 32px));
+  background: #0d111a;
+  border: 1px solid rgba(0, 194, 255, 0.3);
   border-radius: 18px;
   padding: 16px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.72);
   animation: authFadeIn 0.2s ease-out both;
 }
 
@@ -2229,9 +2564,20 @@ const authStyles = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  color: #4ade80;
+  color: #f8fafc;
   font-size: 13.5px;
   margin-bottom: 8px;
+}
+
+.auth-wa-icon-dot {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: rgba(0, 194, 255, 0.15);
+  color: #38bdf8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .auth-wa-pop-close {
@@ -2244,11 +2590,7 @@ const authStyles = `
   color: var(--text-secondary);
   background: rgba(255, 255, 255, 0.05);
 }
-
-.auth-wa-pop-close:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.1);
-}
+.auth-wa-pop-close:hover { color: #ffffff; background: rgba(255, 255, 255, 0.1); }
 
 .auth-wa-pop-sub {
   font-size: 12px;
@@ -2270,27 +2612,17 @@ const authStyles = `
   gap: 10px;
   padding: 10px 12px;
   border-radius: 12px;
-  background: #181818;
+  background: #141925;
   border: 1px solid rgba(255, 255, 255, 0.08);
   transition: border-color 0.2s, background 0.2s;
 }
-
 .auth-wa-pop-item:hover {
-  border-color: rgba(37, 211, 102, 0.45);
-  background: rgba(37, 211, 102, 0.08);
+  border-color: rgba(0, 194, 255, 0.45);
+  background: rgba(0, 194, 255, 0.08);
 }
 
-.auth-wa-pop-label {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-
-.auth-wa-pop-phone {
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-family: 'JetBrains Mono', monospace;
-}
+.auth-wa-pop-label { font-size: 12.5px; font-weight: 700; color: var(--text-primary); }
+.auth-wa-pop-phone { font-size: 12px; color: var(--text-secondary); font-family: 'JetBrains Mono', monospace; }
 
 .auth-wa-pop-go {
   display: inline-flex;
@@ -2298,8 +2630,8 @@ const authStyles = `
   gap: 5px;
   padding: 6px 10px;
   border-radius: 8px;
-  background: rgba(37, 211, 102, 0.16);
-  color: #4ade80;
+  background: rgba(0, 194, 255, 0.14);
+  color: #7dd3fc;
   font-size: 11.5px;
   font-weight: 700;
 }
@@ -2316,12 +2648,53 @@ const authStyles = `
 
   .auth-form-pane {
     border-inline-end: none;
-    padding: 24px 18px 92px;
+    padding: 20px 16px 88px;
     justify-content: flex-start;
   }
 
   .auth-top-bar {
-    margin-bottom: 22px;
+    margin-bottom: 16px;
+  }
+
+  .auth-mobile-spotlight {
+    display: block;
+    margin-bottom: 18px;
+    padding: 11px 14px;
+    border-radius: 14px;
+    background: linear-gradient(135deg, rgba(0, 194, 255, 0.09) 0%, rgba(99, 102, 241, 0.11) 100%);
+    border: 1px solid rgba(0, 194, 255, 0.24);
+    overflow: hidden;
+  }
+
+  .auth-mobile-slide-anim {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    animation: ccmsSlideReveal 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .auth-mobile-slide-icon {
+    font-size: 22px;
+    color: #00C2FF;
+    flex-shrink: 0;
+  }
+
+  .auth-mobile-slide-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .auth-mobile-slide-copy strong {
+    font-size: 13px;
+    font-weight: 800;
+    color: #ffffff;
+  }
+
+  .auth-mobile-slide-copy span {
+    font-size: 11px;
+    color: #7dd3fc;
   }
 
   .auth-main-title {
@@ -2337,10 +2710,6 @@ const authStyles = `
   .auth-otp-box {
     height: 48px;
     font-size: 20px;
-  }
-
-  .auth-wa-fab {
-    padding: 12px 14px;
   }
 }
 `;
