@@ -11,6 +11,7 @@ module.exports = {
   appId: isOfflineEdition ? 'com.ccms.gaminglounge.offline' : 'com.ccms.gaminglounge',
   productName: isOfflineEdition ? 'CCMS Offline LAN' : 'CCMS',
   extraMetadata: {
+    name: isOfflineEdition ? 'ccms-offline-lan' : 'ccms-client',
     version: require('./package.json').version,
   },
   electronVersion: '31.2.0',

@@ -162,15 +162,18 @@ function getConfigPath(userDataDir) {
 
 function loadNetworkConfig(userDataDir, isOfflineEdition) {
   const defaults = getDefaultNetworkConfig(isOfflineEdition);
+  // Standard Cloud Edition always runs in default Host + Cloud Sync mode so stale
+  // Offline LAN config files on the same machine can never disable cloud sync or force LAN.
+  if (!isOfflineEdition) {
+    return defaults;
+  }
   const cfgPath = getConfigPath(userDataDir);
   try {
     if (fs.existsSync(cfgPath)) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
       const merged = { ...defaults, ...parsed };
       // In dedicated Offline Edition, cloud sync is always locked OFF
-      if (isOfflineEdition) {
-        merged.cloudSyncEnabled = false;
-      }
+      merged.cloudSyncEnabled = false;
       return merged;
     }
   } catch {

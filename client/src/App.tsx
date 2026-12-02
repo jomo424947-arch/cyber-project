@@ -277,22 +277,24 @@ export default function App() {
   // Show loading spinner while checking auth state
   if (loading) return <FullPageLoader />;
 
-  // Show server offline screen when backend is unreachable (with quick LAN discovery modal)
+  // Show server offline screen when backend is unreachable (with quick LAN discovery modal in Offline Edition)
   if (serverOffline) {
     return (
       <>
-        <ServerOfflineScreen onOpenLanSetup={() => setManualLanSetupOpen(true)} />
-        <LanRoleSetupModal
-          open={manualLanSetupOpen}
-          initialMode={lanCfgState?.mode || 'client'}
-          initialHostUrl={lanCfgState?.hostUrl || ''}
-          allowClose
-          onClose={() => setManualLanSetupOpen(false)}
-          onCompleted={() => {
-            setManualLanSetupOpen(false);
-            retryConnection();
-          }}
-        />
+        <ServerOfflineScreen onOpenLanSetup={offlineEdition ? () => setManualLanSetupOpen(true) : undefined} />
+        {offlineEdition && (
+          <LanRoleSetupModal
+            open={manualLanSetupOpen}
+            initialMode={lanCfgState?.mode || 'client'}
+            initialHostUrl={lanCfgState?.hostUrl || ''}
+            allowClose
+            onClose={() => setManualLanSetupOpen(false)}
+            onCompleted={() => {
+              setManualLanSetupOpen(false);
+              retryConnection();
+            }}
+          />
+        )}
       </>
     );
   }

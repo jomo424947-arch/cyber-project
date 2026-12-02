@@ -27,7 +27,6 @@ export function LanNetworkSection() {
   const [netInfo, setNetInfo] = useState<any>(null);
   const [electronCfg, setElectronCfg] = useState<any>(null);
   const [mirrorList, setMirrorList] = useState<Array<{ filename: string; sizeBytes: number; modifiedAt: string }>>([]);
-  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [roleModalOpen, setRoleModalOpen] = useState(false);
   const [selectedUrlIdx, setSelectedUrlIdx] = useState(0);
@@ -36,34 +35,28 @@ export function LanNetworkSection() {
   const restoreInputRef = useRef<HTMLInputElement>(null);
 
   const loadAll = useCallback(async () => {
-    if (!isLocalContext) {
-      setLoading(false);
+    if (!isLocalContext || !offlineEdition) {
       return;
     }
-    try {
-      const [serverInfo, eCfg, mirrors] = await Promise.all([
-        dataService.getNetworkInfo().catch(() => null),
-        electronApi?.getNetworkConfig ? electronApi.getNetworkConfig().catch(() => null) : Promise.resolve(null),
-        electronApi?.listMirrorBackups ? electronApi.listMirrorBackups().catch(() => []) : Promise.resolve([]),
-      ]);
-      if (serverInfo) setNetInfo(serverInfo);
-      if (eCfg) setElectronCfg(eCfg);
-      if (Array.isArray(mirrors)) setMirrorList(mirrors);
-    } finally {
-      setLoading(false);
-    }
-  }, [isLocalContext, electronApi]);
+    const [serverInfo, eCfg, mirrors] = await Promise.all([
+      dataService.getNetworkInfo().catch(() => null),
+      electronApi?.getNetworkConfig ? electronApi.getNetworkConfig().catch(() => null) : Promise.resolve(null),
+      electronApi?.listMirrorBackups ? electronApi.listMirrorBackups().catch(() => []) : Promise.resolve([]),
+    ]);
+    if (serverInfo) setNetInfo(serverInfo);
+    if (eCfg) setElectronCfg(eCfg);
+    if (Array.isArray(mirrors)) setMirrorList(mirrors);
+  }, [isLocalContext, offlineEdition, electronApi]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  // Hide on remote cloud web deployments where LAN host settings don't apply
-  if (!isLocalContext) return null;
-  if (!loading && !netInfo?.offlineMode && !electronApi) return null;
-
   const isClientMode = electronCfg?.mode === 'client';
   const isOfflineOnly = Boolean(offlineEdition || electronCfg?.offlineEdition || netInfo?.offlineEdition);
+
+  // Only show the Offline LAN management card in the dedicated Offline LAN Edition
+  if (!isLocalContext || !isOfflineOnly) return null;
   const isLanEnabled = Boolean(electronCfg ? electronCfg.lanEnabled : netInfo?.lanEnabled);
   const isCloudDisabled = Boolean(cloudSyncDisabled || netInfo?.cloudSyncDisabled || electronCfg?.cloudSyncEnabled === false);
 

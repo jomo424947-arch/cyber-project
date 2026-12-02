@@ -7,15 +7,20 @@ const crypto = require('crypto');
 const os = require('os');
 const netMgr = require('./network-manager.cjs');
 
+const isOfflineEdition = netMgr.detectOfflineEdition(__dirname);
+
 // Optional isolated profile flag for testing Host + Client simultaneously on one PC:
 // e.g. `electron . --profile=client-test`
 const profileArg = process.argv.find((a) => a.startsWith('--profile='));
 const customProfile = profileArg ? profileArg.split('=')[1].replace(/[^a-zA-Z0-9_-]/g, '') : '';
 if (customProfile) {
   app.setPath('userData', path.join(app.getPath('appData'), `ccms-profile-${customProfile}`));
+} else if (isOfflineEdition) {
+  // Isolate Offline LAN Edition completely from Standard Edition (%APPDATA%/ccms-client)
+  // so network-config.json, logs, secrets, and single-instance lock never collide.
+  app.setName('ccms-offline-lan');
+  app.setPath('userData', path.join(app.getPath('appData'), 'ccms-offline-lan'));
 }
-
-const isOfflineEdition = netMgr.detectOfflineEdition(__dirname);
 
 // Single instance lock (skipped only when an explicit --profile QA flag is provided)
 if (!customProfile) {
@@ -214,37 +219,39 @@ let _lastAutoFollowProbeAt = 0;
 function startServer() {
   const netCfg = getNetworkConfig();
 
-  // Always start UDP listener so both Client auto-follow AND Host/Client setup screen can discover LAN hosts
-  netMgr.startClientDiscovery({
-    log: (msg) => logError(msg, ''),
-    onHostBeacon: async (hostRecord) => {
-      const cfg = getNetworkConfig();
-      if (cfg.mode !== 'client' || !cfg.hostMachineId) return;
-      if (netMgr.normalizeMachineId(hostRecord.machineId) !== netMgr.normalizeMachineId(cfg.hostMachineId)) {
-        return;
-      }
+  // Start UDP listener in Offline LAN Edition so Client auto-follow & Host/Client setup discover LAN hosts
+  if (isOfflineEdition) {
+    netMgr.startClientDiscovery({
+      log: (msg) => logError(msg, ''),
+      onHostBeacon: async (hostRecord) => {
+        const cfg = getNetworkConfig();
+        if (cfg.mode !== 'client' || !cfg.hostMachineId) return;
+        if (netMgr.normalizeMachineId(hostRecord.machineId) !== netMgr.normalizeMachineId(cfg.hostMachineId)) {
+          return;
+        }
 
-      // If router assigned a new IP to the same Host PC, automatically verify and switch!
-      if (hostRecord.url && hostRecord.url !== cfg.hostUrl && Date.now() - _lastAutoFollowProbeAt > 5000) {
-        _lastAutoFollowProbeAt = Date.now();
-        const probe = await netMgr.probeHostUrl(hostRecord.url, 2500);
-        if (probe.ok && netMgr.normalizeMachineId(probe.machineId) === netMgr.normalizeMachineId(cfg.hostMachineId)) {
-          logError(`🔄 Host IP changed automatically: ${cfg.hostUrl} -> ${hostRecord.url}`, '');
-          netMgr.saveNetworkConfig(app.getPath('userData'), isOfflineEdition, {
-            hostUrl: hostRecord.url,
-            hostName: hostRecord.hostname,
-          });
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('lan-host-reconnected', {
-              url: hostRecord.url,
-              hostname: hostRecord.hostname,
-              machineId: hostRecord.machineId,
+        // If router assigned a new IP to the same Host PC, automatically verify and switch!
+        if (hostRecord.url && hostRecord.url !== cfg.hostUrl && Date.now() - _lastAutoFollowProbeAt > 5000) {
+          _lastAutoFollowProbeAt = Date.now();
+          const probe = await netMgr.probeHostUrl(hostRecord.url, 2500);
+          if (probe.ok && netMgr.normalizeMachineId(probe.machineId) === netMgr.normalizeMachineId(cfg.hostMachineId)) {
+            logError(`🔄 Host IP changed automatically: ${cfg.hostUrl} -> ${hostRecord.url}`, '');
+            netMgr.saveNetworkConfig(app.getPath('userData'), isOfflineEdition, {
+              hostUrl: hostRecord.url,
+              hostName: hostRecord.hostname,
             });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('lan-host-reconnected', {
+                url: hostRecord.url,
+                hostname: hostRecord.hostname,
+                machineId: hostRecord.machineId,
+              });
+            }
           }
         }
-      }
-    },
-  });
+      },
+    });
+  }
 
   if (netCfg.mode === 'client') {
     logError(`ℹ Running in LAN Client Mode -> target host: ${netCfg.hostUrl || '(discovering...)'}. Embedded server disabled.`, '');
