@@ -6,7 +6,7 @@ import { UpdateNotification } from './components/UpdateNotification';
 import { LanRoleSetupModal } from './components/LanRoleSetupModal';
 import { isLocalNetworkHost } from './services/http';
 
-import AuthPage from './pages/AuthPage';
+const AuthPage = lazy(() => import('./pages/AuthPage'));
 
 const LandingPage = lazy(() => import('./pages/LandingPage'));
 const DownloadPage = lazy(() => import('./pages/DownloadPage'));
@@ -303,11 +303,19 @@ export default function App() {
   // Under V2, expired/sync_required/clock_tampered stay accessible in read-only mode
   // with the Subscribe modal rather than kicking the user out of their data.
   if ((isElectron || isLocalBrowser) && !isActivated && !isSuperAdminRoute) {
-    return <AuthPage forceView={activationStatus === 'suspended' || activationStatus === 'blocked' ? 'suspended' : 'activate'} />;
+    return (
+      <Suspense fallback={<FullPageLoader />}>
+        <AuthPage forceView={activationStatus === 'suspended' || activationStatus === 'blocked' ? 'suspended' : 'activate'} />
+      </Suspense>
+    );
   }
 
   if (licenseEnforcementV2 && isBlocked && !isSuperAdminRoute) {
-    return <AuthPage forceView="suspended" />;
+    return (
+      <Suspense fallback={<FullPageLoader />}>
+        <AuthPage forceView="suspended" />
+      </Suspense>
+    );
   }
 
   // isAuthenticated drives the route guards below. When the user logs in

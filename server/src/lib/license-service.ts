@@ -59,6 +59,26 @@ function unescapePem(raw: string): string {
   return raw.trim().replace(/\\n/g, '\n');
 }
 
+// In-memory crypto caches (auto-keyed by PEM / env value so key rotation & tests stay 100% reactive)
+let _cachedActiveKeyEnv = '';
+let _cachedActiveKeyVal: { kid: string; privateKey: crypto.KeyObject } | null = null;
+let _cachedPublicMapEnv = '';
+let _cachedPublicMapVal: Record<string, string> | null = null;
+const _publicKeyObjectCache = new Map<string, crypto.KeyObject>();
+const _verifiedTokenCache = new Map<string, VerifyTokenResult>();
+const MAX_VERIFIED_TOKEN_CACHE = 64;
+
+function getOrCreatePublicKeyObject(pem: string): crypto.KeyObject {
+  const cached = _publicKeyObjectCache.get(pem);
+  if (cached) return cached;
+  const keyObj = crypto.createPublicKey(unescapePem(pem));
+  if (_publicKeyObjectCache.size >= 32) {
+    _publicKeyObjectCache.clear();
+  }
+  _publicKeyObjectCache.set(pem, keyObj);
+  return keyObj;
+}
+
 /** Generates a fresh Ed25519 keypair in PEM format (for provisioning & tests). */
 export function generateEd25519KeyPair(kid = 'k1'): {
   kid: string;
@@ -75,13 +95,24 @@ export function generateEd25519KeyPair(kid = 'k1'): {
 
 /** Returns the active Ed25519 signing key from environment (Cloud backend ONLY). */
 export function getActiveSigningKey(): { kid: string; privateKey: crypto.KeyObject } | null {
-  const rawPrivate = process.env.LICENSE_SIGNING_PRIVATE_KEY?.trim();
-  if (!rawPrivate) return null;
+  const rawPrivate = process.env.LICENSE_SIGNING_PRIVATE_KEY?.trim() || '';
+  const kid = process.env.LICENSE_SIGNING_KEY_ID?.trim() || 'k1';
+  const envSig = `${kid}\0${rawPrivate}`;
+  if (envSig === _cachedActiveKeyEnv) {
+    return _cachedActiveKeyVal;
+  }
+
+  if (!rawPrivate) {
+    _cachedActiveKeyEnv = envSig;
+    _cachedActiveKeyVal = null;
+    return null;
+  }
 
   try {
-    const kid = process.env.LICENSE_SIGNING_KEY_ID?.trim() || 'k1';
     const privateKey = crypto.createPrivateKey(unescapePem(rawPrivate));
-    return { kid, privateKey };
+    _cachedActiveKeyEnv = envSig;
+    _cachedActiveKeyVal = { kid, privateKey };
+    return _cachedActiveKeyVal;
   } catch (err: any) {
     console.error('[license-service] Invalid LICENSE_SIGNING_PRIVATE_KEY:', err?.message || err);
     return null;
@@ -94,9 +125,17 @@ export function getActiveSigningKey(): { kid: string; privateKey: crypto.KeyObje
  * Automatically includes the derived public key of LICENSE_SIGNING_PRIVATE_KEY if set.
  */
 export function getPublicKeyMap(): Record<string, string> {
+  const rawJson = process.env.LICENSE_SIGNING_PUBLIC_KEYS?.trim() || '';
+  const rawPrivate = process.env.LICENSE_SIGNING_PRIVATE_KEY?.trim() || '';
+  const rawKid = process.env.LICENSE_SIGNING_KEY_ID?.trim() || 'k1';
+  const envSig = `${rawJson}\0${rawKid}\0${rawPrivate}`;
+
+  if (_cachedPublicMapVal && envSig === _cachedPublicMapEnv) {
+    return _cachedPublicMapVal;
+  }
+
   const result: Record<string, string> = {};
 
-  const rawJson = process.env.LICENSE_SIGNING_PUBLIC_KEYS?.trim();
   if (rawJson) {
     try {
       const parsed = JSON.parse(rawJson);
@@ -123,6 +162,8 @@ export function getPublicKeyMap(): Record<string, string> {
     }
   }
 
+  _cachedPublicMapEnv = envSig;
+  _cachedPublicMapVal = result;
   return result;
 }
 
@@ -335,6 +376,7 @@ function verifyCompactOfflineLicenseV2(
  * Verifies an Ed25519-signed license token against the multi-key public key ring.
  * Supports both ultra-compact binary offline keys (`CCMS2-...`) and standard 3-part JSON tokens.
  * Rejects tampered payloads, unknown `kid`, mismatched header/payload `kid`, or bad signatures.
+ * Caches verification results keyed by `(token, publicKeyPem)` so per-request middleware stays O(1).
  */
 export function verifySignedLicenseToken(
   token: string,
@@ -380,15 +422,25 @@ export function verifySignedLicenseToken(
     return { valid: false, reason: `unknown_kid:${header.kid}` };
   }
 
+  const cacheKey = `${token}\0${publicKeyPem}`;
+  const cachedResult = _verifiedTokenCache.get(cacheKey);
+  if (cachedResult) {
+    return cachedResult;
+  }
+
   try {
-    const publicKey = crypto.createPublicKey(unescapePem(publicKeyPem));
+    const publicKey = getOrCreatePublicKeyObject(publicKeyPem);
     const sigBuf = Buffer.from(sigB64, 'base64url');
     const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
     const ok = crypto.verify(null, signingInput, publicKey, sigBuf);
-    if (!ok) {
-      return { valid: false, reason: 'invalid_signature' };
+    const result: VerifyTokenResult = ok
+      ? { valid: true, payload, kid: header.kid }
+      : { valid: false, reason: 'invalid_signature' };
+    if (_verifiedTokenCache.size >= MAX_VERIFIED_TOKEN_CACHE) {
+      _verifiedTokenCache.clear();
     }
-    return { valid: true, payload, kid: header.kid };
+    _verifiedTokenCache.set(cacheKey, result);
+    return result;
   } catch {
     return { valid: false, reason: 'verification_error' };
   }

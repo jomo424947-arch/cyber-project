@@ -593,17 +593,40 @@ function executeSchemaSafe(db: SqlJsDatabase, schemaSql: string): void {
   }
 }
 
+// ─── Schema Version & Clean Shutdown Marker ──────────────────────────────────
+const CURRENT_SCHEMA_VERSION = 21;
+
+function getLockPath(dbPath: string): string {
+  return `${dbPath}.lock`;
+}
+
+function getUserVersion(db: SqlJsDatabase): number {
+  try {
+    const res = db.exec('PRAGMA user_version;');
+    return Number(res[0]?.values[0]?.[0] || 0);
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Verifies if an in-memory SqlJsDatabase instance is structurally sound and uncorrupted.
  * Catches 'database disk image is malformed' before attempting schema mutations.
+ * On large DBs (>2MB) after a clean shutdown, runs a fast structural probe instead of a
+ * full B-tree scan; always runs full PRAGMA quick_check(1) after an unclean shutdown.
  */
-function isDatabaseHealthy(db: SqlJsDatabase): boolean {
+function isDatabaseHealthy(db: SqlJsDatabase, fullCheck = true): boolean {
   try {
     db.exec('PRAGMA schema_version;');
     db.exec('SELECT COUNT(*) FROM sqlite_master;');
-    const checkRes = db.exec('PRAGMA quick_check(1);');
-    const result = checkRes[0]?.values[0]?.[0];
-    return result === 'ok';
+    if (fullCheck) {
+      const checkRes = db.exec('PRAGMA quick_check(1);');
+      const result = checkRes[0]?.values[0]?.[0];
+      return result === 'ok';
+    }
+    // Lightweight probe on clean-shutdown large DBs: verify core table readability
+    db.exec('SELECT COUNT(*) FROM tenant_config;');
+    return true;
   } catch {
     return false;
   }
@@ -693,7 +716,8 @@ function salvageMalformedDatabase(SQL: any, malformedBuf: Buffer): SqlJsDatabase
 
 // ─── Integrity & DST Self-Healing Migration ──────────────────────────────────
 
-function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): void {
+function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): boolean {
+  let healed = false;
   try {
     // 1. Repair ended sessions with NULL total_cost or duration_minutes (e.g. from DST crash or aborted transactions)
     const brokenSessions = db.exec(`
@@ -707,6 +731,7 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): void {
     `);
 
     if (brokenSessions.length > 0 && brokenSessions[0].values.length > 0) {
+      healed = true;
       console.log(`[database:heal] Detected ${brokenSessions[0].values.length} ended session(s) with null duration/cost. Healing...`);
       for (const row of brokenSessions[0].values) {
         const id = row[0] as string;
@@ -750,6 +775,7 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): void {
     `);
 
     if (runawaySessions.length > 0 && runawaySessions[0].values.length > 0) {
+      healed = true;
       console.log(`[database:heal] Detected ${runawaySessions[0].values.length} runaway fixed session(s). Capping...`);
       for (const row of runawaySessions[0].values) {
         const id = row[0] as string;
@@ -781,6 +807,7 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): void {
       )
     `);
     if (strandedRes.length > 0 && strandedRes[0].values.length > 0) {
+      healed = true;
       console.log(`[database:heal] Detected ${strandedRes[0].values.length} stranded in_use device(s). Releasing to available...`);
       db.run(`
         UPDATE devices
@@ -794,6 +821,7 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): void {
   } catch (healErr: any) {
     console.warn('[database:heal] Self-healing routine encountered error:', healErr?.message || healErr);
   }
+  return healed;
 }
 
 /**
@@ -903,17 +931,23 @@ export async function initDatabase(): Promise<SqlJsDatabase> {
   const SQL = await initSqlJs(wasmBinary ? ({ wasmBinary: new Uint8Array(wasmBinary).buffer } as any) : undefined);
   const dbPath = getDbPath();
   const backupPath = `${dbPath}.bak`;
+  const lockPath = getLockPath(dbPath);
+  const wasUncleanShutdown = fs.existsSync(lockPath);
   let loaded = false;
+  let existedOnDisk = false;
   let corruptedBufCandidate: Buffer | null = null;
 
   // 1. Try to load existing ccms.db and verify it is healthy
   if (fs.existsSync(dbPath)) {
+    existedOnDisk = true;
     try {
       const stats = fs.statSync(dbPath);
       if (stats.size > 0) {
         const buf = fs.readFileSync(dbPath);
         const candidateDb = new SQL.Database(buf);
-        if (isDatabaseHealthy(candidateDb)) {
+        // Full quick_check on small DBs (<2MB) or after unclean shutdown; fast structural probe on large clean DBs
+        const needsFullCheck = wasUncleanShutdown || stats.size < 2 * 1024 * 1024;
+        if (isDatabaseHealthy(candidateDb, needsFullCheck)) {
           _db = candidateDb;
           loaded = true;
           console.log(`[database] Successfully loaded and verified healthy ccms.db (${stats.size} bytes).`);
@@ -1020,6 +1054,16 @@ export async function initDatabase(): Promise<SqlJsDatabase> {
     _db = new SQL.Database();
   }
 
+  // Write clean-shutdown lock marker so unexpected power cuts trigger full quick_check on next boot
+  try {
+    fs.writeFileSync(lockPath, String(process.pid));
+  } catch { }
+
+  // Fast-boot path: if DB already matches CURRENT_SCHEMA_VERSION, skip DDL + 21 historical migrations + 16 full-table scans!
+  const existingVersion = loaded ? getUserVersion(_db) : 0;
+  let schemaModified = !existedOnDisk || !loaded || existingVersion < CURRENT_SCHEMA_VERSION;
+
+  if (schemaModified) {
   // Turn foreign keys OFF during schema setup and migrations
   try {
     _db.run('PRAGMA foreign_keys = OFF;');
@@ -1610,26 +1654,33 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
     console.error('[database] Migration 021 (licensing/activity_logs) failed:', m21Err.message);
   }
 
+  try {
+    _db.run(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+  } catch { }
+
   // Re-enable foreign keys after all schema updates and migrations have safely completed
   try {
     _db.run('PRAGMA foreign_keys = ON;');
   } catch (fkErr: any) {
     console.warn('[database] Failed to re-enable foreign keys:', fkErr?.message || fkErr);
   }
+  } // end if (schemaModified)
 
   // Register process exit listeners for safe shutdown
   registerLifecycleHandlers();
 
   // Run self-healing routine for DST clock jumps, broken sessions and runaway overtime
-  runIntegrityAndDstSelfHealing(_db);
+  const healed = runIntegrityAndDstSelfHealing(_db);
 
-  // Initial synchronous save after schema creation and migrations
-  saveDatabaseSync();
+  // Save to disk on startup ONLY if schema migrated, DB was newly created/recovered, or self-healing modified rows
+  if (schemaModified || healed) {
+    saveDatabaseSync();
+  }
 
   // Create rotating daily local backup (keeps last 7 days safely on disk)
   createDailyBackupIfNeeded();
 
-  console.log(`[database] SQLite initialized → ${dbPath}`);
+  console.log(`[database] SQLite initialized → ${dbPath}${schemaModified ? ' (migrated)' : ' (fast boot)'}`);
   return _db;
 }
 
@@ -1654,6 +1705,10 @@ function registerLifecycleHandlers(): void {
     try {
       if (_isDirty && _db && !_suppressSave) {
         saveDatabaseSync();
+      }
+      const lp = getLockPath(getDbPath());
+      if (fs.existsSync(lp)) {
+        fs.unlinkSync(lp);
       }
     } catch {
       // Ignore during exit
@@ -1736,7 +1791,7 @@ export function saveDatabase(immediate = false): void {
         saveDatabase();
       }
     }
-  }, 300);
+  }, 600);
 }
 
 /**

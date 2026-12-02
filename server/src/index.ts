@@ -36,8 +36,8 @@ import { errorHandler, notFoundHandler } from './middleware/error';
 import { supabase } from './lib/supabase';
 import { csrfProtection } from './middleware/csrf';
 import { cloudSupabase } from './lib/cloud-supabase';
-import { initDatabase, startAutoSave } from './lib/database';
-import { startSyncEngine, isCloudSyncDisabled } from './lib/sync-engine';
+import { initDatabase, startAutoSave, stopAutoSave, getDbPath } from './lib/database';
+import { startSyncEngine, stopSyncEngine, isCloudSyncDisabled } from './lib/sync-engine';
 import { licenseCheck } from './middleware/license';
 import { cleanupStaleUnverifiedSignups } from './lib/signup-otp';
 
@@ -239,7 +239,30 @@ async function startServer() {
   const server = app.listen(PORT, HOST, () => {
     console.log(`\n  ⬡ CCMS ${isOfflineMode ? 'Offline' : 'Cloud'} API running → http://${HOST}:${PORT}`);
     console.log(`  CORS origin → ${origin}\n`);
+    try {
+      (process as any).parentPort?.postMessage({ type: 'server-ready', port: PORT });
+    } catch { }
   });
+
+  // Clean shutdown hook when hosted inside Electron's isolated utilityProcess
+  if ((process as any).parentPort) {
+    (process as any).parentPort.on('message', (e: any) => {
+      if (e?.data === 'shutdown' || e?.data?.type === 'shutdown') {
+        try { stopSyncEngine(); } catch { }
+        try { stopAutoSave(); } catch { }
+        try {
+          const lockPath = `${getDbPath()}.lock`;
+          if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+        } catch { }
+        try {
+          server.close(() => process.exit(0));
+          setTimeout(() => process.exit(0), 600).unref();
+        } catch {
+          process.exit(0);
+        }
+      }
+    });
+  }
 
   server.on('error', (err: any) => {
     if (err.code === 'EADDRINUSE') {

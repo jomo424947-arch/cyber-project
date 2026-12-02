@@ -261,7 +261,7 @@ export interface DataService {
   getSessionSummary(id: string): Promise<SessionSummary>;
 
   // billing
-  listInvoices(filter?: 'paid' | 'unpaid'): Promise<Invoice[]>;
+  listInvoices(filter?: 'paid' | 'unpaid', opts?: { since?: string; limit?: number }): Promise<Invoice[]>;
   payInvoice(id: string): Promise<Invoice>;
 
   // reservations

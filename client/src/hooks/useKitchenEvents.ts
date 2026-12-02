@@ -30,22 +30,32 @@ interface UseKitchenEventsOptions {
   onRefresh: () => void;
   /** Fallback polling interval in ms when SSE is disconnected. Default 8000ms. */
   fallbackPollMs?: number;
+  /** Set false when caller already runs usePolling() to avoid duplicate timers. Default true. */
+  enableFallbackPolling?: boolean;
+  /** Set false when caller already handles visibilitychange refreshes. Default true. */
+  enableVisibilityRefresh?: boolean;
+  /** Trailing debounce (ms) to coalesce bursts of SSE events into a single refresh. Default 350ms. */
+  debounceMs?: number;
 }
 
 /**
  * Streams real-time kitchen & session events via fetch-based SSE (supports both
  * HttpOnly cookies on Web and Bearer tokens on Electron/Capacitor), with
- * automatic exponential backoff reconnect and REST polling fallback.
+ * automatic exponential backoff reconnect, event coalescing, and REST polling fallback.
  */
 export function useKitchenEvents({
   enabled = true,
   onEvent,
   onRefresh,
   fallbackPollMs = 8000,
+  enableFallbackPolling = true,
+  enableVisibilityRefresh = true,
+  debounceMs = 350,
 }: UseKitchenEventsOptions): { connectionState: ConnectionState } {
   const [connectionState, setConnectionState] = useState<ConnectionState>('polling');
   const onEventRef = useRef(onEvent);
   const onRefreshRef = useRef(onRefresh);
+  const debounceTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     onEventRef.current = onEvent;
@@ -62,6 +72,20 @@ export function useKitchenEvents({
     let controller: AbortController | null = null;
     let reconnectTimer: number | null = null;
     let backoffMs = 1500;
+    let hasConnectedOnce = false;
+
+    const scheduleRefresh = () => {
+      if (cancelled) return;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        if (!cancelled) {
+          onRefreshRef.current();
+        }
+      }, debounceMs);
+    };
 
     const connect = async () => {
       if (cancelled) return;
@@ -99,8 +123,11 @@ export function useKitchenEvents({
         if (cancelled) return;
         setConnectionState('live');
         backoffMs = 1500;
-        // Reconcile state cleanly upon (re)connecting
-        onRefreshRef.current();
+        // Reconcile state cleanly upon reconnects (skip redundant burst on very first mount since page already loaded)
+        if (hasConnectedOnce) {
+          scheduleRefresh();
+        }
+        hasConnectedOnce = true;
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -135,7 +162,7 @@ export function useKitchenEvents({
                 payload: parsed.payload ?? parsed,
               };
               onEventRef.current?.(evt);
-              onRefreshRef.current();
+              scheduleRefresh();
             } catch {
               // ignore malformed event payload
             }
@@ -159,7 +186,7 @@ export function useKitchenEvents({
     const handleOnline = () => {
       backoffMs = 1000;
       controller?.abort();
-      onRefreshRef.current();
+      scheduleRefresh();
     };
     const handleOffline = () => {
       if (!isLocalApiTarget(getApiBaseUrl())) {
@@ -176,30 +203,38 @@ export function useKitchenEvents({
       void connect();
     };
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        onRefreshRef.current();
+      if (enableVisibilityRefresh && document.visibilityState === 'visible') {
+        scheduleRefresh();
       }
     };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('ccms:server-url-changed', handleServerUrlChanged);
-    document.addEventListener('visibilitychange', handleVisibility);
+    if (enableVisibilityRefresh) {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
 
     return () => {
       cancelled = true;
       controller?.abort();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('ccms:server-url-changed', handleServerUrlChanged);
-      document.removeEventListener('visibilitychange', handleVisibility);
+      if (enableVisibilityRefresh) {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
     };
-  }, [enabled]);
+  }, [enabled, enableVisibilityRefresh, debounceMs]);
 
   // Fallback polling when SSE is not live, plus light 45s safety reconciliation when live
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !enableFallbackPolling) return;
     const ms = connectionState === 'live' ? 45000 : fallbackPollMs;
     const id = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -207,7 +242,7 @@ export function useKitchenEvents({
       }
     }, ms);
     return () => window.clearInterval(id);
-  }, [enabled, connectionState, fallbackPollMs]);
+  }, [enabled, enableFallbackPolling, connectionState, fallbackPollMs]);
 
   return { connectionState };
 }

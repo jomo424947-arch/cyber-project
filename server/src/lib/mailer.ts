@@ -1,4 +1,4 @@
-import nodemailer, { type Transporter } from 'nodemailer';
+import type { Transporter } from 'nodemailer';
 
 export interface OtpEmailPayload {
   to: string;
@@ -40,6 +40,9 @@ function getTransporter(): Transporter {
     return _transporter;
   }
 
+  // Lazy-load nodemailer only when SMTP is actually used (saves Desktop cold-start I/O inside app.asar)
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const nodemailer = require('nodemailer') as typeof import('nodemailer');
   _transporter = nodemailer.createTransport({
     host,
     port,

@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { badRequest, forbidden, notFound } from '../lib/errors';
+import { naturalCompare } from '../lib/natural-sort';
 import type { DbDevice } from '../lib/types';
 
 /** GET /api/devices — list all devices with current status. */
@@ -36,10 +37,12 @@ export async function listDevices(req: Request, res: Response) {
       });
     }
 
-    const result = devices.map((d: any) => ({
-      ...d,
-      has_session_history: historyMap.has(d.id),
-    }));
+    const result = devices
+      .map((d: any) => ({
+        ...d,
+        has_session_history: historyMap.has(d.id),
+      }))
+      .sort((a: any, b: any) => naturalCompare(a.name, b.name));
     res.json({ data: result });
     return;
   }
