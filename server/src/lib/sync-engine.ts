@@ -25,6 +25,14 @@ let _isLightPulling = false;
 let _lastFullSyncAt = 0;
 
 /**
+ * Returns true when cloud sync is explicitly disabled (dedicated Offline Edition
+ * or user-enabled Local-Only LAN mode). Guarantees zero outbound cloud requests.
+ */
+export function isCloudSyncDisabled(): boolean {
+  return process.env.CLOUD_SYNC_DISABLED === 'true' || process.env.OFFLINE_EDITION === 'true';
+}
+
+/**
  * Fetches all rows from a Supabase query using .range() pagination so tables
  * with >1,000 rows are never silently truncated. Falls back cleanly for simple mocks.
  */
@@ -1618,6 +1626,7 @@ function scheduleLightKitchenPull(reason: string): void {
  * Automatically reconnects with exponential backoff when offline and uses zero DB queries while idle.
  */
 export function ensureCloudSseBridge(): void {
+  if (isCloudSyncDisabled()) return;
   const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
   if (cloudSupabase || isTestEnv) return;
   const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
@@ -1748,6 +1757,7 @@ function stopCloudSseBridge(): void {
 
 /** Processes outstanding items in the SQLite sync queue. */
 export async function runSync(): Promise<void> {
+  if (isCloudSyncDisabled()) return;
   if (_isSyncing) return;
 
   // Packaged Desktop mode: sync securely through Railway Cloud API if cloudSupabase is unavailable
@@ -2064,6 +2074,7 @@ function cleanForCloud(tableName: string, record: Record<string, any>): Record<s
  * Debounces rapid calls — waits 2 seconds after the last call before syncing.
  */
 export function triggerImmediateSync(): void {
+  if (isCloudSyncDisabled()) return;
   if (_immediateSyncTimer) {
     clearTimeout(_immediateSyncTimer);
   }
@@ -2076,6 +2087,10 @@ export function triggerImmediateSync(): void {
 
 /** Start the background sync worker. */
 export function startSyncEngine(intervalMs = 60000): void {
+  if (isCloudSyncDisabled()) {
+    console.log('[sync] Cloud sync disabled (Local-Only / Offline LAN mode). Zero external cloud traffic.');
+    return;
+  }
   if (_syncInterval) return;
 
   // Run immediately on start, then periodically

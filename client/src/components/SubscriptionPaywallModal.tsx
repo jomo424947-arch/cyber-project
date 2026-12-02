@@ -4,6 +4,7 @@ import { Button } from './ui/Button';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useToast } from '../context/ToastContext';
+import { apiErrorMessage, isLocalNetworkHost } from '../services/http';
 
 interface SubscriptionPaywallModalProps {
   open: boolean;
@@ -18,11 +19,40 @@ export function SubscriptionPaywallModal({
 }: SubscriptionPaywallModalProps) {
   const { language } = useLanguage();
   const { toast } = useToast();
-  const { user, tenant, licenseInfo, publicConfig, refreshLicenseNow } = useAuth();
+  const { user, isAdmin, tenant, licenseInfo, publicConfig, refreshLicenseNow, upgradeOffline, offlineEdition, cloudSyncDisabled, machineId } = useAuth();
   const isAr = language === 'ar';
 
   const [selectedPlanId, setSelectedPlanId] = useState<string>('monthly');
   const [refreshing, setRefreshing] = useState(false);
+  const [offlineKeyInput, setOfflineKeyInput] = useState('');
+  const [upgradingOffline, setUpgradingOffline] = useState(false);
+
+  const isLocalInstall =
+    offlineEdition ||
+    cloudSyncDisabled ||
+    (typeof window !== 'undefined' && (!!(window as any).electronAPI || isLocalNetworkHost(window.location.hostname)));
+
+  const handleApplyOfflineKey = async () => {
+    const trimmed = offlineKeyInput.trim();
+    if (!trimmed) {
+      toast(isAr ? 'يرجى لصق كود الترخيص الأوفلاين أولاً' : 'Please paste your signed offline license key first', 'error');
+      return;
+    }
+    setUpgradingOffline(true);
+    try {
+      const res = await upgradeOffline(trimmed);
+      setOfflineKeyInput('');
+      toast(
+        res?.message || (isAr ? 'تم تفعيل وترقية الترخيص الأوفلاين بنجاح!' : 'Offline license upgraded successfully!'),
+        'success'
+      );
+      onClose();
+    } catch (err) {
+      toast(apiErrorMessage(err, isAr ? 'فشل تفعيل كود الترخيص الأوفلاين' : 'Failed to verify offline license key'), 'error');
+    } finally {
+      setUpgradingOffline(false);
+    }
+  };
 
   const commercial = publicConfig?.commercial;
   const plans = commercial?.plans ?? [];
@@ -113,11 +143,13 @@ export function SubscriptionPaywallModal({
       width={680}
       footer={
         <div className="flex flex-wrap items-center justify-between gap-3 w-full">
-          <Button variant="primary" onClick={handleCheckActivation} disabled={refreshing}>
-            {refreshing
-              ? (isAr ? 'جاري التحقق والمزامنة...' : 'Checking & Syncing...')
-              : (isAr ? 'تحديث حالة الترخيص / مزامنة الآن' : 'Check Activation & Sync Now')}
-          </Button>
+          {!offlineEdition && (
+            <Button variant="primary" onClick={handleCheckActivation} disabled={refreshing}>
+              {refreshing
+                ? (isAr ? 'جاري التحقق والمزامنة...' : 'Checking & Syncing...')
+                : (isAr ? 'تحديث حالة الترخيص / مزامنة الآن' : 'Check Activation & Sync Now')}
+            </Button>
+          )}
           {canDismiss && (
             <Button variant="ghost" onClick={onClose}>
               {isAr ? 'متابعة بوضع القراءة فقط' : 'Continue in Read-Only Mode'}
@@ -139,6 +171,50 @@ export function SubscriptionPaywallModal({
         >
           {statusNotice}
         </div>
+
+        {/* Offline Signed License Key Upgrade Box (for Offline LAN / Local Desktop installs) */}
+        {isLocalInstall && isAdmin && (
+          <div className="p-4 rounded-xl border border-emerald-500/35 bg-emerald-500/10 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="text-sm font-bold text-emerald-300">
+                {isAr ? 'تحديث / ترقية كود الترخيص الأوفلاين (بدون إنترنت)' : 'Upgrade / Renew Offline License Key'}
+              </div>
+              {machineId && (
+                <button
+                  type="button"
+                  onClick={() => handleCopy(machineId)}
+                  className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-900/80 border border-emerald-500/30 text-sky-300 hover:bg-slate-800"
+                  dir="ltr"
+                  title={isAr ? 'اضغط لنسخ بصمة الجهاز' : 'Click to copy Machine ID'}
+                >
+                  {machineId} ({isAr ? 'نسخ' : 'Copy'})
+                </button>
+              )}
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed m-0">
+              {isAr
+                ? 'الصق كود الترخيص الجديد (مثلاً كود Lifetime الدائم) وسيتم التفعيل فوراً مع الاحتفاظ بجميع بياناتك وفواتيرك.'
+                : 'Paste your new signed key (e.g. Lifetime key) to activate immediately without losing any data.'}
+            </p>
+            <textarea
+              dir="ltr"
+              rows={2}
+              value={offlineKeyInput}
+              onChange={(e) => setOfflineKeyInput(e.target.value)}
+              placeholder="CCMS2-..."
+              className="w-full rounded-lg bg-slate-950/90 border border-slate-700 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-400"
+            />
+            <Button
+              variant="primary"
+              onClick={handleApplyOfflineKey}
+              disabled={upgradingOffline || !offlineKeyInput.trim()}
+            >
+              {upgradingOffline
+                ? (isAr ? 'جاري التحقق والتفعيل...' : 'Verifying & Activating...')
+                : (isAr ? 'تفعيل كود الترخيص الآن (حفظ كافة البيانات)' : 'Apply Offline License Key')}
+            </Button>
+          </div>
+        )}
 
         {/* Dynamic Plans Grid */}
         {plans.length > 0 && (

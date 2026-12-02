@@ -73,8 +73,52 @@ export interface DataService {
       plan?: string;
       expires_at?: string | null;
     } | null;
+    offlineEdition?: boolean;
+    cloudSyncDisabled?: boolean;
+    machineId?: string;
+    code?: string | null;
+    readOnly?: boolean;
+    licenseEnforcementV2?: boolean;
+  }>;
+  getMachineIdInfo(): Promise<{
+    machineId: string;
+    offlineMode: boolean;
+    offlineEdition: boolean;
+    cloudSyncDisabled: boolean;
   }>;
   activateTenant(email: string, password: string): Promise<{ success: boolean; tenant: { id: string; name: string; status: string } }>;
+  activateOfflineLicense(payload: {
+    licenseKey: string;
+    adminEmail: string;
+    adminPassword: string;
+    adminName?: string;
+    cafeName?: string;
+  }): Promise<{ success: boolean; message?: string; tenant: { id: string; name: string; status: string; plan?: string } }>;
+  upgradeOfflineLicense(licenseKey: string): Promise<{
+    success: boolean;
+    message?: string;
+    tenant: { id: string; name: string; status: string; plan?: string; expires_at?: string | null };
+  }>;
+  getNetworkInfo(): Promise<{
+    hostname: string;
+    machineId: string;
+    port: number;
+    hostBind: string;
+    lanEnabled: boolean;
+    offlineMode: boolean;
+    offlineEdition: boolean;
+    cloudSyncDisabled: boolean;
+    ips: string[];
+    primaryUrl: string;
+    urls: string[];
+    hostnameUrl: string;
+    connectedRealtimeClients: number;
+    backups: Array<{ filename: string; sizeBytes: number; modifiedAt: string }>;
+    backupsDir: string | null;
+    dbPath: string | null;
+  }>;
+  downloadDatabaseBackup(): Promise<Blob>;
+  restoreDatabaseBackup(fileBase64: string): Promise<{ success: boolean; message: string }>;
   registerTenant(payload: {
     tenantName: string;
     ownerFullName: string;

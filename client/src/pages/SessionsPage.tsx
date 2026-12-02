@@ -8,6 +8,7 @@ import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { useAsync } from '../hooks/useAsync';
 import { usePolling } from '../hooks/usePolling';
+import { useKitchenEvents } from '../hooks/useKitchenEvents';
 import { LiveSessionTimer } from '../components/LiveSessionTimer';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
@@ -45,8 +46,9 @@ export default function SessionsPage() {
     []
   );
 
-  // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
+  // Auto-poll every 15 seconds + instant SSE refresh across all LAN devices
   usePolling(refetch, 15000);
+  useKitchenEvents({ onRefresh: refetch });
 
   const sessions = data ?? [];
 

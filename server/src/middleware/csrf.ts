@@ -46,8 +46,10 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction) 
     '/api/auth/forgot-password',
     '/api/auth/reset-password',
     '/api/auth/activate',
+    '/api/auth/offline-activate',
     '/api/auth/cloud-activate',
     '/health',
+    '/api/network/ping',
   ];
 
   const isSuperAdminExempt =

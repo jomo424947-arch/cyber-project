@@ -20,6 +20,7 @@ import { DEVICE_TYPE_META } from '../utils/constants';
 import { formatCurrency } from '../utils/format';
 import { DeviceFormModal } from '../components/DeviceFormModal';
 import { SoftwareUpdateSection } from '../components/SoftwareUpdateSection';
+import { LanNetworkSection } from '../components/LanNetworkSection';
 import { loadKitchenSettings, saveKitchenSettings, playOrderReadyChime, unlockAudio } from '../utils/notify';
 import type { Device, DeviceType } from '../types';
 
@@ -55,6 +56,7 @@ export default function SettingsPage() {
       }
     >
       <SoftwareUpdateSection />
+      <LanNetworkSection />
       <ThemeSettingsSection />
       <SystemBrandingSection />
       <PaymentSettingsSection />

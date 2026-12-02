@@ -1,5 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { getApiBaseUrl, getStoredAuthToken } from '../services/http';
+import { getApiBaseUrl, getStoredAuthToken, isLocalNetworkHost } from '../services/http';
+
+function isLocalApiTarget(baseUrl: string): boolean {
+  if (!baseUrl) {
+    return typeof window !== 'undefined' && isLocalNetworkHost(window.location.hostname);
+  }
+  try {
+    const parsed = new URL(baseUrl);
+    return isLocalNetworkHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 export type ConnectionState = 'live' | 'polling' | 'offline';
 
@@ -53,14 +65,19 @@ export function useKitchenEvents({
 
     const connect = async () => {
       if (cancelled) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const apiBase = getApiBaseUrl();
+      const localLanTarget = isLocalApiTarget(apiBase);
+
+      // On local LAN routers without WAN internet, browsers may report navigator.onLine === false
+      // even though the local café server is 100% reachable — only short-circuit for remote cloud hosts.
+      if (!localLanTarget && typeof navigator !== 'undefined' && navigator.onLine === false) {
         setConnectionState('offline');
         reconnectTimer = window.setTimeout(connect, 4000);
         return;
       }
 
       controller = new AbortController();
-      const url = `${getApiBaseUrl()}/api/kitchen-orders/events`;
+      const url = `${apiBase}/api/kitchen-orders/events`;
       const headers: Record<string, string> = { Accept: 'text/event-stream' };
       const token = getStoredAuthToken();
       if (token) {
@@ -126,7 +143,8 @@ export function useKitchenEvents({
         }
       } catch {
         if (cancelled) return;
-        setConnectionState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'polling');
+        const localLanTarget = isLocalApiTarget(getApiBaseUrl());
+        setConnectionState(!localLanTarget && typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'polling');
       }
 
       if (!cancelled) {
@@ -144,7 +162,18 @@ export function useKitchenEvents({
       onRefreshRef.current();
     };
     const handleOffline = () => {
-      setConnectionState('offline');
+      if (!isLocalApiTarget(getApiBaseUrl())) {
+        setConnectionState('offline');
+      }
+    };
+    const handleServerUrlChanged = () => {
+      backoffMs = 500;
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      controller?.abort();
+      void connect();
     };
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -154,6 +183,7 @@ export function useKitchenEvents({
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('ccms:server-url-changed', handleServerUrlChanged);
     document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
@@ -162,6 +192,7 @@ export function useKitchenEvents({
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('ccms:server-url-changed', handleServerUrlChanged);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [enabled]);

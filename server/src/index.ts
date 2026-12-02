@@ -31,12 +31,13 @@ import cafeTableRoutes from './routes/cafe-tables.routes';
 import shiftRoutes from './routes/shifts.routes';
 import monthlyClosingsRoutes from './routes/monthly-closings.routes';
 import superAdminRoutes from './routes/super-admin.routes';
+import networkRoutes from './routes/network.routes';
 import { errorHandler, notFoundHandler } from './middleware/error';
 import { supabase } from './lib/supabase';
 import { csrfProtection } from './middleware/csrf';
 import { cloudSupabase } from './lib/cloud-supabase';
 import { initDatabase, startAutoSave } from './lib/database';
-import { startSyncEngine } from './lib/sync-engine';
+import { startSyncEngine, isCloudSyncDisabled } from './lib/sync-engine';
 import { licenseCheck } from './middleware/license';
 import { cleanupStaleUnverifiedSignups } from './lib/signup-otp';
 
@@ -147,10 +148,12 @@ app.use(cors({
       callback(null, true);
       return;
     }
-    // In offline desktop/LAN mode, also permit local private network origins
+    // In offline desktop/LAN mode, also permit all RFC1918 private network origins & local hostnames
     if (
       isOfflineMode &&
-      /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/i.test(requestOrigin)
+      /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|[a-z0-9-]+(\.local)?)(:\d+)?$/i.test(
+        requestOrigin
+      )
     ) {
       callback(null, true);
       return;
@@ -189,6 +192,7 @@ app.use('/api/cafe-tables', cafeTableRoutes);
 app.use('/api/shifts', shiftRoutes);
 app.use('/api/financial-closings', monthlyClosingsRoutes);
 app.use('/api/super-admin', superAdminRoutes);
+app.use('/api/network', networkRoutes);
 
 // Serve Static Frontend if compiled client/dist exists
 const possibleDistPaths = [
@@ -219,8 +223,12 @@ async function startServer() {
   // Only initialize local SQLite + background sync engine in Offline / Desktop mode
   if (isOfflineMode) {
     await initDatabase();
-    startAutoSave(5000); // Save to disk every 5 seconds
-    startSyncEngine(60000); // Run background Sync Engine every 60 seconds (1 minute)
+    startAutoSave(5000); // Save to disk every 5 seconds + daily rotating backups
+    if (!isCloudSyncDisabled()) {
+      startSyncEngine(60000); // Run background Sync Engine every 60 seconds (1 minute)
+    } else {
+      console.log('  ⬡ Local-Only / Offline LAN Edition: Cloud sync disabled (zero external traffic).');
+    }
   } else if (cloudSupabase) {
     // Periodically clean up unverified pending signups older than 24 hours
     setInterval(() => {

@@ -117,7 +117,12 @@ export const realService: DataService = {
   },
 
   async getActivationStatus() {
-    const { data } = await http.get<{ status: string; tenant: { tenant_id: string; name: string; owner_email: string } | null }>('/api/auth/status');
+    const { data } = await http.get('/api/auth/status');
+    return data;
+  },
+
+  async getMachineIdInfo() {
+    const { data } = await http.get('/api/auth/machine-id');
     return data;
   },
 
@@ -130,6 +135,42 @@ export const realService: DataService = {
 
   async activateTenant(email, password) {
     const { data } = await http.post<{ success: boolean; tenant: { id: string; name: string; status: string } }>('/api/auth/activate', { email, password });
+    return data;
+  },
+
+  async activateOfflineLicense(payload) {
+    const { data } = await http.post<{ success: boolean; message?: string; tenant: { id: string; name: string; status: string; plan?: string } }>('/api/auth/offline-activate', payload);
+    return data;
+  },
+
+  async upgradeOfflineLicense(licenseKey: string) {
+    const { data } = await http.post<{
+      success: boolean;
+      message?: string;
+      tenant: { id: string; name: string; status: string; plan?: string; expires_at?: string | null };
+    }>('/api/auth/offline-upgrade', { licenseKey });
+    return data;
+  },
+
+  async getNetworkInfo() {
+    const { data } = await http.get<{ data: any }>('/api/network/info');
+    return data.data;
+  },
+
+  async downloadDatabaseBackup() {
+    const { data } = await http.get('/api/network/backup', {
+      responseType: 'blob',
+      timeout: 60000,
+    });
+    return data as Blob;
+  },
+
+  async restoreDatabaseBackup(fileBase64: string) {
+    const { data } = await http.post<{ success: boolean; message: string }>(
+      '/api/network/restore',
+      { fileBase64 },
+      { timeout: 60000 }
+    );
     return data;
   },
 

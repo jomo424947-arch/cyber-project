@@ -27,24 +27,74 @@ function isElectronDesktop(): boolean {
   return typeof window !== 'undefined' && (!!(window as any).electronAPI || window.location.protocol === 'file:');
 }
 
+/**
+ * Returns true if the given hostname (or current window hostname) is a local/private LAN host
+ * (localhost, 127.0.0.1, RFC1918 private IPs, `.local`, or single-label Windows PC hostnames).
+ */
+export function isLocalNetworkHost(hostnameInput?: string): boolean {
+  const host = (hostnameInput ?? (typeof window !== 'undefined' ? window.location.hostname : '')).trim().toLowerCase();
+  if (!host) return false;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  if (/^192\.168\.\d+\.\d+$/.test(host)) return true;
+  if (/^10\.\d+\.\d+\.\d+$/.test(host)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(host)) return true;
+  if (host.endsWith('.local')) return true;
+  // Single-label local Windows hostname (e.g. CASHIER-PC) without any dot
+  if (/^[a-z0-9-]+$/.test(host)) return true;
+  return false;
+}
+
+/** True when running inside the dedicated Air-Gapped Offline LAN Edition build. */
+export function isOfflineEditionApp(): boolean {
+  if (typeof window !== 'undefined') {
+    try {
+      const electronApi = (window as any).electronAPI;
+      if (electronApi && typeof electronApi.isOfflineEditionSync === 'function') {
+        if (electronApi.isOfflineEditionSync()) return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return import.meta.env.VITE_OFFLINE_EDITION === 'true';
+}
+
 function resolveBaseUrl(): string {
   const envUrl = import.meta.env.VITE_API_URL;
   if (typeof window !== 'undefined') {
     const { hostname, port, protocol } = window.location;
 
-    // 1. Desktop Electron application (always uses local embedded Express server)
+    // 1. Desktop Electron application (Host -> http://localhost:5000, Client -> http://<HOST_IP>:5000)
     if (isElectronDesktop()) {
+      try {
+        const electronApi = (window as any).electronAPI;
+        if (electronApi && typeof electronApi.getServerUrlSync === 'function') {
+          const dynamicUrl = electronApi.getServerUrlSync();
+          if (dynamicUrl && typeof dynamicUrl === 'string' && dynamicUrl.trim()) {
+            return dynamicUrl.trim().replace(/\/+$/, '');
+          }
+        }
+      } catch {
+        // fallback below
+      }
       return 'http://localhost:5000';
     }
 
-    // 2. If explicit backend URL is provided via Vite env (e.g. Railway URL)
+    // 2. If running in browser or mobile on a LAN / local host served directly on port 5000
+    if (hostname && isLocalNetworkHost(hostname) && hostname !== 'localhost' && hostname !== '127.0.0.1') {
+      if (port === '5000' || !port || port === '80' || port === '443') {
+        return '';
+      }
+      return `${protocol}//${hostname}:5000`;
+    }
+
+    // 3. If explicit backend URL is provided via Vite env (e.g. Railway URL)
     if (envUrl && envUrl.trim() && !envUrl.includes('localhost')) {
       return envUrl.trim().replace(/\/+$/, '');
     }
 
-    // 3. If running in browser or mobile on a remote host / LAN IP without explicit env
+    // 4. If running in browser or mobile on a remote host without explicit env
     if (hostname && hostname !== 'localhost' && hostname !== '127.0.0.1') {
-      // If served directly or via Vercel proxy rewrite, relative '' works seamlessly
       if (port === '5000' || !port || port === '80' || port === '443') {
         return '';
       }
@@ -54,18 +104,45 @@ function resolveBaseUrl(): string {
   return envUrl || 'http://localhost:5000';
 }
 
-const baseURL = resolveBaseUrl();
+let currentBaseURL = resolveBaseUrl();
 
 export function getApiBaseUrl(): string {
-  return baseURL;
+  return currentBaseURL;
 }
 
 export const http: AxiosInstance = axios.create({
-  baseURL,
+  baseURL: currentBaseURL,
   headers: { 'Content-Type': 'application/json' },
   withCredentials: true, // Send cookies on every request
   timeout: 15000, // Balanced timeout for standard API requests
 });
+
+/** Dynamically switches the active API base URL (used when LAN Client auto-follows a Host IP change). */
+export function setApiBaseUrl(nextUrl: string): void {
+  const cleaned = String(nextUrl || '').trim().replace(/\/+$/, '');
+  if (cleaned === currentBaseURL) return;
+  currentBaseURL = cleaned;
+  http.defaults.baseURL = cleaned;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('ccms:server-url-changed', { detail: { url: cleaned } }));
+  }
+}
+
+// Auto-follow Host PC IP changes announced by Electron UDP LAN Discovery
+if (typeof window !== 'undefined') {
+  try {
+    const electronApi = (window as any).electronAPI;
+    if (electronApi && typeof electronApi.onLanHostReconnected === 'function') {
+      electronApi.onLanHostReconnected((info: { url?: string }) => {
+        if (info?.url) {
+          setApiBaseUrl(info.url);
+        }
+      });
+    }
+  } catch {
+    // ignore
+  }
+}
 
 // ─── CSRF & Auth Token Storage ─────────────────────────────────────────────
 

@@ -34,7 +34,7 @@ interface ShowcaseSlide {
 
 // ─── Main Component ──────────────────────────────────────────────────────────
 export default function AuthPage({ forceView }: AuthPageProps = {}) {
-  const { setUser, activate, publicConfig, refreshLicenseNow, openSubscribeModal } = useAuth();
+  const { setUser, activate, activateOffline, offlineEdition, machineId: ctxMachineId, publicConfig, refreshLicenseNow, openSubscribeModal } = useAuth();
   const { systemName, systemLogoUrl } = useSystemSettings();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -158,6 +158,41 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
   });
   const [showPassword, setShowPassword] = useState(false);
   const [waMenuOpen, setWaMenuOpen] = useState(false);
+  const [activationMode, setActivationMode] = useState<'cloud' | 'offline'>(() => (offlineEdition ? 'offline' : 'cloud'));
+  const [offlineLicenseKey, setOfflineLicenseKey] = useState('');
+  const [resolvedMachineId, setResolvedMachineId] = useState<string>(ctxMachineId || '');
+  const [copiedMid, setCopiedMid] = useState(false);
+
+  useEffect(() => {
+    if (offlineEdition) setActivationMode('offline');
+  }, [offlineEdition]);
+
+  useEffect(() => {
+    if (ctxMachineId) {
+      setResolvedMachineId(ctxMachineId);
+      return;
+    }
+    if (view !== 'activate') return;
+    let cancelled = false;
+    dataService
+      .getMachineIdInfo()
+      .then((info) => {
+        if (!cancelled && info?.machineId) {
+          setResolvedMachineId(info.machineId);
+        }
+      })
+      .catch(() => {
+        const electronApi = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+        if (electronApi?.getMachineId) {
+          electronApi.getMachineId().then((id: string) => {
+            if (!cancelled && id) setResolvedMachineId(id);
+          }).catch(() => {});
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [view, ctxMachineId]);
 
   // UI state
   const [loading, setLoading] = useState(false);
@@ -518,6 +553,42 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
   const handleActivate = async (e: React.FormEvent) => {
     e.preventDefault();
     resetForm();
+
+    if (activationMode === 'offline' || offlineEdition) {
+      if (!offlineLicenseKey.trim()) {
+        setError(isAr ? 'يرجى لصق كود الترخيص الأوفلاين الموقّع.' : 'Please paste your signed offline license key.');
+        return;
+      }
+      if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+        setError(isAr ? 'يرجى إدخال بريد إلكتروني صحيح لحساب المدير.' : 'Please enter a valid Admin email.');
+        return;
+      }
+      if (!password || password.length < 6) {
+        setError(isAr ? 'كلمة مرور المدير يجب أن تكون 6 أحرف على الأقل.' : 'Admin password must be at least 6 characters.');
+        return;
+      }
+
+      setLoading(true);
+      try {
+        await activateOffline({
+          licenseKey: offlineLicenseKey.trim(),
+          adminEmail: email.trim(),
+          adminPassword: password,
+          adminName: fullName.trim() || undefined,
+          cafeName: cafeName.trim() || undefined,
+        });
+        setSuccess(isAr ? 'تم تفعيل النسخة الأوفلاين بنجاح مدى الحياة! جاري الدخول...' : 'Offline license activated! Redirecting...');
+        setTimeout(() => {
+          navigate('/dashboard', { replace: true });
+        }, 1200);
+      } catch (err) {
+        setError(apiErrorMessage(err, isAr ? 'فشل التحقق من كود الترخيص الأوفلاين.' : 'Offline license verification failed.'));
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
     if (!email.trim() || !password) {
       setError(isAr ? 'البريد الإلكتروني للمالك وكلمة المرور مطلوبان.' : 'Owner email and cloud password are required.');
       return;
@@ -1100,72 +1171,257 @@ export default function AuthPage({ forceView }: AuthPageProps = {}) {
             </div>
           )}
 
-          {/* ── License Activation ── */}
+          {/* ── License Activation (Cloud or 100% Air-Gapped Offline Ed25519) ── */}
           {view === 'activate' && (
             <div className="auth-view-fade">
-              <button type="button" className="auth-back-link" onClick={() => switchView('login')}>
-                <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>
-                  {isAr ? 'arrow_forward' : 'arrow_back'}
-                </span>
-                <span>{isAr ? 'العودة لتسجيل الدخول' : 'Back to sign in'}</span>
-              </button>
+              {!forceView && (
+                <button type="button" className="auth-back-link" onClick={() => switchView('login')}>
+                  <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>
+                    {isAr ? 'arrow_forward' : 'arrow_back'}
+                  </span>
+                  <span>{isAr ? 'العودة لتسجيل الدخول' : 'Back to sign in'}</span>
+                </button>
+              )}
 
               <div className="auth-head-block">
                 <h1 className="auth-main-title">
-                  {isAr ? 'تفعيل ترخيص السايبر (CCMS)' : 'Activate CCMS License'}
+                  {activationMode === 'offline' || offlineEdition
+                    ? (isAr ? 'تفعيل النسخة الأوفلاين (بدون إنترنت)' : 'Offline License Activation')
+                    : (isAr ? 'تفعيل ترخيص السايبر (CCMS)' : 'Activate CCMS License')}
                 </h1>
                 <p className="auth-main-subtitle">
-                  {isAr
-                    ? 'أدخل البريد الإلكتروني للمالك وكلمة المرور السحابية لربط وتفعيل هذا الجهاز.'
-                    : 'Enter your cloud owner credentials to link and activate this device.'}
+                  {activationMode === 'offline' || offlineEdition
+                    ? (isAr
+                        ? 'أرسل بصمة الجهاز (Machine ID) للدعم للحصول على كود التفعيل الموقّع مدى الحياة، ثم الصقه بالأسفل.'
+                        : 'Send your Hardware Machine ID to support to receive your signed Lifetime license key, then paste it below.')
+                    : (isAr
+                        ? 'أدخل البريد الإلكتروني للمالك وكلمة المرور السحابية لربط وتفعيل هذا الجهاز.'
+                        : 'Enter your cloud owner credentials to link and activate this device.')}
                 </p>
               </div>
 
-              <form onSubmit={handleActivate} className="auth-form-grid" noValidate>
-                <Field label={isAr ? 'البريد الإلكتروني للمالك' : 'Owner Email'} required>
-                  <input
-                    id="auth-activate-email"
-                    type="email"
-                    dir="ltr"
-                    className="auth-input"
-                    placeholder="owner@cafe.com"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    autoComplete="email"
-                    autoFocus
-                  />
-                </Field>
+              {!offlineEdition && (
+                <div style={{ display: 'flex', gap: '8px', marginBottom: '16px' }}>
+                  <button
+                    type="button"
+                    onClick={() => { resetForm(); setActivationMode('cloud'); }}
+                    style={{
+                      flex: 1,
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: activationMode === 'cloud' ? '1.5px solid #00C2FF' : '1px solid rgba(255,255,255,0.12)',
+                      background: activationMode === 'cloud' ? 'rgba(0,194,255,0.12)' : 'rgba(255,255,255,0.03)',
+                      color: '#fff',
+                    }}
+                  >
+                    {isAr ? 'تفعيل بحساب سحابي' : 'Cloud Account'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { resetForm(); setActivationMode('offline'); }}
+                    style={{
+                      flex: 1,
+                      padding: '10px 12px',
+                      borderRadius: '10px',
+                      fontSize: '12.5px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: activationMode === 'offline' ? '1.5px solid #22c55e' : '1px solid rgba(255,255,255,0.12)',
+                      background: activationMode === 'offline' ? 'rgba(34,197,94,0.12)' : 'rgba(255,255,255,0.03)',
+                      color: '#fff',
+                    }}
+                  >
+                    {isAr ? 'تفعيل أوفلاين بكود ترخيص' : 'Offline License Key'}
+                  </button>
+                </div>
+              )}
 
-                <Field label={isAr ? 'كلمة المرور السحابية' : 'Cloud Password'} required>
-                  <div className="auth-pw-wrap">
-                    <input
-                      id="auth-activate-password"
-                      type={showPassword ? 'text' : 'password'}
-                      className="auth-input auth-input-pw"
-                      placeholder="••••••••"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      autoComplete="current-password"
-                    />
+              {activationMode === 'offline' || offlineEdition ? (
+                <form onSubmit={handleActivate} className="auth-form-grid" noValidate>
+                  {/* Hardware Machine ID Box */}
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '12px',
+                      background: 'rgba(0, 194, 255, 0.08)',
+                      border: '1px solid rgba(0, 194, 255, 0.28)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: '11.5px', color: '#94a3b8', marginBottom: '3px' }}>
+                        {isAr ? 'بصمة هذا الجهاز (Machine ID):' : 'Hardware Machine ID:'}
+                      </div>
+                      <div
+                        dir="ltr"
+                        style={{
+                          fontFamily: 'JetBrains Mono, monospace',
+                          fontSize: '14px',
+                          fontWeight: 700,
+                          color: '#38bdf8',
+                          letterSpacing: '0.04em',
+                          wordBreak: 'break-all',
+                        }}
+                      >
+                        {resolvedMachineId || '...'}
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      className="auth-pw-btn"
-                      onClick={() => setShowPassword((v) => !v)}
-                      tabIndex={-1}
+                      onClick={() => {
+                        if (!resolvedMachineId) return;
+                        navigator.clipboard?.writeText(resolvedMachineId).catch(() => {});
+                        setCopiedMid(true);
+                        setTimeout(() => setCopiedMid(false), 2000);
+                      }}
+                      style={{
+                        padding: '7px 12px',
+                        borderRadius: '8px',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        background: 'rgba(0,194,255,0.18)',
+                        color: '#fff',
+                        border: '1px solid rgba(0,194,255,0.4)',
+                        whiteSpace: 'nowrap',
+                      }}
                     >
-                      {showPassword ? <EyeOffIcon /> : <EyeIcon />}
+                      {copiedMid ? (isAr ? '✓ تم النسخ' : '✓ Copied') : (isAr ? 'نسخ' : 'Copy')}
                     </button>
                   </div>
-                </Field>
 
-                {error && <AlertBox type="error" message={error} />}
-                {success && <AlertBox type="success" message={success} />}
+                  <Field label={isAr ? 'كود الترخيص الموقّع (CCMS2-...)' : 'Signed Offline License Key (CCMS2-...)'} required>
+                    <textarea
+                      id="auth-offline-license-key"
+                      dir="ltr"
+                      rows={2}
+                      className="auth-input"
+                      style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '12px', paddingTop: '10px', resize: 'vertical' }}
+                      placeholder="CCMS2-..."
+                      value={offlineLicenseKey}
+                      onChange={(e) => setOfflineLicenseKey(e.target.value)}
+                      autoFocus
+                    />
+                  </Field>
 
-                <button type="submit" className="auth-cta-btn" disabled={loading}>
-                  {loading && <Spinner />}
-                  <span>{isAr ? 'تفعيل وتأكيد الجهاز' : 'Activate Software'}</span>
-                </button>
-              </form>
+                  <Field label={isAr ? 'اسم الكافيه / السايبر (اختياري)' : 'Café / Lounge Name (optional)'}>
+                    <input
+                      id="auth-offline-cafe"
+                      type="text"
+                      className="auth-input"
+                      placeholder={isAr ? 'مثال: كافيه الأهرام' : 'e.g. Al-Ahram Lounge'}
+                      value={cafeName}
+                      onChange={(e) => setCafeName(e.target.value)}
+                    />
+                  </Field>
+
+                  <Field label={isAr ? 'اسم المدير' : 'Admin Full Name'}>
+                    <input
+                      id="auth-offline-admin-name"
+                      type="text"
+                      className="auth-input"
+                      placeholder={isAr ? 'المدير' : 'Owner / Admin'}
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                    />
+                  </Field>
+
+                  <Field label={isAr ? 'البريد الإلكتروني لتسجيل دخول المدير' : 'Admin Login Email'} required>
+                    <input
+                      id="auth-activate-email"
+                      type="email"
+                      dir="ltr"
+                      className="auth-input"
+                      placeholder="admin@cafe.local"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      autoComplete="email"
+                    />
+                  </Field>
+
+                  <Field label={isAr ? 'كلمة مرور المدير (محلية)' : 'Admin Password (Local)'} required>
+                    <div className="auth-pw-wrap">
+                      <input
+                        id="auth-activate-password"
+                        type={showPassword ? 'text' : 'password'}
+                        className="auth-input auth-input-pw"
+                        placeholder="••••••••"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        autoComplete="new-password"
+                      />
+                      <button
+                        type="button"
+                        className="auth-pw-btn"
+                        onClick={() => setShowPassword((v) => !v)}
+                        tabIndex={-1}
+                      >
+                        {showPassword ? <EyeOffIcon /> : <EyeIcon />}
+                      </button>
+                    </div>
+                  </Field>
+
+                  {error && <AlertBox type="error" message={error} />}
+                  {success && <AlertBox type="success" message={success} />}
+
+                  <button type="submit" className="auth-cta-btn" disabled={loading}>
+                    {loading && <Spinner />}
+                    <span>{isAr ? 'تفعيل النسخة أوفلاين وإنشاء حساب المدير' : 'Activate Offline License'}</span>
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleActivate} className="auth-form-grid" noValidate>
+                  <Field label={isAr ? 'البريد الإلكتروني للمالك' : 'Owner Email'} required>
+                    <input
+                      id="auth-activate-email"
+                      type="email"
+                      dir="ltr"
+                      className="auth-input"
+                      placeholder="owner@cafe.com"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      autoComplete="email"
+                      autoFocus
+                    />
+                  </Field>
+
+                  <Field label={isAr ? 'كلمة المرور السحابية' : 'Cloud Password'} required>
+                    <div className="auth-pw-wrap">
+                      <input
+                        id="auth-activate-password"
+                        type={showPassword ? 'text' : 'password'}
+                        className="auth-input auth-input-pw"
+                        placeholder="••••••••"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        autoComplete="current-password"
+                      />
+                      <button
+                        type="button"
+                        className="auth-pw-btn"
+                        onClick={() => setShowPassword((v) => !v)}
+                        tabIndex={-1}
+                      >
+                        {showPassword ? <EyeOffIcon /> : <EyeIcon />}
+                      </button>
+                    </div>
+                  </Field>
+
+                  {error && <AlertBox type="error" message={error} />}
+                  {success && <AlertBox type="success" message={success} />}
+
+                  <button type="submit" className="auth-cta-btn" disabled={loading}>
+                    {loading && <Spinner />}
+                    <span>{isAr ? 'تفعيل وتأكيد الجهاز' : 'Activate Software'}</span>
+                  </button>
+                </form>
+              )}
             </div>
           )}
 

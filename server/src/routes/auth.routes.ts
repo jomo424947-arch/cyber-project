@@ -17,7 +17,10 @@ import {
   googleLogin,
   googleCallback,
   getActivationStatus,
+  getMachineIdInfo,
   activateTenant,
+  activateOfflineLicense,
+  upgradeOfflineLicense,
   registerTenant,
   getTenants,
   updateTenantStatus,
@@ -93,9 +96,11 @@ const otpActionLimiter = rateLimit({
 // ─── Public routes (no authentication required) ────────────────────────────
 
 router.get('/status', asyncHandler(getActivationStatus));
+router.get('/machine-id', asyncHandler(getMachineIdInfo));
 router.get('/public-config', asyncHandler(getPublicConfig));
 router.get('/employees-public', asyncHandler(listEmployeesPublic));
 router.post('/activate', authLimiter, asyncHandler(activateTenant));
+router.post('/offline-activate', authLimiter, asyncHandler(activateOfflineLicense));
 router.post('/cloud-activate', authLimiter, asyncHandler(cloudActivate));
 router.post('/login', authLimiter, validate(loginSchema), asyncHandler(login));
 router.post('/signup', otpActionLimiter, validate(signupSchema), asyncHandler(signup));
@@ -120,6 +125,7 @@ router.patch('/tenants/:id/status', authLimiter, asyncHandler(updateTenantStatus
 
 router.get('/me', verifyJWT, asyncHandler(me));
 router.get('/license', verifyJWT, asyncHandler(getMyLicense));
+router.post('/offline-upgrade', verifyJWT, requireRole('admin'), asyncHandler(upgradeOfflineLicense));
 router.post('/logout', verifyJWT, asyncHandler(logout));
 router.post('/sync', verifyJWT, requireRole('admin', 'staff', 'waiter', 'kitchen'), asyncHandler(triggerSync));
 router.post('/cloud-sync/push', verifyJWT, requireRole('admin', 'staff', 'waiter', 'kitchen'), asyncHandler(cloudSyncPush));

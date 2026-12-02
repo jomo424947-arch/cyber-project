@@ -13,6 +13,7 @@
     "dev:server": "npm run dev -w server",
     "dev:client": "npm run dev -w client",
     "dist": "npm run build && npm run dist -w client",
+    "dist:offline": "npm run dist:offline -w client",
     "build": "npm run build -w server && npm run build -w client",
     "build:server": "npm run build -w server",
     "start": "npm start -w server",

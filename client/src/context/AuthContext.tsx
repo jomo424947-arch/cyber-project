@@ -7,7 +7,7 @@ import {
   ReactNode,
 } from 'react';
 import { dataService } from '../services';
-import { apiErrorMessage } from '../services/http';
+import { apiErrorMessage, getStoredAuthToken, isOfflineEditionApp } from '../services/http';
 import { verifyClientLicenseToken } from '../utils/licenseToken';
 import type { Role, User } from '../types';
 
@@ -97,9 +97,20 @@ interface AuthContextValue {
   homePath: string;
   isActivated: boolean;
   activationStatus: string;
+  offlineEdition: boolean;
+  cloudSyncDisabled: boolean;
+  machineId: string | null;
   setUser: (user: User | null) => void;
   logout: () => Promise<void>;
   activate: (email: string, password: string) => Promise<void>;
+  activateOffline: (payload: {
+    licenseKey: string;
+    adminEmail: string;
+    adminPassword: string;
+    adminName?: string;
+    cafeName?: string;
+  }) => Promise<void>;
+  upgradeOffline: (licenseKey: string) => Promise<{ success: boolean; message?: string; tenant?: any }>;
   retryConnection: () => void;
   refreshActivationStatus: () => Promise<void>;
 }
@@ -119,6 +130,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const [isActivated, setIsActivated] = useState<boolean>(true);
   const [activationStatus, setActivationStatus] = useState<string>('active');
+  const [offlineEdition, setOfflineEdition] = useState<boolean>(() => isOfflineEditionApp());
+  const [cloudSyncDisabled, setCloudSyncDisabled] = useState<boolean>(() => isOfflineEditionApp());
+  const [machineId, setMachineId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [serverOffline, setServerOffline] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
@@ -183,6 +197,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const statusRes: any = await dataService.getActivationStatus();
       setActivationStatus(statusRes.status);
+      if (typeof statusRes.offlineEdition === 'boolean') setOfflineEdition(statusRes.offlineEdition || isOfflineEditionApp());
+      if (typeof statusRes.cloudSyncDisabled === 'boolean') setCloudSyncDisabled(statusRes.cloudSyncDisabled);
+      if (statusRes.machineId) setMachineId(statusRes.machineId);
       const v2 = Boolean(statusRes.licenseEnforcementV2);
       const allowedInApp =
         statusRes.status === 'active' ||
@@ -236,6 +253,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [refreshActivationStatus]);
 
+  const activateOffline = useCallback(async (payload: {
+    licenseKey: string;
+    adminEmail: string;
+    adminPassword: string;
+    adminName?: string;
+    cafeName?: string;
+  }) => {
+    const res = await dataService.activateOfflineLicense(payload);
+    if (res.success) {
+      setIsActivated(true);
+      setActivationStatus(res.tenant?.status || 'active');
+      await refreshActivationStatus();
+      try {
+        const loginRes = await dataService.login(payload.adminEmail, payload.adminPassword, true);
+        setUser(loginRes.user);
+      } catch {
+        // User can sign in on the login screen
+      }
+    }
+  }, [refreshActivationStatus]);
+
+  const upgradeOffline = useCallback(async (licenseKey: string) => {
+    const res = await dataService.upgradeOfflineLicense(licenseKey);
+    if (res.success) {
+      setIsActivated(true);
+      setActivationStatus(res.tenant?.status || 'active');
+      setShowSubscribeModal(false);
+      await refreshActivationStatus();
+      await loadMyLicense();
+    }
+    return res;
+  }, [refreshActivationStatus, loadMyLicense]);
+
   const retryConnection = useCallback(() => {
     setLoading(true);
     setServerOffline(false);
@@ -249,15 +299,60 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [user, loadMyLicense]);
 
-  // Listen to global 402 license-required events from http interceptor
+  // Listen to global 402 license-required events and LAN Host auto-reconnections
   useEffect(() => {
     const onLicenseRequired = () => {
       setShowSubscribeModal(true);
       void loadMyLicense();
     };
+    const onServerUrlChanged = () => {
+      setServerOffline(false);
+      setRetryCount((c) => c + 1);
+    };
     window.addEventListener('ccms:license-required', onLicenseRequired);
-    return () => window.removeEventListener('ccms:license-required', onLicenseRequired);
+    window.addEventListener('ccms:server-url-changed', onServerUrlChanged);
+    return () => {
+      window.removeEventListener('ccms:license-required', onLicenseRequired);
+      window.removeEventListener('ccms:server-url-changed', onServerUrlChanged);
+    };
   }, [loadMyLicense]);
+
+  // Auto LAN Mirror Backup on secondary Client PCs (pulls DB snapshot from Host every 15 min when Admin is logged in)
+  useEffect(() => {
+    if (!user || user.role !== 'admin') return;
+    const electronApi = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+    if (!electronApi?.getNetworkConfig || !electronApi?.syncMirrorBackup) return;
+
+    let cancelled = false;
+    let intervalId: number | null = null;
+    let initialTimer: number | null = null;
+
+    const runMirror = async () => {
+      if (cancelled) return;
+      try {
+        const cfg = await electronApi.getNetworkConfig();
+        if (cfg?.mode !== 'client' || cfg?.mirrorBackupEnabled === false) return;
+        const token = getStoredAuthToken();
+        if (!token) return;
+        await electronApi.syncMirrorBackup(token);
+      } catch {
+        // non-fatal background mirror
+      }
+    };
+
+    initialTimer = window.setTimeout(() => {
+      void runMirror();
+      intervalId = window.setInterval(() => {
+        void runMirror();
+      }, 15 * 60 * 1000);
+    }, 15000);
+
+    return () => {
+      cancelled = true;
+      if (initialTimer) window.clearTimeout(initialTimer);
+      if (intervalId) window.clearInterval(intervalId);
+    };
+  }, [user]);
 
   useEffect(() => {
     let cancelled = false;
@@ -303,6 +398,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!cancelled) {
           setServerOffline(false);
           setActivationStatus(statusRes.status);
+          if (typeof statusRes.offlineEdition === 'boolean') setOfflineEdition(statusRes.offlineEdition || isOfflineEditionApp());
+          if (typeof statusRes.cloudSyncDisabled === 'boolean') setCloudSyncDisabled(statusRes.cloudSyncDisabled);
+          if (statusRes.machineId) setMachineId(statusRes.machineId);
           setIsActivated(canEnterApp);
           if (statusRes.tenant) {
             setTenant(statusRes.tenant);
@@ -378,9 +476,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         homePath: getRoleHomePath(user?.role),
         isActivated,
         activationStatus,
+        offlineEdition,
+        cloudSyncDisabled,
+        machineId,
         setUser,
         logout,
         activate,
+        activateOffline,
+        upgradeOffline,
         retryConnection,
         refreshActivationStatus,
       }}

@@ -3,6 +3,7 @@ import { cloudSupabase } from './cloud-supabase';
 import { type TenantConfig } from './database';
 import { getLicensingConfig, normalizePlanId, type LicensingConfig } from './settings-service';
 import { logActivity } from './activity-log';
+import { getHardwareMachineId, normalizeMachineId } from './machine-id';
 
 export type LicenseStatus = 'trial' | 'active' | 'expired' | 'blocked';
 
@@ -37,6 +38,7 @@ export interface SignedLicensePayload {
   v: 1;
   kid: string;
   tenant_id: string;
+  tenant_name?: string;
   status: LicenseStatus;
   plan: string;
   trial_started_at: string | null;
@@ -45,6 +47,10 @@ export interface SignedLicensePayload {
   is_grandfathered: boolean;
   max_offline_days: number;
   issued_server_at: string;
+  /** Optional hardware fingerprint binding for 100% offline/air-gapped licenses. */
+  machine_id?: string | null;
+  /** True when the license is explicitly issued for offline/LAN-only operation (no cloud sync). */
+  offline_only?: boolean;
 }
 
 // ─── Ed25519 Keypair & Multi-Key Rotation Management ─────────────────────────
@@ -158,8 +164,176 @@ export type VerifyTokenResult =
   | { valid: true; payload: SignedLicensePayload; kid: string }
   | { valid: false; reason: string };
 
+const COMPACT_V2_VERSION = 0x02;
+const COMPACT_V2_PAYLOAD_LEN = 19;
+const COMPACT_V2_TOTAL_LEN = 83; // 19 bytes payload + 64 bytes Ed25519 signature
+
+const COMPACT_PLAN_TO_CODE: Record<string, number> = {
+  permanent: 0,
+  lifetime: 0,
+  monthly: 1,
+  monthly_full: 1,
+  quarterly: 2,
+  yearly: 3,
+  trial: 4,
+};
+
+const COMPACT_CODE_TO_PLAN: Record<number, string> = {
+  0: 'permanent',
+  1: 'monthly',
+  2: 'quarterly',
+  3: 'yearly',
+  4: 'trial',
+};
+
+/** Deterministic UUIDv4-shaped tenant_id derived from a hardware Machine ID hex string. */
+export function deterministicOfflineTenantId(machineId: string): string {
+  const h = normalizeMachineId(machineId).toLowerCase().slice(0, 16).padEnd(16, '0');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4000-8000-${h.slice(12, 16)}00000000`;
+}
+
+/**
+ * Mints an ultra-compact (~117 char) binary Ed25519 offline license key (`CCMS2-...`)
+ * bound to a hardware Machine ID. Preserves full 256-bit Ed25519 security while being
+ * ~4.5x shorter than JSON JWT keys for easy WhatsApp sharing.
+ */
+export function signCompactOfflineLicense(
+  params: {
+    machine_id: string;
+    plan?: string;
+    expires_at?: string | null;
+    issued_at?: string;
+  },
+  overrideKey?: { kid: string; privateKeyPem: string }
+): { token: string; kid: string; tenantId: string } | null {
+  let kid: string;
+  let privateKey: crypto.KeyObject;
+
+  if (overrideKey) {
+    kid = overrideKey.kid;
+    privateKey = crypto.createPrivateKey(unescapePem(overrideKey.privateKeyPem));
+  } else {
+    const active = getActiveSigningKey();
+    if (!active) return null;
+    kid = active.kid;
+    privateKey = active.privateKey;
+  }
+
+  const kidMatch = /^k(\d+)$/i.exec(kid.trim());
+  const kidNum = kidMatch ? Math.min(255, Math.max(1, parseInt(kidMatch[1], 10))) : 1;
+  const normPlan = normalizePlanId(params.plan || 'permanent');
+  const planCode = COMPACT_PLAN_TO_CODE[normPlan] ?? 0;
+
+  const cleanMid = normalizeMachineId(params.machine_id);
+  if (cleanMid.length < 16) return null;
+  const midBytes = Buffer.from(cleanMid.slice(0, 16), 'hex');
+  if (midBytes.length !== 8) return null;
+
+  const issuedMs = params.issued_at ? new Date(params.issued_at).getTime() : Date.now();
+  const issuedSec = Math.max(1, Math.floor((Number.isNaN(issuedMs) ? Date.now() : issuedMs) / 1000));
+
+  let expiresSec = 0;
+  if (planCode !== 0 && params.expires_at) {
+    const expMs = new Date(params.expires_at).getTime();
+    if (!Number.isNaN(expMs) && expMs > 0) {
+      expiresSec = Math.floor(expMs / 1000);
+    }
+  }
+
+  const payloadBuf = Buffer.alloc(COMPACT_V2_PAYLOAD_LEN);
+  payloadBuf[0] = COMPACT_V2_VERSION;
+  payloadBuf[1] = kidNum;
+  payloadBuf[2] = planCode;
+  midBytes.copy(payloadBuf, 3);
+  payloadBuf.writeUInt32BE(issuedSec >>> 0, 11);
+  payloadBuf.writeUInt32BE(expiresSec >>> 0, 15);
+
+  const sigBuf = crypto.sign(null, payloadBuf, privateKey);
+  const combined = Buffer.concat([payloadBuf, sigBuf]);
+  const token = `CCMS2-${combined.toString('base64url')}`;
+  return {
+    token,
+    kid: `k${kidNum}`,
+    tenantId: deterministicOfflineTenantId(cleanMid),
+  };
+}
+
+function verifyCompactOfflineLicenseV2(
+  cleaned: string,
+  customPublicKeys?: Record<string, string>
+): VerifyTokenResult {
+  const b64 = cleaned.replace(/^CCMS2-/i, '');
+  let raw: Buffer;
+  try {
+    raw = Buffer.from(b64, 'base64url');
+  } catch {
+    return { valid: false, reason: 'malformed_compact_token' };
+  }
+
+  if (raw.length !== COMPACT_V2_TOTAL_LEN || raw[0] !== COMPACT_V2_VERSION) {
+    return { valid: false, reason: 'malformed_compact_token' };
+  }
+
+  const payloadBuf = raw.subarray(0, COMPACT_V2_PAYLOAD_LEN);
+  const sigBuf = raw.subarray(COMPACT_V2_PAYLOAD_LEN);
+
+  const kidNum = payloadBuf[1];
+  const kid = `k${kidNum}`;
+  const planCode = payloadBuf[2];
+  const plan = COMPACT_CODE_TO_PLAN[planCode];
+  if (!plan) {
+    return { valid: false, reason: 'invalid_plan_code' };
+  }
+
+  const keyRing = customPublicKeys ?? getPublicKeyMap();
+  const publicKeyPem = keyRing[kid];
+  if (!publicKeyPem) {
+    return { valid: false, reason: `unknown_kid:${kid}` };
+  }
+
+  try {
+    const publicKey = crypto.createPublicKey(unescapePem(publicKeyPem));
+    const ok = crypto.verify(null, payloadBuf, publicKey, sigBuf);
+    if (!ok) {
+      return { valid: false, reason: 'invalid_signature' };
+    }
+  } catch {
+    return { valid: false, reason: 'verification_error' };
+  }
+
+  const midHex = payloadBuf.subarray(3, 11).toString('hex').toUpperCase();
+  const formattedMid = `CCMS-${midHex.slice(0, 4)}-${midHex.slice(4, 8)}-${midHex.slice(8, 12)}-${midHex.slice(12, 16)}`;
+  const issuedSec = payloadBuf.readUInt32BE(11);
+  const expiresSec = payloadBuf.readUInt32BE(15);
+
+  const issuedIso = new Date(issuedSec * 1000).toISOString();
+  const expiresIso = expiresSec > 0 ? new Date(expiresSec * 1000).toISOString() : null;
+  const isTrial = plan === 'trial';
+  const durationDays =
+    expiresSec > issuedSec ? Math.max(1, Math.ceil((expiresSec - issuedSec) / 86400)) : 36500;
+
+  const payload: SignedLicensePayload = {
+    v: 1,
+    kid,
+    tenant_id: deterministicOfflineTenantId(midHex),
+    status: isTrial ? 'trial' : 'active',
+    plan,
+    trial_started_at: isTrial ? issuedIso : null,
+    trial_ends_at: isTrial ? expiresIso : null,
+    plan_ends_at: !isTrial && plan !== 'permanent' ? expiresIso : null,
+    is_grandfathered: false,
+    max_offline_days: plan === 'permanent' ? 36500 : Math.max(30, durationDays + 7),
+    issued_server_at: issuedIso,
+    machine_id: formattedMid,
+    offline_only: true,
+  };
+
+  return { valid: true, payload, kid };
+}
+
 /**
  * Verifies an Ed25519-signed license token against the multi-key public key ring.
+ * Supports both ultra-compact binary offline keys (`CCMS2-...`) and standard 3-part JSON tokens.
  * Rejects tampered payloads, unknown `kid`, mismatched header/payload `kid`, or bad signatures.
  */
 export function verifySignedLicenseToken(
@@ -170,7 +344,14 @@ export function verifySignedLicenseToken(
     return { valid: false, reason: 'missing_token' };
   }
 
-  const parts = token.split('.');
+  const compactInput = token.trim().replace(/\s+/g, '');
+  if (/^CCMS2-/i.test(compactInput)) {
+    return verifyCompactOfflineLicenseV2(compactInput, customPublicKeys);
+  }
+
+  // Strip optional legacy prefix (e.g. CCMS-OFFLINE-<header>.<payload>.<sig>) and whitespace
+  const cleaned = compactInput.replace(/^CCMS-OFFLINE-/i, '');
+  const parts = cleaned.split('.');
   if (parts.length !== 3) {
     return { valid: false, reason: 'malformed_token' };
   }
@@ -461,7 +642,7 @@ export interface LocalLicenseEvaluation {
 export function evaluateLocalOfflineLicense(
   config: TenantConfig | null,
   cfg: LicensingConfig,
-  opts: { nowMs?: number; publicKeys?: Record<string, string> } = {}
+  opts: { nowMs?: number; publicKeys?: Record<string, string>; currentMachineId?: string } = {}
 ): LocalLicenseEvaluation {
   if (!config) {
     return {
@@ -555,6 +736,23 @@ export function evaluateLocalOfflineLicense(
     };
   }
 
+  // 0. Hardware Machine ID binding check (anti-piracy for offline/air-gapped licenses)
+  if (p.machine_id) {
+    const currentMid = normalizeMachineId(opts.currentMachineId ?? getHardwareMachineId());
+    const expectedMid = normalizeMachineId(p.machine_id);
+    if (!currentMid || !expectedMid || currentMid !== expectedMid) {
+      return {
+        status: 'signature_invalid',
+        readOnly: false,
+        blockedAll: true,
+        code: 'LICENSE_MACHINE_MISMATCH',
+        message: 'هذا الترخيص مربوط بجهاز آخر ولا يمكن تشغيله على هذا الجهاز.',
+        plan: p.plan,
+        usedSignedToken: true,
+      };
+    }
+  }
+
   // 1. Blocked check
   if (p.status === 'blocked') {
     return {
@@ -625,14 +823,20 @@ export function evaluateLocalOfflineLicense(
     };
   }
 
-  // 4. Max offline days check (requires periodic online sync)
+  // 4. Max offline days check (requires periodic online sync — EXEMPT for permanent offline-only Lifetime licenses)
+  const isLifetimeOfflineOnly =
+    normalizePlanId(p.plan) === 'permanent' &&
+    (Boolean(p.offline_only) ||
+      process.env.OFFLINE_EDITION === 'true' ||
+      process.env.CLOUD_SYNC_DISABLED === 'true');
+
   const maxOfflineDays = p.max_offline_days || resolveMaxOfflineDays(p.plan, p.is_grandfathered, cfg);
   const lastSyncStr = config.last_successful_sync_at || p.issued_server_at;
   const lastSyncMs = lastSyncStr ? new Date(lastSyncStr).getTime() : NaN;
   const offlineMs = !Number.isNaN(lastSyncMs) ? Math.max(0, nowMs - lastSyncMs) : 0;
   const offlineDaysUsed = Math.floor(offlineMs / (24 * 60 * 60 * 1000));
 
-  if (!Number.isNaN(lastSyncMs) && offlineMs > maxOfflineDays * 24 * 60 * 60 * 1000) {
+  if (!isLifetimeOfflineOnly && !Number.isNaN(lastSyncMs) && offlineMs > maxOfflineDays * 24 * 60 * 60 * 1000) {
     return {
       status: 'sync_required',
       readOnly: true,
@@ -659,9 +863,61 @@ export function evaluateLocalOfflineLicense(
     plan: p.plan,
     expiresAt: effectiveEndsAt,
     daysRemaining,
-    maxOfflineDays,
+    maxOfflineDays: isLifetimeOfflineOnly ? undefined : maxOfflineDays,
     offlineDaysUsed,
     usedSignedToken: true,
     shouldAdvanceWatermark: nowMs > highWaterMs,
   };
+}
+
+/**
+ * Verifies hardware Machine ID binding for offline signed licenses even when
+ * `LICENSE_ENFORCEMENT_V2` is OFF, preventing DB folder cloning onto another PC.
+ */
+export function verifyOfflineHardwareBinding(
+  config: TenantConfig | null,
+  opts: { publicKeys?: Record<string, string>; currentMachineId?: string } = {}
+): { ok: true } | { ok: false; code: string; message: string } {
+  if (!config?.signed_license_token) {
+    // In dedicated OFFLINE_EDITION, require a valid signed license token
+    if (process.env.OFFLINE_EDITION === 'true') {
+      return {
+        ok: false,
+        code: 'LICENSE_REQUIRED',
+        message: 'يرجى تفعيل النسخة باستخدام كود الترخيص الأوفلاين الموقّع.',
+      };
+    }
+    return { ok: true };
+  }
+
+  const verified = verifySignedLicenseToken(config.signed_license_token, opts.publicKeys);
+  if (!verified.valid) {
+    return {
+      ok: false,
+      code: 'LICENSE_SIGNATURE_INVALID',
+      message: 'كود الترخيص غير صالح أو تم التلاعب به.',
+    };
+  }
+
+  if (verified.payload.tenant_id !== config.tenant_id) {
+    return {
+      ok: false,
+      code: 'LICENSE_TENANT_MISMATCH',
+      message: 'بيانات الترخيص لا تطابق هذا المكان.',
+    };
+  }
+
+  if (verified.payload.machine_id) {
+    const currentMid = normalizeMachineId(opts.currentMachineId ?? getHardwareMachineId());
+    const expectedMid = normalizeMachineId(verified.payload.machine_id);
+    if (!currentMid || !expectedMid || currentMid !== expectedMid) {
+      return {
+        ok: false,
+        code: 'LICENSE_MACHINE_MISMATCH',
+        message: 'هذا الترخيص مربوط بجهاز آخر ولا يمكن تشغيله على هذا الجهاز.',
+      };
+    }
+  }
+
+  return { ok: true };
 }

@@ -9,6 +9,7 @@ import { Select } from '../components/ui/Select';
 import { AddCafeModal } from '../components/AddCafeModal';
 import { useAsync } from '../hooks/useAsync';
 import { usePolling } from '../hooks/usePolling';
+import { useKitchenEvents } from '../hooks/useKitchenEvents';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useNow } from '../hooks/useNow';
 import { useToast } from '../context/ToastContext';
@@ -101,8 +102,9 @@ export default function CafeTablesPage() {
     return tables;
   }, []);
 
-  // Auto-poll every 15 seconds for real-time multi-device sync
+  // Auto-poll every 15 seconds + instant SSE refresh across all LAN devices
   usePolling(refetch, 15000);
+  useKitchenEvents({ onRefresh: refetch });
 
   const tables = data ?? [];
 

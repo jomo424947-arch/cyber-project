@@ -1,8 +1,10 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from './context/AuthContext';
 import { LoadingSpinner } from './components/ui/LoadingSpinner';
 import { UpdateNotification } from './components/UpdateNotification';
+import { LanRoleSetupModal } from './components/LanRoleSetupModal';
+import { isLocalNetworkHost } from './services/http';
 
 import AuthPage from './pages/AuthPage';
 
@@ -65,8 +67,9 @@ function FullPageLoader() {
 }
 
 /** Shown when the Express backend server is unreachable. */
-function ServerOfflineScreen() {
+function ServerOfflineScreen({ onOpenLanSetup }: { onOpenLanSetup?: () => void }) {
   const { retryConnection, loading } = useAuth();
+  const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
 
   return (
     <div
@@ -181,6 +184,15 @@ function ServerOfflineScreen() {
             ) : null}
             {loading ? 'Connecting…' : 'Retry Connection'}
           </button>
+          {isElectron && onOpenLanSetup && (
+            <button
+              className="ccms-btn ccms-btn-ghost"
+              onClick={onOpenLanSetup}
+              style={{ width: '100%' }}
+            >
+              إعدادات الشبكة المحلية / البحث عن الجهاز الرئيسي (LAN)
+            </button>
+          )}
         </div>
 
         <div
@@ -210,22 +222,87 @@ function ServerOfflineScreen() {
 }
 
 export default function App() {
-  const { isAuthenticated, isActivated, activationStatus, licenseEnforcementV2, isBlocked, homePath, loading, serverOffline } = useAuth();
+  const {
+    isAuthenticated,
+    isActivated,
+    activationStatus,
+    licenseEnforcementV2,
+    isBlocked,
+    offlineEdition,
+    homePath,
+    loading,
+    serverOffline,
+    retryConnection,
+  } = useAuth();
   const location = useLocation();
+  const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
+  const isLocalBrowser = typeof window !== 'undefined' && isLocalNetworkHost(window.location.hostname);
+
+  const [needsInitialLanSetup, setNeedsInitialLanSetup] = useState(false);
+  const [manualLanSetupOpen, setManualLanSetupOpen] = useState(false);
+  const [lanCfgState, setLanCfgState] = useState<{ mode?: 'host' | 'client'; hostUrl?: string } | null>(null);
+
+  useEffect(() => {
+    const electronApi = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+    if (!electronApi?.getNetworkConfig) return;
+    electronApi
+      .getNetworkConfig()
+      .then((cfg: any) => {
+        if (cfg) {
+          setLanCfgState({ mode: cfg.mode, hostUrl: cfg.hostUrl });
+          if (cfg.offlineEdition && cfg.setupCompleted === false) {
+            setNeedsInitialLanSetup(true);
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // First-launch role wizard for the dedicated Offline LAN Edition (Host PC vs Client PC)
+  if (isElectron && needsInitialLanSetup) {
+    return (
+      <LanRoleSetupModal
+        open
+        initialMode={lanCfgState?.mode || 'host'}
+        initialHostUrl={lanCfgState?.hostUrl || ''}
+        allowClose={false}
+        onCompleted={() => {
+          setNeedsInitialLanSetup(false);
+          retryConnection();
+        }}
+      />
+    );
+  }
 
   // Show loading spinner while checking auth state
   if (loading) return <FullPageLoader />;
 
-  // Show server offline screen when backend is unreachable
-  if (serverOffline) return <ServerOfflineScreen />;
+  // Show server offline screen when backend is unreachable (with quick LAN discovery modal)
+  if (serverOffline) {
+    return (
+      <>
+        <ServerOfflineScreen onOpenLanSetup={() => setManualLanSetupOpen(true)} />
+        <LanRoleSetupModal
+          open={manualLanSetupOpen}
+          initialMode={lanCfgState?.mode || 'client'}
+          initialHostUrl={lanCfgState?.hostUrl || ''}
+          allowClose
+          onClose={() => setManualLanSetupOpen(false)}
+          onCompleted={() => {
+            setManualLanSetupOpen(false);
+            retryConnection();
+          }}
+        />
+      </>
+    );
+  }
 
   const isSuperAdminRoute = location.pathname === '/super-admin';
-  const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
 
-  // Device activation is only required on local offline Desktop Electron terminals.
+  // Device activation is required on local offline Desktop terminals (and LAN browsers hitting an unactivated host).
   // Under V2, expired/sync_required/clock_tampered stay accessible in read-only mode
   // with the Subscribe modal rather than kicking the user out of their data.
-  if (isElectron && !isActivated && !isSuperAdminRoute) {
+  if ((isElectron || isLocalBrowser) && !isActivated && !isSuperAdminRoute) {
     return <AuthPage forceView={activationStatus === 'suspended' || activationStatus === 'blocked' ? 'suspended' : 'activate'} />;
   }
 
@@ -239,7 +316,7 @@ export default function App() {
 
   return (
     <>
-      <UpdateNotification />
+      {!offlineEdition && <UpdateNotification />}
       <Suspense fallback={<FullPageLoader />}>
         <Routes>
           <Route
@@ -278,7 +355,7 @@ export default function App() {
           <Route
             path="/"
             element={
-              isElectron
+              isElectron || isLocalBrowser
                 ? <Navigate to={isAuthenticated ? homePath : '/login'} replace />
                 : isAuthenticated
                   ? <Navigate to={homePath} replace />
@@ -290,7 +367,7 @@ export default function App() {
           <Route path="/demo-video" element={<LandingPage initialSection="demo-video" />} />
           <Route path="/trial" element={<LandingPage initialSection="trial" />} />
           <Route path="/contact" element={<LandingPage initialSection="contact" />} />
-          <Route path="*" element={<Navigate to={isElectron ? '/login' : '/'} replace />} />
+          <Route path="*" element={<Navigate to={isElectron || isLocalBrowser ? '/login' : '/'} replace />} />
         </Routes>
       </Suspense>
     </>

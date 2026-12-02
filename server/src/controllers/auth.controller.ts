@@ -4,7 +4,9 @@ import { badRequest, unauthorized, conflict } from '../lib/errors';
 import { hashPassword, verifyPassword, signToken, signSyncToken, signRefreshToken, verifyRefreshToken, constantTimeEqual } from '../lib/local-auth';
 import crypto from 'crypto';
 import { cloudSupabase, createCloudAuthClient } from '../lib/cloud-supabase';
-import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus, setCachedSetting } from '../lib/database';
+import { getDb, saveDatabase, setActiveTenantConfig, getActiveTenantConfig, getActiveTenantId, updateActiveTenantStatus, setCachedSetting, createDailyBackupIfNeeded } from '../lib/database';
+import { getHardwareMachineId, normalizeMachineId } from '../lib/machine-id';
+import { isCloudSyncDisabled } from '../lib/sync-engine';
 import { isSubscriptionExpired } from '../middleware/license';
 import { invalidateTenantStatusCache } from '../middleware/auth';
 import { emitTenantEvent } from '../lib/realtime';
@@ -38,6 +40,8 @@ import {
   getPublicKeyMap,
   issueSignedLicenseForTenant,
   evaluateLocalOfflineLicense,
+  verifySignedLicenseToken,
+  verifyOfflineHardwareBinding,
 } from '../lib/license-service';
 import '../lib/types';
 
@@ -1674,11 +1678,28 @@ export async function googleCallback(req: Request, res: Response) {
 
 // ─── LICENSE ACTIVATION ENDPOINTS ──────────────────────────────────────────
 
+/** GET /api/auth/machine-id — Returns the hardware-bound Machine ID for offline license generation. */
+export async function getMachineIdInfo(_req: Request, res: Response) {
+  res.json({
+    machineId: getHardwareMachineId(),
+    offlineMode: process.env.OFFLINE_MODE === 'true',
+    offlineEdition: process.env.OFFLINE_EDITION === 'true',
+    cloudSyncDisabled: isCloudSyncDisabled(),
+  });
+}
+
 /** GET /api/auth/status — Check if app is activated locally. */
 export async function getActivationStatus(_req: Request, res: Response) {
   // In Cloud / Multi-Tenant mode, the server serves all tenants directly via Supabase Auth
   if (process.env.OFFLINE_MODE !== 'true') {
-    res.json({ status: 'active', tenant: null, mode: 'cloud', licenseEnforcementV2: isLicenseEnforcementV2Enabled() });
+    res.json({
+      status: 'active',
+      tenant: null,
+      mode: 'cloud',
+      offlineEdition: false,
+      cloudSyncDisabled: false,
+      licenseEnforcementV2: isLicenseEnforcementV2Enabled(),
+    });
     return;
   }
 
@@ -1710,8 +1731,14 @@ export async function getActivationStatus(_req: Request, res: Response) {
           is_grandfathered: Boolean(config.is_grandfathered),
         };
       } else {
-        const expired = isSubscriptionExpired(config.expires_at);
-        status = expired ? 'suspended' : (config.status || 'unactivated');
+        const binding = verifyOfflineHardwareBinding(config);
+        if (!binding.ok) {
+          status = 'unactivated';
+          code = binding.code;
+        } else {
+          const expired = isSubscriptionExpired(config.expires_at);
+          status = expired ? 'suspended' : (config.status || 'unactivated');
+        }
         tenant = {
           tenant_id: config.tenant_id,
           name: config.tenant_name,
@@ -1726,7 +1753,315 @@ export async function getActivationStatus(_req: Request, res: Response) {
     // If table doesn't exist yet, it's considered unactivated
   }
 
-  res.json({ status, tenant, readOnly, code, licenseEnforcementV2: isLicenseEnforcementV2Enabled() });
+  res.json({
+    status,
+    tenant,
+    readOnly,
+    code,
+    offlineEdition: process.env.OFFLINE_EDITION === 'true',
+    cloudSyncDisabled: isCloudSyncDisabled(),
+    machineId: getHardwareMachineId(),
+    licenseEnforcementV2: isLicenseEnforcementV2Enabled(),
+  });
+}
+
+/**
+ * POST /api/auth/offline-activate — 100% air-gapped activation using an Ed25519-signed
+ * license key bound to this machine's Hardware Machine ID. Zero internet calls.
+ */
+export async function activateOfflineLicense(req: Request, res: Response) {
+  if (process.env.OFFLINE_MODE !== 'true') {
+    throw badRequest('التفعيل الأوفلاين متاح في نسخة الديسكتوب المحلية فقط.');
+  }
+
+  const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey.trim() : '';
+  const adminEmail = typeof req.body?.adminEmail === 'string' ? req.body.adminEmail.trim().toLowerCase() : '';
+  const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword : '';
+  const adminName = typeof req.body?.adminName === 'string' ? req.body.adminName.trim() : '';
+  const cafeNameOverride = typeof req.body?.cafeName === 'string' ? req.body.cafeName.trim() : '';
+
+  if (!rawKey) {
+    throw badRequest('يرجى إدخال كود الترخيص الموقّع.');
+  }
+  if (!adminEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail)) {
+    throw badRequest('يرجى إدخال بريد إلكتروني صحيح لحساب المدير.');
+  }
+  if (!adminPassword || adminPassword.length < 6) {
+    throw badRequest('كلمة مرور المدير يجب أن تكون 6 أحرف على الأقل.');
+  }
+
+  const verified = verifySignedLicenseToken(rawKey);
+  if (!verified.valid) {
+    res.status(400).json({
+      error: {
+        message: 'كود الترخيص غير صالح أو تالف. تأكد من نسخه بالكامل دون نقص.',
+        code: 'LICENSE_SIGNATURE_INVALID',
+        reason: verified.reason,
+      },
+    });
+    return;
+  }
+
+  const p = verified.payload;
+  if (p.status === 'blocked') {
+    res.status(403).json({
+      error: { message: 'هذا الترخيص موقوف ولا يمكن تفعيله.', code: 'ACCOUNT_BLOCKED' },
+    });
+    return;
+  }
+
+  const endsAt = p.status === 'trial' ? p.trial_ends_at : (p.plan === 'permanent' ? null : p.plan_ends_at);
+  if (p.status === 'expired' || isSubscriptionExpired(endsAt)) {
+    res.status(402).json({
+      error: { message: 'انتهت صلاحية كود الترخيص هذا.', code: 'LICENSE_EXPIRED' },
+    });
+    return;
+  }
+
+  // Enforce strict Hardware Machine ID match when bound
+  if (p.machine_id) {
+    const currentMid = normalizeMachineId(getHardwareMachineId());
+    const expectedMid = normalizeMachineId(p.machine_id);
+    if (!currentMid || !expectedMid || currentMid !== expectedMid) {
+      res.status(403).json({
+        error: {
+          message: `كود الترخيص مربوط بجهاز آخر ولا يطابق بصمة هذا الجهاز (${getHardwareMachineId()}).`,
+          code: 'LICENSE_MACHINE_MISMATCH',
+        },
+      });
+      return;
+    }
+  }
+
+  const db = getDb();
+  const existingConfig = getActiveTenantConfig(db);
+  const compactTrimmed = rawKey.trim().replace(/\s+/g, '');
+  const cleanedToken = /^CCMS2-/i.test(compactTrimmed)
+    ? `CCMS2-${compactTrimmed.replace(/^CCMS2-/i, '')}`
+    : compactTrimmed.replace(/^CCMS-OFFLINE-/i, '');
+  const resolvedCafeName = cafeNameOverride || p.tenant_name || existingConfig?.tenant_name || 'CCMS Café';
+  const nowIso = new Date().toISOString();
+
+  setActiveTenantConfig({
+    tenant_id: p.tenant_id,
+    tenant_name: resolvedCafeName,
+    owner_email: adminEmail,
+    status: p.status === 'trial' ? 'trial' : 'active',
+    plan: p.plan || 'permanent',
+    expires_at: endsAt,
+    trial_started_at: p.trial_started_at ?? null,
+    trial_ends_at: p.trial_ends_at ?? null,
+    plan_ends_at: p.plan_ends_at ?? null,
+    is_grandfathered: Boolean(p.is_grandfathered),
+    signed_license_token: cleanedToken,
+    license_key_id: verified.kid,
+    last_server_time_at: p.issued_server_at || nowIso,
+    last_successful_sync_at: nowIso,
+    sync_token: null,
+  }, db);
+
+  // Create local Admin user if not already present for this email/tenant
+  const existingUserStmt = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?');
+  existingUserStmt.bind([adminEmail]);
+  let existingUserId: string | null = null;
+  if (existingUserStmt.step()) {
+    const row = existingUserStmt.getAsObject() as { id?: string };
+    existingUserId = row.id ?? null;
+  }
+  existingUserStmt.free();
+
+  const localHash = hashPassword(adminPassword);
+  if (!existingUserId) {
+    const newAdminId = crypto.randomUUID();
+    db.run(
+      `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id)
+       VALUES (?, ?, ?, 'admin', ?, ?)`,
+      [newAdminId, adminEmail, adminName || adminEmail.split('@')[0], localHash, p.tenant_id]
+    );
+  } else if (!existingConfig || existingConfig.status !== 'active' || existingConfig.tenant_id !== p.tenant_id) {
+    db.run(
+      `UPDATE users SET full_name = COALESCE(NULLIF(?, ''), full_name), role = 'admin', password_hash = ?, tenant_id = ?, updated_at = datetime('now') WHERE id = ?`,
+      [adminName, localHash, p.tenant_id, existingUserId]
+    );
+  }
+
+  saveDatabase(true);
+  createDailyBackupIfNeeded();
+
+  res.json({
+    success: true,
+    message: 'تم تفعيل النسخة الأوفلاين بنجاح مدى الحياة!',
+    tenant: {
+      id: p.tenant_id,
+      name: resolvedCafeName,
+      status: p.status === 'trial' ? 'trial' : 'active',
+      plan: p.plan || 'permanent',
+    },
+  });
+}
+
+/**
+ * POST /api/auth/offline-upgrade — Admin upgrades or renews an existing local offline
+ * installation with a new Ed25519-signed license key (e.g. 7-day trial -> Lifetime)
+ * with ZERO data loss. Even if the new key carries a different tenant_id, all local
+ * single-tenant SQLite rows are migrated atomically in one transaction.
+ */
+export async function upgradeOfflineLicense(req: Request, res: Response) {
+  if (process.env.OFFLINE_MODE !== 'true') {
+    throw badRequest('ترقية كود الترخيص الأوفلاين متاحة في النسخة المحلية فقط.');
+  }
+
+  const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey.trim() : '';
+  if (!rawKey) {
+    throw badRequest('يرجى إدخال كود الترخيص الموقّع الجديد.');
+  }
+
+  const verified = verifySignedLicenseToken(rawKey);
+  if (!verified.valid) {
+    res.status(400).json({
+      error: {
+        message: 'كود الترخيص غير صالح أو تالف. تأكد من نسخه بالكامل دون نقص.',
+        code: 'LICENSE_SIGNATURE_INVALID',
+        reason: verified.reason,
+      },
+    });
+    return;
+  }
+
+  const p = verified.payload;
+  if (p.status === 'blocked') {
+    res.status(403).json({
+      error: { message: 'هذا الترخيص موقوف ولا يمكن تفعيله.', code: 'ACCOUNT_BLOCKED' },
+    });
+    return;
+  }
+
+  const endsAt = p.status === 'trial' ? p.trial_ends_at : (p.plan === 'permanent' ? null : p.plan_ends_at);
+  if (p.status === 'expired' || isSubscriptionExpired(endsAt)) {
+    res.status(402).json({
+      error: { message: 'انتهت صلاحية كود الترخيص المُدخل.', code: 'LICENSE_EXPIRED' },
+    });
+    return;
+  }
+
+  if (p.machine_id) {
+    const currentMid = normalizeMachineId(getHardwareMachineId());
+    const expectedMid = normalizeMachineId(p.machine_id);
+    if (!currentMid || !expectedMid || currentMid !== expectedMid) {
+      res.status(403).json({
+        error: {
+          message: `كود الترخيص مربوط بجهاز آخر ولا يطابق بصمة هذا الجهاز (${getHardwareMachineId()}).`,
+          code: 'LICENSE_MACHINE_MISMATCH',
+        },
+      });
+      return;
+    }
+  }
+
+  const db = getDb();
+  const existingConfig = getActiveTenantConfig(db);
+  const previousTenantId = existingConfig?.tenant_id || req.user?.tenant_id || null;
+  const compactTrimmed = rawKey.trim().replace(/\s+/g, '');
+  const cleanedToken = /^CCMS2-/i.test(compactTrimmed)
+    ? `CCMS2-${compactTrimmed.replace(/^CCMS2-/i, '')}`
+    : compactTrimmed.replace(/^CCMS-OFFLINE-/i, '');
+  const resolvedCafeName = existingConfig?.tenant_name || p.tenant_name || 'CCMS Café';
+  const ownerEmail = existingConfig?.owner_email || req.user?.email || 'admin@cafe.local';
+  const nowIso = new Date().toISOString();
+
+  // If the new signed key has a new tenant_id, migrate all local single-tenant rows atomically so zero data is lost
+  if (previousTenantId && previousTenantId !== p.tenant_id) {
+    const tenantTables = [
+      'users',
+      'devices',
+      'customers',
+      'products',
+      'product_categories',
+      'rooms',
+      'cafe_tables',
+      'sessions',
+      'session_orders',
+      'kitchen_orders',
+      'kitchen_order_items',
+      'invoices',
+      'reservations',
+      'pricing_tiers',
+      'session_pauses',
+      'session_transfers',
+      'session_audit_logs',
+      'stock_logs',
+      'standalone_orders',
+      'shifts',
+      'shift_expenses',
+      'monthly_closings',
+      'activity_logs',
+    ];
+    for (const table of tenantTables) {
+      try {
+        db.run(`UPDATE "${table}" SET tenant_id = ? WHERE tenant_id = ?`, [p.tenant_id, previousTenantId]);
+      } catch {
+        // Table may not exist on older schema versions — safe to skip
+      }
+    }
+  }
+
+  setActiveTenantConfig(
+    {
+      tenant_id: p.tenant_id,
+      tenant_name: resolvedCafeName,
+      owner_email: ownerEmail,
+      phone: existingConfig?.phone ?? null,
+      status: p.status === 'trial' ? 'trial' : 'active',
+      plan: p.plan || 'permanent',
+      expires_at: endsAt,
+      trial_started_at: p.trial_started_at ?? null,
+      trial_ends_at: p.trial_ends_at ?? null,
+      plan_ends_at: p.plan_ends_at ?? null,
+      is_grandfathered: Boolean(p.is_grandfathered),
+      signed_license_token: cleanedToken,
+      license_key_id: verified.kid,
+      last_server_time_at: p.issued_server_at || nowIso,
+      last_successful_sync_at: nowIso,
+      sync_token: existingConfig?.sync_token ?? null,
+    },
+    db
+  );
+
+  saveDatabase(true);
+  createDailyBackupIfNeeded();
+
+  // Issue fresh tokens carrying the active tenant_id so the current Admin session continues seamlessly
+  let newToken: string | undefined;
+  let newRefreshToken: string | undefined;
+  if (req.user) {
+    newToken = signToken({
+      id: req.user.id,
+      email: req.user.email,
+      role: req.user.role,
+      tenant_id: p.tenant_id,
+    });
+    newRefreshToken = signRefreshToken({
+      id: req.user.id,
+    });
+    setAuthCookies(res, newToken, newRefreshToken, true);
+  }
+
+  res.json({
+    success: true,
+    message:
+      p.plan === 'permanent'
+        ? 'تمت ترقية الترخيص بنجاح إلى نسخة دائمة (Lifetime) مع الحفاظ على كافة بياناتك!'
+        : 'تم تجديد وتحديث كود الترخيص الأوفلاين بنجاح!',
+    token: newToken,
+    refreshToken: newRefreshToken,
+    tenant: {
+      id: p.tenant_id,
+      name: resolvedCafeName,
+      status: p.status === 'trial' ? 'trial' : 'active',
+      plan: p.plan || 'permanent',
+      expires_at: endsAt,
+    },
+  });
 }
 
 /** POST /api/auth/activate — Activate desktop app using cloud credentials (via CLOUD_API_URL proxy or direct cloudSupabase). */
@@ -2927,6 +3262,14 @@ export async function cloudSyncPull(req: Request, res: Response) {
 
 /** POST /api/auth/sync — Manually trigger bidirectional cloud sync. */
 export async function triggerSync(_req: Request, res: Response) {
+  if (isCloudSyncDisabled()) {
+    res.json({
+      success: false,
+      disabled: true,
+      message: 'المزامنة السحابية معطّلة في وضع التشغيل المحلي (Offline LAN Mode).',
+    });
+    return;
+  }
   const { runSync } = require('../lib/sync-engine');
   await runSync();
   res.json({

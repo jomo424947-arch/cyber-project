@@ -2,9 +2,11 @@ import { useState, useEffect } from 'react';
 import { Card } from './ui/Card';
 import { Button } from './ui/Button';
 import { useLanguage } from '../context/LanguageContext';
+import { useAuth } from '../context/AuthContext';
 
 export function SoftwareUpdateSection() {
   const { language } = useLanguage();
+  const { offlineEdition, cloudSyncDisabled } = useAuth();
   const isAr = language === 'ar';
 
   const [version, setVersion] = useState<string>('1.0.0');
@@ -21,6 +23,11 @@ export function SoftwareUpdateSection() {
     }
   }, []);
 
+  // Dedicated Offline LAN Edition & Local-Only mode never contact GitHub / internet for updates
+  if (offlineEdition || (isElectron && cloudSyncDisabled)) {
+    return null;
+  }
+
   const handleCheckUpdates = async () => {
     if (!window.electronAPI?.checkForUpdates) {
       setStatusType('info');
@@ -33,7 +40,7 @@ export function SoftwareUpdateSection() {
 
     try {
       const res = await window.electronAPI.checkForUpdates();
-      if (res?.status === 'dev-mode') {
+      if (res?.status === 'dev-mode' || res?.status === 'disabled-offline') {
         setStatusType('info');
         setStatusMessage(res.message || (isAr ? 'وضع التطوير (Development Mode)' : 'Development Mode'));
       } else if (res?.status === 'success') {

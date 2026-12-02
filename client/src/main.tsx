@@ -22,9 +22,16 @@ import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/600.css';
 import '@fontsource/jetbrains-mono/700.css';
 import App from './App';
+import { isLocalNetworkHost } from './services/http';
 
-// Load bundled 4MB Material Symbols font ONLY in offline Electron Desktop (Web/Android use fast 324KB Google CDN font)
-if (typeof window !== 'undefined' && (!!(window as any).electronAPI || window.location.protocol === 'file:')) {
+// Load bundled Material Symbols font in Electron Desktop AND on local LAN hosts (192.168.x.x / 10.x.x.x / PC-NAME)
+// so kitchen tablets, waiter phones, and partner laptops display all icons 100% offline with zero internet!
+if (
+  typeof window !== 'undefined' &&
+  (!!(window as any).electronAPI ||
+    window.location.protocol === 'file:' ||
+    isLocalNetworkHost(window.location.hostname))
+) {
   void import('material-symbols/outlined.css');
 }
 import { AuthProvider } from './context/AuthContext';

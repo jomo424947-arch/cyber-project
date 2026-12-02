@@ -52,6 +52,13 @@ export function getDbPath(): string {
   return path.join(getDataDir(), 'ccms.db');
 }
 
+/** Directory where rotating daily SQLite backups are stored. */
+export function getBackupsDir(): string {
+  const dir = path.join(getDataDir(), 'backups');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 // ─── Schema ──────────────────────────────────────────────────────────────────
 
 const SCHEMA = `
@@ -1619,6 +1626,9 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
   // Initial synchronous save after schema creation and migrations
   saveDatabaseSync();
 
+  // Create rotating daily local backup (keeps last 7 days safely on disk)
+  createDailyBackupIfNeeded();
+
   console.log(`[database] SQLite initialized → ${dbPath}`);
   return _db;
 }
@@ -1733,6 +1743,7 @@ export function saveDatabase(immediate = false): void {
  * Auto-save interval — ensures dirty data is persisted periodically.
  */
 let _saveInterval: ReturnType<typeof setInterval> | null = null;
+let _backupInterval: ReturnType<typeof setInterval> | null = null;
 
 export function startAutoSave(intervalMs = 5000): void {
   if (_saveInterval) return;
@@ -1741,6 +1752,13 @@ export function startAutoSave(intervalMs = 5000): void {
       saveDatabase();
     }
   }, intervalMs);
+  if (!_backupInterval) {
+    // Check once every 6 hours so long-running café PCs still get fresh daily backups
+    _backupInterval = setInterval(() => {
+      createDailyBackupIfNeeded();
+    }, 6 * 60 * 60 * 1000);
+    _backupInterval.unref?.();
+  }
 }
 
 export function stopAutoSave(): void {
@@ -1748,7 +1766,134 @@ export function stopAutoSave(): void {
     clearInterval(_saveInterval);
     _saveInterval = null;
   }
+  if (_backupInterval) {
+    clearInterval(_backupInterval);
+    _backupInterval = null;
+  }
   flushDatabaseSync();
+}
+
+// ─── Local Backup & Restore Utilities ─────────────────────────────────────────
+
+const MAX_DAILY_BACKUPS = 7;
+const SQLITE_HEADER_MAGIC = 'SQLite format 3\0';
+
+/** Creates a daily backup `ccms-YYYY-MM-DD.db` if today's backup does not exist, pruning old ones. */
+export function createDailyBackupIfNeeded(): string | null {
+  if (!_db || process.env.VITEST === 'true' || process.env.NODE_ENV === 'test') return null;
+  try {
+    const backupsDir = getBackupsDir();
+    const today = new Date().toISOString().slice(0, 10);
+    const targetPath = path.join(backupsDir, `ccms-${today}.db`);
+
+    if (!fs.existsSync(targetPath)) {
+      const data = _db.export();
+      const tmpPath = `${targetPath}.tmp`;
+      fs.writeFileSync(tmpPath, Buffer.from(data));
+      fs.renameSync(tmpPath, targetPath);
+      console.log(`[database] Daily backup saved → ${targetPath}`);
+    }
+
+    // Rotate old daily backups beyond MAX_DAILY_BACKUPS
+    const files = fs
+      .readdirSync(backupsDir)
+      .filter((f) => /^ccms-\d{4}-\d{2}-\d{2}\.db$/.test(f))
+      .sort()
+      .reverse();
+
+    for (const stale of files.slice(MAX_DAILY_BACKUPS)) {
+      try {
+        fs.unlinkSync(path.join(backupsDir, stale));
+      } catch {
+        // ignore
+      }
+    }
+
+    return targetPath;
+  } catch (err: any) {
+    console.warn('[database] Daily backup skipped:', err?.message || err);
+    return null;
+  }
+}
+
+/** Lists existing local backups sorted newest-first. */
+export function listLocalBackups(): Array<{ filename: string; sizeBytes: number; modifiedAt: string }> {
+  try {
+    const backupsDir = getBackupsDir();
+    return fs
+      .readdirSync(backupsDir)
+      .filter((f) => f.endsWith('.db'))
+      .map((filename) => {
+        const st = fs.statSync(path.join(backupsDir, filename));
+        return {
+          filename,
+          sizeBytes: st.size,
+          modifiedAt: st.mtime.toISOString(),
+        };
+      })
+      .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+  } catch {
+    return [];
+  }
+}
+
+/** Exports the current live SQLite database into a consistent binary Buffer. */
+export function exportDatabaseBuffer(): Buffer {
+  if (!_db) throw new Error('Database not initialized.');
+  flushDatabaseSync();
+  return Buffer.from(_db.export());
+}
+
+/**
+ * Safely restores a SQLite database from a binary buffer (after validating magic bytes
+ * and backing up the current database to `pre-restore-*.db`).
+ */
+export async function restoreDatabaseFromBuffer(buffer: Buffer): Promise<void> {
+  if (!buffer || buffer.length < 100) {
+    throw new Error('ملف النسخة الاحتياطية غير صالح أو فارغ.');
+  }
+  const magic = buffer.subarray(0, 16).toString('utf8');
+  if (magic !== SQLITE_HEADER_MAGIC) {
+    throw new Error('الملف المحدد ليس قاعدة بيانات SQLite صالحة.');
+  }
+
+  // Validate that sql.js can actually open and query the incoming database before swapping
+  const SQL = await initSqlJs();
+  const candidateDb = new SQL.Database(new Uint8Array(buffer));
+  try {
+    const check = candidateDb.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='users'");
+    if (!check.length || !check[0].values.length) {
+      candidateDb.close();
+      throw new Error('قاعدة البيانات المختارة لا تحتوي على جداول نظام CCMS.');
+    }
+  } catch (err) {
+    try { candidateDb.close(); } catch {}
+    throw err;
+  }
+
+  // Save a safety pre-restore snapshot of current DB
+  try {
+    if (_db) {
+      const backupsDir = getBackupsDir();
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      fs.writeFileSync(path.join(backupsDir, `pre-restore-${stamp}.db`), Buffer.from(_db.export()));
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // Atomically replace on-disk DB file and swap live in-memory instance
+  const dbPath = getDbPath();
+  const tmpPath = `${dbPath}.restore.tmp`;
+  fs.writeFileSync(tmpPath, buffer);
+  fs.renameSync(tmpPath, dbPath);
+
+  if (_db) {
+    try { _db.close(); } catch {}
+  }
+  _db = candidateDb;
+  _isDirty = false;
+  console.log(`[database] Database restored safely → ${dbPath}`);
 }
 
 // ─── Authoritative Tenant Configuration Helpers ──────────────────────────────

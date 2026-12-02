@@ -9,6 +9,7 @@ import { Select } from '../components/ui/Select';
 import { AddCafeModal } from '../components/AddCafeModal';
 import { useAsync } from '../hooks/useAsync';
 import { usePolling } from '../hooks/usePolling';
+import { useKitchenEvents } from '../hooks/useKitchenEvents';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { LiveSessionTimer } from '../components/LiveSessionTimer';
 import { useToast } from '../context/ToastContext';
@@ -55,8 +56,9 @@ export default function RoomsPage() {
     };
   }, []);
 
-  // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
+  // Auto-poll every 15 seconds + instant SSE refresh across all LAN devices
   usePolling(refetch, 15000);
+  useKitchenEvents({ onRefresh: refetch });
 
   const activeByDevice = useMemo(() => {
     const map = new Map<string, Session>();

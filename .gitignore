@@ -15,7 +15,9 @@ client/dist/
 server/dist/
 client/build-dist/
 client/release/
+client/release-offline/
 client/electron/server/
+client/electron/edition.json
 release/
 build-dist/
 *.exe

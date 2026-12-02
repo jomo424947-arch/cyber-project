@@ -7,6 +7,7 @@ import {
 import { isLicenseEnforcementV2Enabled } from '../lib/env';
 import {
   evaluateLocalOfflineLicense,
+  verifyOfflineHardwareBinding,
   type LocalLicenseEvaluation,
 } from '../lib/license-service';
 import { DEFAULT_LICENSING_CONFIG, type LicensingConfig } from '../lib/settings-service';
@@ -121,7 +122,7 @@ export function licenseCheck(req: Request, res: Response, next: NextFunction) {
     return next();
   }
 
-  const exemptPaths = ['/health'];
+  const exemptPaths = ['/health', '/api/network/ping'];
   if (exemptPaths.includes(req.path) || exemptPaths.includes(req.originalUrl)) {
     return next();
   }
@@ -160,6 +161,17 @@ export function licenseCheck(req: Request, res: Response, next: NextFunction) {
           error: {
             message: 'Your subscription has expired. Please renew your license to continue.',
             code: 'LICENSE_EXPIRED',
+          },
+        });
+      }
+
+      // Enforce Ed25519 signature & hardware Machine ID binding for offline-activated installs
+      const binding = verifyOfflineHardwareBinding(config);
+      if (!binding.ok) {
+        return res.status(402).json({
+          error: {
+            message: binding.message,
+            code: binding.code,
           },
         });
       }

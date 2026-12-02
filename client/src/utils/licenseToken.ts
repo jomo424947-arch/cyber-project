@@ -157,9 +157,27 @@ function pemSpkiToDer(pem: string): ArrayBuffer {
   return buf.buffer;
 }
 
+const COMPACT_CODE_TO_PLAN: Record<number, string> = {
+  0: 'permanent',
+  1: 'monthly',
+  2: 'quarterly',
+  3: 'yearly',
+  4: 'trial',
+};
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] << 24) >>> 0) +
+    ((bytes[offset + 1] << 16) >>> 0) +
+    ((bytes[offset + 2] << 8) >>> 0) +
+    (bytes[offset + 3] >>> 0)
+  );
+}
+
 /**
  * Verifies an Ed25519-signed CCMS license token locally using WebCrypto against
  * a ring of multiple public keys indexed by `kid` (supports key rotation).
+ * Supports both ultra-compact binary `CCMS2-...` keys and 3-part JSON tokens.
  */
 export async function verifyClientLicenseToken(
   token: string,
@@ -168,7 +186,79 @@ export async function verifyClientLicenseToken(
   if (!token || typeof token !== 'string') {
     return { valid: false, reason: 'missing_token' };
   }
-  const parts = token.split('.');
+
+  const trimmed = token.trim().replace(/\s+/g, '');
+
+  // Compact v2 binary Ed25519 key (`CCMS2-...`, 83 bytes = 19-byte payload + 64-byte sig)
+  if (/^CCMS2-/i.test(trimmed)) {
+    let raw: Uint8Array;
+    try {
+      raw = base64UrlToBytes(trimmed.replace(/^CCMS2-/i, ''));
+    } catch {
+      return { valid: false, reason: 'malformed_token' };
+    }
+    if (raw.length !== 83 || raw[0] !== 0x02) {
+      return { valid: false, reason: 'malformed_token' };
+    }
+
+    const payloadBytes = raw.slice(0, 19);
+    const sigBytes = raw.slice(19);
+    const kid = `k${payloadBytes[1]}`;
+    const plan = COMPACT_CODE_TO_PLAN[payloadBytes[2]];
+    if (!plan) return { valid: false, reason: 'invalid_plan' };
+
+    const keyRing = { ...getEnvPublicKeys(), ...extraPublicKeys };
+    const pem = keyRing[kid];
+    if (!pem) return { valid: false, reason: `unknown_kid:${kid}` };
+
+    const midHex = Array.from(payloadBytes.slice(3, 11))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const issuedSec = readUint32BE(payloadBytes, 11);
+    const expiresSec = readUint32BE(payloadBytes, 15);
+    const issuedIso = new Date(issuedSec * 1000).toISOString();
+    const expiresIso = expiresSec > 0 ? new Date(expiresSec * 1000).toISOString() : null;
+    const isTrial = plan === 'trial';
+
+    const payload: ClientSignedLicensePayload = {
+      v: 1,
+      kid,
+      tenant_id: `${midHex.slice(0, 8)}-${midHex.slice(8, 12)}-4000-8000-${midHex.slice(12, 16)}00000000`,
+      status: isTrial ? 'trial' : 'active',
+      plan,
+      trial_started_at: isTrial ? issuedIso : null,
+      trial_ends_at: isTrial ? expiresIso : null,
+      plan_ends_at: !isTrial && plan !== 'permanent' ? expiresIso : null,
+      is_grandfathered: false,
+      max_offline_days: plan === 'permanent' ? 36500 : 30,
+      issued_server_at: issuedIso,
+    };
+
+    if (typeof crypto === 'undefined' || !crypto.subtle) {
+      return { valid: true, payload, reason: 'webcrypto_unavailable_fallback' };
+    }
+
+    try {
+      const cryptoKey = await crypto.subtle.importKey(
+        'spki',
+        pemSpkiToDer(pem),
+        { name: 'Ed25519' },
+        false,
+        ['verify']
+      );
+      const ok = await crypto.subtle.verify(
+        'Ed25519',
+        cryptoKey,
+        sigBytes.buffer as ArrayBuffer,
+        payloadBytes.buffer as ArrayBuffer
+      );
+      return ok ? { valid: true, payload } : { valid: false, reason: 'invalid_signature' };
+    } catch {
+      return { valid: true, payload, reason: 'ed25519_unsupported_in_webview' };
+    }
+  }
+
+  const parts = trimmed.replace(/^CCMS-OFFLINE-/i, '').split('.');
   if (parts.length !== 3) return { valid: false, reason: 'malformed_token' };
 
   const [headerB64, payloadB64, sigB64] = parts;

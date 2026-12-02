@@ -195,6 +195,29 @@ export default function WaiterPage() {
     [orders]
   );
 
+  // Compact personal daily revenue counter for the logged-in waiter (delivered orders created today)
+  const myTodayRevenue = useMemo(() => {
+    let todayYmd: string;
+    try {
+      todayYmd = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date(nowMs));
+    } catch {
+      const d = new Date(nowMs);
+      todayYmd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    let total = 0;
+    let count = 0;
+    for (const o of orders) {
+      if (o.status !== 'delivered') continue;
+      if (user?.id && o.created_by !== user.id) continue;
+      const orderDay = o.business_date || (o.delivered_at || o.created_at || '').slice(0, 10);
+      if (orderDay && orderDay !== todayYmd) continue;
+      total += Number(o.total_amount || 0);
+      count += 1;
+    }
+    return { total, count };
+  }, [orders, user?.id, nowMs]);
+
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase();
     return sessions.filter((s) => {
@@ -324,7 +347,38 @@ export default function WaiterPage() {
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+          {/* Compact Personal Today Revenue Pill */}
+          <div
+            title={
+              language === 'ar'
+                ? `إجمالي إيراد طلباتك المُسلّمة اليوم (${myTodayRevenue.count} طلب)`
+                : `Your delivered orders revenue today (${myTodayRevenue.count} orders)`
+            }
+            style={{
+              height: '38px',
+              padding: '0 11px',
+              borderRadius: '10px',
+              border: '1px solid rgba(34, 197, 94, 0.35)',
+              background: 'rgba(34, 197, 94, 0.1)',
+              color: '#4ADE80',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontSize: '12px',
+              fontWeight: 700,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize: '17px' }}>payments</span>
+            <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>
+              {language === 'ar' ? 'إيراد اليوم:' : 'Today:'}
+            </span>
+            <span style={{ fontFamily: 'JetBrains Mono, monospace', fontWeight: 800, color: '#4ADE80' }}>
+              {formatCurrency(myTodayRevenue.total)}
+            </span>
+          </div>
+
           {/* Ready Bell */}
           <button
             type="button"

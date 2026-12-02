@@ -1,11 +1,15 @@
 const path = require('path');
 const os = require('os');
 
-const tempOutputDir = path.join(os.tmpdir(), 'ccms-dist-output');
+const isOfflineEdition = process.env.OFFLINE_EDITION === 'true';
+const tempOutputDir = path.join(
+  os.tmpdir(),
+  isOfflineEdition ? 'ccms-dist-offline-output' : 'ccms-dist-output'
+);
 
 module.exports = {
-  appId: 'com.ccms.gaminglounge',
-  productName: 'CCMS',
+  appId: isOfflineEdition ? 'com.ccms.gaminglounge.offline' : 'com.ccms.gaminglounge',
+  productName: isOfflineEdition ? 'CCMS Offline LAN' : 'CCMS',
   extraMetadata: {
     version: require('./package.json').version,
   },
@@ -26,27 +30,36 @@ module.exports = {
     'electron/**/*',
     'build/**/*',
   ],
-  publish: [
-    {
-      provider: 'github',
-      owner: 'jomo424947-arch',
-      repo: 'cyber-project',
-      releaseType: 'release',
-    },
-  ],
+  // Offline Edition is completely isolated from GitHub Releases / Auto-Updater
+  publish: isOfflineEdition
+    ? null
+    : [
+        {
+          provider: 'github',
+          owner: 'jomo424947-arch',
+          repo: 'cyber-project',
+          releaseType: 'release',
+        },
+      ],
   win: {
     target: ['nsis'],
     icon: 'build/icon.ico',
   },
   nsis: {
     oneClick: false,
+    // Offline Edition elevates cleanly during Setup so Windows Firewall LAN rules succeed automatically
+    perMachine: isOfflineEdition,
+    allowElevation: true,
     allowToChangeInstallationDirectory: true,
+    include: 'build/installer.nsh',
     installerIcon: 'build/icon.ico',
     uninstallerIcon: 'build/icon.ico',
     installerHeaderIcon: 'build/icon.ico',
     createDesktopShortcut: true,
     createStartMenuShortcut: true,
-    shortcutName: 'CCMS',
-    artifactName: 'CCMS-Setup-${version}.${ext}',
+    shortcutName: isOfflineEdition ? 'CCMS Offline LAN' : 'CCMS',
+    artifactName: isOfflineEdition
+      ? 'CCMS-Offline-LAN-Setup-${version}.${ext}'
+      : 'CCMS-Setup-${version}.${ext}',
   },
 };

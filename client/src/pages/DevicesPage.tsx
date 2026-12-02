@@ -7,6 +7,7 @@ import { Modal } from '../components/ui/Modal';
 import { Button } from '../components/ui/Button';
 import { useAsync } from '../hooks/useAsync';
 import { usePolling } from '../hooks/usePolling';
+import { useKitchenEvents } from '../hooks/useKitchenEvents';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
@@ -38,8 +39,9 @@ export default function DevicesPage() {
     return { devices, sessions, rooms, tables };
   }, []);
 
-  // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
+  // Auto-poll every 15 seconds + instant SSE refresh across all LAN devices
   usePolling(refetch, 15000);
+  useKitchenEvents({ onRefresh: refetch });
 
   // Map device_id → active session for the live timer.
   const activeByDevice = useMemo(() => {
