@@ -65,9 +65,13 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
 
   useEffect(() => {
     let mounted = true;
+    let lastShiftFetchAt = 0;
     const shouldManageShift = currentShift === undefined;
-    const fetchShift = () => {
+    const fetchShift = (force = false) => {
       if (!shouldManageShift) return;
+      const now = Date.now();
+      if (!force && now - lastShiftFetchAt < 10_000) return;
+      lastShiftFetchAt = now;
       dataService.getActiveShift()
         .then((s) => {
           if (mounted) setActiveShift(s);
@@ -75,25 +79,26 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
         .catch(() => { });
     };
 
+    const handleShiftChanged = () => fetchShift(true);
     const handleFocus = () => {
-      fetchShift();
-      refreshActivationStatus();
+      fetchShift(false);
+      void refreshActivationStatus(false);
     };
 
-    fetchShift();
-    refreshActivationStatus();
-    window.addEventListener('shift-changed', fetchShift);
+    fetchShift(true);
+    void refreshActivationStatus(false);
+    window.addEventListener('shift-changed', handleShiftChanged);
     window.addEventListener('focus', handleFocus);
 
     const interval = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-        fetchShift();
+        fetchShift(true);
       }
     }, 60000);
 
     return () => {
       mounted = false;
-      window.removeEventListener('shift-changed', fetchShift);
+      window.removeEventListener('shift-changed', handleShiftChanged);
       window.removeEventListener('focus', handleFocus);
       clearInterval(interval);
     };
@@ -141,7 +146,6 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
             justifyContent: 'space-between',
             padding: '0 32px',
             borderBottom: '1px solid var(--border-default)',
-            backdropFilter: 'blur(16px)',
             background: 'var(--header-bg)',
             boxShadow: 'var(--shadow-card)',
           }}
@@ -440,7 +444,6 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
             paddingLeft: '14px',
             paddingRight: '14px',
             borderBottom: '1px solid var(--border-default)',
-            backdropFilter: 'blur(16px)',
             background: 'var(--header-bg)',
             boxShadow: 'var(--shadow-card)',
           }}

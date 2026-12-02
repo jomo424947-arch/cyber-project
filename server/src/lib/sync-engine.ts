@@ -2,6 +2,7 @@ import { cloudSupabase } from './cloud-supabase';
 import {
   getDb,
   saveDatabase,
+  setSuppressSave,
   getActiveTenantId,
   getActiveTenantConfig,
   updateActiveTenantStatus,
@@ -14,6 +15,7 @@ import { getCommercialConfig, getLicensingConfig } from './settings-service';
 
 let _syncInterval: ReturnType<typeof setInterval> | null = null;
 let _isSyncing = false;
+let _pendingImmediatePush = false;
 let _immediateSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let _cloudSseController: AbortController | null = null;
 let _cloudSseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -23,6 +25,9 @@ let _cloudSseToken = '';
 let _lightPullTimer: ReturnType<typeof setTimeout> | null = null;
 let _isLightPulling = false;
 let _lastFullSyncAt = 0;
+let _lastKitchenSyncAt = 0;
+let _consecutiveCloudFailures = 0;
+let _lastCloudFailureAt = 0;
 
 /**
  * Fetches all rows from a Supabase query using .range() pagination so tables
@@ -438,7 +443,7 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       }),
     ]);
 
-    applyCloudSnapshotToSqlite(db, tenantId, {
+    const didMutate = applyCloudSnapshotToSqlite(db, tenantId, {
       users: usersRes.data,
       devices: devicesRes.data,
       customers: customersRes.data,
@@ -481,20 +486,88 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       monthly_closings: lastClosingSynced,
     });
 
-    saveDatabase();
+    if (didMutate) {
+      saveDatabase();
+    }
     console.log(`[sync] Successfully pulled parallel updates from cloud for tenant: ${tenantId}.`);
   } catch (err: any) {
     console.error('[sync] Error pulling from cloud:', err.message);
   }
 }
 
-/** Applies a pulled cloud dataset (direct Supabase or Cloud Proxy API) into local SQLite safely. */
+/**
+ * Applies a pulled cloud dataset (direct Supabase or Cloud Proxy API) into local SQLite safely.
+ * Wrapped in a single SQLite transaction with O(1) pending-sync Set lookups and reused prepared
+ * statements so thousands of rows commit in milliseconds without freezing the event loop.
+ * Returns true if any rows were applied.
+ */
 function applyCloudSnapshotToSqlite(
   db: ReturnType<typeof getDb>,
   tenantId: string,
   snap: PulledCloudSnapshot,
   wm: Record<string, string | null> = {}
-): void {
+): boolean {
+  const hasAnyRows =
+    (snap.users?.length ?? 0) > 0 ||
+    (snap.devices?.length ?? 0) > 0 ||
+    (snap.customers?.length ?? 0) > 0 ||
+    (snap.product_categories?.length ?? 0) > 0 ||
+    (snap.products?.length ?? 0) > 0 ||
+    (snap.rooms?.length ?? 0) > 0 ||
+    (snap.cafe_tables?.length ?? 0) > 0 ||
+    (snap.shifts?.length ?? 0) > 0 ||
+    (snap.sessions?.length ?? 0) > 0 ||
+    (snap.invoices?.length ?? 0) > 0 ||
+    (snap.reservations?.length ?? 0) > 0 ||
+    (snap.shift_expenses?.length ?? 0) > 0 ||
+    (snap.kitchen_orders?.length ?? 0) > 0 ||
+    (snap.kitchen_order_items?.length ?? 0) > 0 ||
+    (snap.session_orders?.length ?? 0) > 0 ||
+    (snap.standalone_orders?.length ?? 0) > 0 ||
+    (snap.session_transfers?.length ?? 0) > 0 ||
+    (snap.session_pauses?.length ?? 0) > 0 ||
+    (snap.product_stock_logs?.length ?? 0) > 0 ||
+    (snap.monthly_closings?.length ?? 0) > 0;
+
+  if (!hasAnyRows) {
+    return false;
+  }
+
+  // Preload all unsynced sync_queue keys once (O(1) lookup replaces 2 SQL queries per row)
+  const pendingQueueKeys = new Set<string>();
+  try {
+    const qStmt = db.prepare('SELECT table_name, record_id FROM sync_queue WHERE synced = 0');
+    while (qStmt.step()) {
+      const row = qStmt.getAsObject();
+      if (row.table_name && row.record_id) {
+        pendingQueueKeys.add(`${row.table_name}:${row.record_id}`);
+      }
+    }
+    qStmt.free();
+  } catch { }
+
+  const unsyncedIdsCache = new Map<string, Set<string>>();
+  const getUnsyncedIds = (tableName: string): Set<string> => {
+    let set = unsyncedIdsCache.get(tableName);
+    if (set) return set;
+    set = new Set<string>();
+    try {
+      const s = db.prepare(`SELECT id FROM "${tableName}" WHERE synced = 0`);
+      while (s.step()) {
+        const r = s.getAsObject();
+        if (r.id !== undefined && r.id !== null) set.add(String(r.id));
+      }
+      s.free();
+    } catch { }
+    unsyncedIdsCache.set(tableName, set);
+    return set;
+  };
+
+  const isPendingFast = (tableName: string, recordId: string): boolean => {
+    if (pendingQueueKeys.has(`${tableName}:${recordId}`)) return true;
+    return getUnsyncedIds(tableName).has(recordId);
+  };
+
   const lastUsersSynced = wm.users ?? getLastSyncedAt('users', tenantId);
   const lastDevicesSynced = wm.devices ?? getLastSyncedAt('devices', tenantId);
   const lastCustSynced = wm.customers ?? getLastSyncedAt('customers', tenantId);
@@ -536,252 +609,325 @@ function applyCloudSnapshotToSqlite(
   const stockLogsRes = { data: snap.product_stock_logs };
   const closingsRes = { data: snap.monthly_closings };
 
-  const safeRow = (table: string, id: string, fn: () => void): boolean => {
+  let appliedCount = 0;
+
+  const execPreparedSafe = (
+    stmt: ReturnType<typeof db.prepare>,
+    params: any[],
+    table: string,
+    id: string
+  ): boolean => {
     try {
-      fn();
+      stmt.bind(params);
+      stmt.step();
+      appliedCount++;
       return true;
     } catch (err: any) {
       console.warn(`[sync] Row upsert skipped (${table}:${id}):`, err?.message || err);
       return false;
+    } finally {
+      try { stmt.reset(); } catch { }
     }
   };
 
-    // 0. Process users
-    const users = usersRes.data;
-    if (users && users.length > 0) {
-      let maxUpdated = lastUsersSynced || '';
+  const nowIso = new Date().toISOString();
+
+  setSuppressSave(true);
+  let inTx = false;
+  try {
+    db.run('BEGIN IMMEDIATE;');
+    inTx = true;
+
+  // 0. Process users
+  const users = usersRes.data;
+  if (users && users.length > 0) {
+    let maxUpdated = lastUsersSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO users (id, email, full_name, role, tenant_id, created_at, updated_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           email = excluded.email,
+           full_name = excluded.full_name,
+           role = excluded.role,
+           tenant_id = excluded.tenant_id,
+           updated_at = excluded.updated_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const u of users) {
-        if (isLocalRecordPendingSync('users', u.id)) continue;
-        safeRow('users', u.id, () => {
-          db.run(
-            `INSERT INTO users (id, email, full_name, role, tenant_id, created_at, updated_at, synced, synced_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-             ON CONFLICT(id) DO UPDATE SET
-               email = excluded.email,
-               full_name = excluded.full_name,
-               role = excluded.role,
-               tenant_id = excluded.tenant_id,
-               updated_at = excluded.updated_at,
-               synced = 1,
-               synced_at = datetime('now')`,
-            [
-              u.id,
-              u.email,
-              u.full_name || null,
-              u.role || 'staff',
-              tenantId,
-              u.created_at || new Date().toISOString(),
-              u.updated_at || new Date().toISOString(),
-            ]
-          );
-        });
+        if (isPendingFast('users', u.id)) continue;
+        execPreparedSafe(stmt, [
+          u.id,
+          u.email,
+          u.full_name || null,
+          u.role || 'staff',
+          tenantId,
+          u.created_at || nowIso,
+          u.updated_at || nowIso,
+        ], 'users', u.id);
         if (u.updated_at && u.updated_at > maxUpdated) maxUpdated = u.updated_at;
       }
-      if (maxUpdated) setLastSyncedAt('users', tenantId, maxUpdated);
+    } finally {
+      stmt.free();
     }
+    if (maxUpdated) setLastSyncedAt('users', tenantId, maxUpdated);
+  }
 
-    // 1. Process devices
-    const devices = devicesRes.data;
-    if (devices && devices.length > 0) {
-      let maxUpdated = lastDevicesSynced || '';
+  // 1. Process devices
+  const devices = devicesRes.data;
+  if (devices && devices.length > 0) {
+    let maxUpdated = lastDevicesSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO devices (id, name, type, status, specs, hourly_rate, hourly_rate_multi, archived, tenant_id, created_at, updated_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           type = excluded.type,
+           status = excluded.status,
+           specs = excluded.specs,
+           hourly_rate = excluded.hourly_rate,
+           hourly_rate_multi = excluded.hourly_rate_multi,
+           archived = excluded.archived,
+           tenant_id = excluded.tenant_id,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const d of devices) {
-        if (isLocalRecordPendingSync('devices', d.id)) continue;
-        db.run(
-          `INSERT INTO devices (id, name, type, status, specs, hourly_rate, hourly_rate_multi, archived, tenant_id, created_at, updated_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name,
-             type = excluded.type,
-             status = excluded.status,
-             specs = excluded.specs,
-             hourly_rate = excluded.hourly_rate,
-             hourly_rate_multi = excluded.hourly_rate_multi,
-             archived = excluded.archived,
-             tenant_id = excluded.tenant_id,
-             created_at = excluded.created_at,
-             updated_at = excluded.updated_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            d.id,
-            d.name,
-            d.type || 'pc',
-            d.status || 'available',
-            d.specs ? (typeof d.specs === 'string' ? d.specs : JSON.stringify(d.specs)) : null,
-            Number(d.hourly_rate) || 0,
-            Number(d.hourly_rate_multi) || Number(d.hourly_rate) || 0,
-            d.archived ? 1 : 0,
-            tenantId,
-            d.created_at || new Date().toISOString(),
-            d.updated_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('devices', d.id)) continue;
+        execPreparedSafe(stmt, [
+          d.id,
+          d.name,
+          d.type || 'pc',
+          d.status || 'available',
+          d.specs ? (typeof d.specs === 'string' ? d.specs : JSON.stringify(d.specs)) : null,
+          Number(d.hourly_rate) || 0,
+          Number(d.hourly_rate_multi) || Number(d.hourly_rate) || 0,
+          d.archived ? 1 : 0,
+          tenantId,
+          d.created_at || nowIso,
+          d.updated_at || nowIso,
+        ], 'devices', d.id);
         if (d.updated_at && d.updated_at > maxUpdated) maxUpdated = d.updated_at;
       }
-      if (maxUpdated) setLastSyncedAt('devices', tenantId, maxUpdated);
+    } finally {
+      stmt.free();
     }
+    if (maxUpdated) setLastSyncedAt('devices', tenantId, maxUpdated);
+  }
 
-    // 2. Process customers
-    const customers = customersRes.data;
-    if (customers && customers.length > 0) {
-      let maxCreated = lastCustSynced || '';
+  // 2. Process customers
+  const customers = customersRes.data;
+  if (customers && customers.length > 0) {
+    let maxCreated = lastCustSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO customers (id, username, name, phone, email, tenant_id, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           username = excluded.username,
+           name = excluded.name,
+           phone = excluded.phone,
+           email = excluded.email,
+           tenant_id = excluded.tenant_id,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const c of customers) {
-        if (isLocalRecordPendingSync('customers', c.id)) continue;
-        db.run(
-          `INSERT INTO customers (id, username, name, phone, email, tenant_id, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             username = excluded.username,
-             name = excluded.name,
-             phone = excluded.phone,
-             email = excluded.email,
-             tenant_id = excluded.tenant_id,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [c.id, c.username || null, c.name, c.phone || null, c.email || null, tenantId, c.created_at || new Date().toISOString()]
-        );
+        if (isPendingFast('customers', c.id)) continue;
+        execPreparedSafe(stmt, [
+          c.id, c.username || null, c.name, c.phone || null, c.email || null, tenantId, c.created_at || nowIso,
+        ], 'customers', c.id);
         if (c.created_at && c.created_at > maxCreated) maxCreated = c.created_at;
       }
-      if (maxCreated) setLastSyncedAt('customers', tenantId, maxCreated);
+    } finally {
+      stmt.free();
     }
+    if (maxCreated) setLastSyncedAt('customers', tenantId, maxCreated);
+  }
 
-    // 2b. Process product_categories (must precede products due to FK)
-    const categories = categoriesRes.data;
-    if (categories && categories.length > 0) {
-      let maxUpdated = lastCatSynced || '';
-      for (const cat of categories) {
-        if (isLocalRecordPendingSync('product_categories', cat.id)) continue;
-        upsertCloudCategoryReconcilingDuplicate(db, tenantId, cat);
-        if (cat.updated_at && cat.updated_at > maxUpdated) maxUpdated = cat.updated_at;
-      }
-      if (maxUpdated) setLastSyncedAt('product_categories', tenantId, maxUpdated);
+  // 2b. Process product_categories (must precede products due to FK)
+  const categories = categoriesRes.data;
+  if (categories && categories.length > 0) {
+    let maxUpdated = lastCatSynced || '';
+    for (const cat of categories) {
+      if (isPendingFast('product_categories', cat.id)) continue;
+      upsertCloudCategoryReconcilingDuplicate(db, tenantId, cat);
+      appliedCount++;
+      if (cat.updated_at && cat.updated_at > maxUpdated) maxUpdated = cat.updated_at;
     }
+    if (maxUpdated) setLastSyncedAt('product_categories', tenantId, maxUpdated);
+  }
 
-    // 3. Process products
-    const products = productsRes.data;
-    if (products && products.length > 0) {
+  // 3. Process products
+  const products = productsRes.data;
+  if (products && products.length > 0) {
+    const stmt = db.prepare(
+      `INSERT INTO products (id, name, price, cost_price, stock, category_id, is_available, tenant_id, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           price = excluded.price,
+           cost_price = excluded.cost_price,
+           stock = excluded.stock,
+           category_id = excluded.category_id,
+           is_available = excluded.is_available,
+           tenant_id = excluded.tenant_id,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const p of products) {
-        if (isLocalRecordPendingSync('products', p.id)) continue;
-        db.run(
-          `INSERT INTO products (id, name, price, cost_price, stock, category_id, is_available, tenant_id, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name,
-             price = excluded.price,
-             cost_price = excluded.cost_price,
-             stock = excluded.stock,
-             category_id = excluded.category_id,
-             is_available = excluded.is_available,
-             tenant_id = excluded.tenant_id,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            p.id,
-            p.name,
-            Number(p.price) || 0,
-            p.cost_price !== null && p.cost_price !== undefined ? Number(p.cost_price) : null,
-            Number(p.stock) || 0,
-            p.category_id || null,
-            p.is_available === false ? 0 : 1,
-            tenantId,
-            p.created_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('products', p.id)) continue;
+        execPreparedSafe(stmt, [
+          p.id,
+          p.name,
+          Number(p.price) || 0,
+          p.cost_price !== null && p.cost_price !== undefined ? Number(p.cost_price) : null,
+          Number(p.stock) || 0,
+          p.category_id || null,
+          p.is_available === false ? 0 : 1,
+          tenantId,
+          p.created_at || nowIso,
+        ], 'products', p.id);
       }
-      setLastSyncedAt('products', tenantId, new Date().toISOString());
+    } finally {
+      stmt.free();
     }
+    setLastSyncedAt('products', tenantId, nowIso);
+  }
 
-    // 4. Process rooms
-    const rooms = roomsRes.data;
-    if (rooms && rooms.length > 0) {
-      let maxUpdated = lastRoomSynced || '';
+  // 4. Process rooms
+  const rooms = roomsRes.data;
+  if (rooms && rooms.length > 0) {
+    let maxUpdated = lastRoomSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO rooms (id, name, icon, device_id, tenant_id, created_at, updated_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           icon = excluded.icon,
+           device_id = excluded.device_id,
+           tenant_id = excluded.tenant_id,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const rm of rooms) {
-        if (isLocalRecordPendingSync('rooms', rm.id)) continue;
-        db.run(
-          `INSERT INTO rooms (id, name, icon, device_id, tenant_id, created_at, updated_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name,
-             icon = excluded.icon,
-             device_id = excluded.device_id,
-             tenant_id = excluded.tenant_id,
-             created_at = excluded.created_at,
-             updated_at = excluded.updated_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            rm.id,
-            rm.name,
-            rm.icon || 'sports_esports',
-            rm.device_id || null,
-            tenantId,
-            rm.created_at || new Date().toISOString(),
-            rm.updated_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('rooms', rm.id)) continue;
+        execPreparedSafe(stmt, [
+          rm.id,
+          rm.name,
+          rm.icon || 'sports_esports',
+          rm.device_id || null,
+          tenantId,
+          rm.created_at || nowIso,
+          rm.updated_at || nowIso,
+        ], 'rooms', rm.id);
         if (rm.updated_at && rm.updated_at > maxUpdated) maxUpdated = rm.updated_at;
       }
-      if (maxUpdated) setLastSyncedAt('rooms', tenantId, maxUpdated);
+    } finally {
+      stmt.free();
     }
+    if (maxUpdated) setLastSyncedAt('rooms', tenantId, maxUpdated);
+  }
 
-    // 4b. Process cafe_tables
-    const cafeTables = cafeTablesRes.data;
-    if (cafeTables && cafeTables.length > 0) {
-      let maxUpdated = lastTableSynced || '';
+  // 4b. Process cafe_tables
+  const cafeTables = cafeTablesRes.data;
+  if (cafeTables && cafeTables.length > 0) {
+    let maxUpdated = lastTableSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO cafe_tables (id, table_number, name, capacity, device_id, tenant_id, created_at, updated_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           table_number = excluded.table_number,
+           name = excluded.name,
+           capacity = excluded.capacity,
+           device_id = excluded.device_id,
+           tenant_id = excluded.tenant_id,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const ct of cafeTables) {
-        if (isLocalRecordPendingSync('cafe_tables', ct.id)) continue;
-        db.run(
-          `INSERT INTO cafe_tables (id, table_number, name, capacity, device_id, tenant_id, created_at, updated_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             table_number = excluded.table_number,
-             name = excluded.name,
-             capacity = excluded.capacity,
-             device_id = excluded.device_id,
-             tenant_id = excluded.tenant_id,
-             created_at = excluded.created_at,
-             updated_at = excluded.updated_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            ct.id,
-            ct.table_number,
-            ct.name,
-            Number(ct.capacity) || 4,
-            ct.device_id || null,
-            tenantId,
-            ct.created_at || new Date().toISOString(),
-            ct.updated_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('cafe_tables', ct.id)) continue;
+        execPreparedSafe(stmt, [
+          ct.id,
+          ct.table_number,
+          ct.name,
+          Number(ct.capacity) || 4,
+          ct.device_id || null,
+          tenantId,
+          ct.created_at || nowIso,
+          ct.updated_at || nowIso,
+        ], 'cafe_tables', ct.id);
         if (ct.updated_at && ct.updated_at > maxUpdated) maxUpdated = ct.updated_at;
       }
-      if (maxUpdated) setLastSyncedAt('cafe_tables', tenantId, maxUpdated);
+    } finally {
+      stmt.free();
+    }
+    if (maxUpdated) setLastSyncedAt('cafe_tables', tenantId, maxUpdated);
+  }
+
+  // 5. Process shifts
+  const shifts = shiftsRes.data;
+  if (shifts && shifts.length > 0) {
+    let maxTime = lastShiftSynced || '';
+    // Batch-load existing local shift states in chunks of 500 instead of 1 SELECT per row
+    const localShiftsMap = new Map<string, { status: string; synced: number; total_revenue: number; total_expenses: number }>();
+    const shiftIdList = shifts.map((sh: any) => sh.id).filter(Boolean);
+    for (let i = 0; i < shiftIdList.length; i += 500) {
+      const chunk = shiftIdList.slice(i, i + 500);
+      const q = db.prepare(`SELECT id, status, synced, total_revenue, total_expenses FROM shifts WHERE id IN (${chunk.map(() => '?').join(',')})`);
+      q.bind(chunk);
+      while (q.step()) {
+        const r = q.getAsObject();
+        localShiftsMap.set(String(r.id), {
+          status: String(r.status || ''),
+          synced: Number(r.synced || 0),
+          total_revenue: Number(r.total_revenue || 0),
+          total_expenses: Number(r.total_expenses || 0),
+        });
+      }
+      q.free();
     }
 
-    // 5. Process shifts
-    const shifts = shiftsRes.data;
-    if (shifts && shifts.length > 0) {
-      let maxTime = lastShiftSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO shifts (id, user_id, tenant_id, started_at, ended_at, opening_cash, closing_cash, total_revenue, total_expenses, notes, status, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           user_id = excluded.user_id,
+           tenant_id = excluded.tenant_id,
+           started_at = excluded.started_at,
+           ended_at = excluded.ended_at,
+           opening_cash = excluded.opening_cash,
+           closing_cash = excluded.closing_cash,
+           total_revenue = excluded.total_revenue,
+           total_expenses = excluded.total_expenses,
+           notes = excluded.notes,
+           status = excluded.status,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const sh of shifts) {
-        if (isLocalRecordPendingSync('shifts', sh.id)) continue;
+        if (isPendingFast('shifts', sh.id)) continue;
 
-        const localStmt = db.prepare('SELECT status, synced, total_revenue, total_expenses FROM shifts WHERE id = ?');
-        localStmt.bind([sh.id]);
-        let localStatus: string | null = null;
-        let localSynced: number | null = null;
-        let localRev = 0;
-        let localExp = 0;
-        if (localStmt.step()) {
-          const row = localStmt.getAsObject();
-          localStatus = row.status as string;
-          localSynced = row.synced as number;
-          localRev = Number(row.total_revenue || 0);
-          localExp = Number(row.total_expenses || 0);
-        }
-        localStmt.free();
+        const local = localShiftsMap.get(sh.id);
+        const localStatus = local?.status ?? null;
+        const localSynced = local?.synced ?? null;
+        const localRev = local?.total_revenue ?? 0;
+        const localExp = local?.total_expenses ?? 0;
 
         if (localStatus === 'closed' && sh.status === 'active' && localSynced === 0) {
           continue;
@@ -795,61 +941,83 @@ function applyCloudSnapshotToSqlite(
           ? Math.max(localExp, Number(sh.total_expenses) || 0)
           : (Number(sh.total_expenses) || 0);
 
-        db.run(
-          `INSERT INTO shifts (id, user_id, tenant_id, started_at, ended_at, opening_cash, closing_cash, total_revenue, total_expenses, notes, status, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             user_id = excluded.user_id,
-             tenant_id = excluded.tenant_id,
-             started_at = excluded.started_at,
-             ended_at = excluded.ended_at,
-             opening_cash = excluded.opening_cash,
-             closing_cash = excluded.closing_cash,
-             total_revenue = excluded.total_revenue,
-             total_expenses = excluded.total_expenses,
-             notes = excluded.notes,
-             status = excluded.status,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            sh.id,
-            sh.user_id,
-            tenantId,
-            sh.started_at || new Date().toISOString(),
-            sh.ended_at || null,
-            Number(sh.opening_cash) || 0,
-            sh.closing_cash !== null && sh.closing_cash !== undefined ? Number(sh.closing_cash) : null,
-            finalRev,
-            finalExp,
-            sh.notes || null,
-            sh.status || 'active',
-            sh.created_at || new Date().toISOString(),
-          ]
-        );
+        execPreparedSafe(stmt, [
+          sh.id,
+          sh.user_id,
+          tenantId,
+          sh.started_at || nowIso,
+          sh.ended_at || null,
+          Number(sh.opening_cash) || 0,
+          sh.closing_cash !== null && sh.closing_cash !== undefined ? Number(sh.closing_cash) : null,
+          finalRev,
+          finalExp,
+          sh.notes || null,
+          sh.status || 'active',
+          sh.created_at || nowIso,
+        ], 'shifts', sh.id);
         const candidateTime = sh.ended_at || sh.created_at || sh.started_at;
         if (candidateTime && candidateTime > maxTime) maxTime = candidateTime;
       }
-      if (maxTime) setLastSyncedAt('shifts', tenantId, maxTime);
+    } finally {
+      stmt.free();
+    }
+    if (maxTime) setLastSyncedAt('shifts', tenantId, maxTime);
+  }
+
+  // 6. Process sessions
+  const sessions = sessionsRes.data;
+  if (sessions && sessions.length > 0) {
+    let maxTime = lastSessSynced || '';
+    const localSessionsMap = new Map<string, { status: string; synced: number }>();
+    const sessIdList = sessions.map((s: any) => s.id).filter(Boolean);
+    for (let i = 0; i < sessIdList.length; i += 500) {
+      const chunk = sessIdList.slice(i, i + 500);
+      const q = db.prepare(`SELECT id, status, synced FROM sessions WHERE id IN (${chunk.map(() => '?').join(',')})`);
+      q.bind(chunk);
+      while (q.step()) {
+        const r = q.getAsObject();
+        localSessionsMap.set(String(r.id), {
+          status: String(r.status || ''),
+          synced: Number(r.synced || 0),
+        });
+      }
+      q.free();
     }
 
-    // 6. Process sessions
-    const sessions = sessionsRes.data;
-    if (sessions && sessions.length > 0) {
-      let maxTime = lastSessSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO sessions (id, device_id, customer_id, started_at, ended_at, duration_minutes, total_cost, status, session_type, play_mode, scheduled_end, hourly_rate_override, grace_period_minutes, is_overtime, overtime_minutes, edited_start_at, is_paused, total_paused_minutes, created_by, tenant_id, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           device_id = excluded.device_id,
+           customer_id = excluded.customer_id,
+           started_at = excluded.started_at,
+           ended_at = excluded.ended_at,
+           duration_minutes = excluded.duration_minutes,
+           total_cost = excluded.total_cost,
+           status = excluded.status,
+           session_type = excluded.session_type,
+           play_mode = excluded.play_mode,
+           scheduled_end = excluded.scheduled_end,
+           hourly_rate_override = excluded.hourly_rate_override,
+           grace_period_minutes = excluded.grace_period_minutes,
+           is_overtime = excluded.is_overtime,
+           overtime_minutes = excluded.overtime_minutes,
+           edited_start_at = excluded.edited_start_at,
+           is_paused = excluded.is_paused,
+           total_paused_minutes = excluded.total_paused_minutes,
+           created_by = excluded.created_by,
+           tenant_id = excluded.tenant_id,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const s of sessions) {
-        if (isLocalRecordPendingSync('sessions', s.id)) continue;
+        if (isPendingFast('sessions', s.id)) continue;
 
-        const localStmt = db.prepare('SELECT status, synced FROM sessions WHERE id = ?');
-        localStmt.bind([s.id]);
-        let localStatus: string | null = null;
-        let localSynced: number | null = null;
-        if (localStmt.step()) {
-          const row = localStmt.getAsObject();
-          localStatus = row.status as string;
-          localSynced = row.synced as number;
-        }
-        localStmt.free();
+        const local = localSessionsMap.get(s.id);
+        const localStatus = local?.status ?? null;
+        const localSynced = local?.synced ?? null;
 
         if (localStatus === 'ended' && s.status === 'active') {
           continue;
@@ -858,573 +1026,616 @@ function applyCloudSnapshotToSqlite(
           continue;
         }
 
-        safeRow('sessions', s.id, () => {
-          db.run(
-            `INSERT INTO sessions (id, device_id, customer_id, started_at, ended_at, duration_minutes, total_cost, status, session_type, play_mode, scheduled_end, hourly_rate_override, grace_period_minutes, is_overtime, overtime_minutes, edited_start_at, is_paused, total_paused_minutes, created_by, tenant_id, created_at, synced, synced_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-             ON CONFLICT(id) DO UPDATE SET
-               device_id = excluded.device_id,
-               customer_id = excluded.customer_id,
-               started_at = excluded.started_at,
-               ended_at = excluded.ended_at,
-               duration_minutes = excluded.duration_minutes,
-               total_cost = excluded.total_cost,
-               status = excluded.status,
-               session_type = excluded.session_type,
-               play_mode = excluded.play_mode,
-               scheduled_end = excluded.scheduled_end,
-               hourly_rate_override = excluded.hourly_rate_override,
-               grace_period_minutes = excluded.grace_period_minutes,
-               is_overtime = excluded.is_overtime,
-               overtime_minutes = excluded.overtime_minutes,
-               edited_start_at = excluded.edited_start_at,
-               is_paused = excluded.is_paused,
-               total_paused_minutes = excluded.total_paused_minutes,
-               created_by = excluded.created_by,
-               tenant_id = excluded.tenant_id,
-               created_at = excluded.created_at,
-               synced = 1,
-               synced_at = datetime('now')`,
-            [
-              s.id,
-              s.device_id,
-              s.customer_id || null,
-              s.started_at,
-              s.ended_at || null,
-              s.duration_minutes !== null ? Number(s.duration_minutes) : null,
-              s.total_cost !== null ? Number(s.total_cost) : null,
-              s.status || 'active',
-              s.session_type || 'open',
-              s.play_mode || 'single',
-              s.scheduled_end || null,
-              s.hourly_rate_override !== null ? Number(s.hourly_rate_override) : null,
-              s.grace_period_minutes || 0,
-              s.is_overtime ? 1 : 0,
-              s.overtime_minutes || null,
-              s.edited_start_at ? 1 : 0,
-              s.is_paused ? 1 : 0,
-              s.total_paused_minutes || 0,
-              s.created_by || null,
-              tenantId,
-              s.created_at || new Date().toISOString(),
-            ]
-          );
-        });
+        execPreparedSafe(stmt, [
+          s.id,
+          s.device_id,
+          s.customer_id || null,
+          s.started_at,
+          s.ended_at || null,
+          s.duration_minutes !== null ? Number(s.duration_minutes) : null,
+          s.total_cost !== null ? Number(s.total_cost) : null,
+          s.status || 'active',
+          s.session_type || 'open',
+          s.play_mode || 'single',
+          s.scheduled_end || null,
+          s.hourly_rate_override !== null ? Number(s.hourly_rate_override) : null,
+          s.grace_period_minutes || 0,
+          s.is_overtime ? 1 : 0,
+          s.overtime_minutes || null,
+          s.edited_start_at ? 1 : 0,
+          s.is_paused ? 1 : 0,
+          s.total_paused_minutes || 0,
+          s.created_by || null,
+          tenantId,
+          s.created_at || nowIso,
+        ], 'sessions', s.id);
 
         const candidateTime = s.ended_at || s.created_at || s.started_at;
         if (candidateTime && candidateTime > maxTime) maxTime = candidateTime;
       }
-      // Order-independent device status reconciliation from actual active sessions
-      try {
-        db.run(
-          `UPDATE devices SET status = 'in_use'
+    } finally {
+      stmt.free();
+    }
+    // Order-independent device status reconciliation from actual active sessions
+    try {
+      db.run(
+        `UPDATE devices SET status = 'in_use'
            WHERE tenant_id = ? AND status != 'in_use'
              AND id IN (SELECT device_id FROM sessions WHERE tenant_id = ? AND status = 'active' AND device_id IS NOT NULL)`,
-          [tenantId, tenantId]
-        );
-        db.run(
-          `UPDATE devices SET status = 'available'
+        [tenantId, tenantId]
+      );
+      db.run(
+        `UPDATE devices SET status = 'available'
            WHERE tenant_id = ? AND status = 'in_use'
              AND id NOT IN (SELECT device_id FROM sessions WHERE tenant_id = ? AND status = 'active' AND device_id IS NOT NULL)`,
-          [tenantId, tenantId]
-        );
-      } catch { }
-      if (maxTime) setLastSyncedAt('sessions', tenantId, maxTime);
-    }
+        [tenantId, tenantId]
+      );
+    } catch { }
+    if (maxTime) setLastSyncedAt('sessions', tenantId, maxTime);
+  }
 
-    // 7. Process invoices
-    const invoices = invoicesRes.data;
-    if (invoices && invoices.length > 0) {
-      let maxTime = lastInvSynced || '';
+  // 7. Process invoices
+  const invoices = invoicesRes.data;
+  if (invoices && invoices.length > 0) {
+    let maxTime = lastInvSynced || '';
+    const delDupStmt = db.prepare('DELETE FROM invoices WHERE session_id = ? AND id != ?');
+    const stmt = db.prepare(
+      `INSERT INTO invoices (
+          id, session_id, amount, subtotal, discount_amount, discount_type, discount_value,
+          service_fee, service_rate, rounding_delta, notes, paid, payment_method, shift_id,
+          created_by, issued_at, paid_at, tenant_id, synced, synced_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          session_id = excluded.session_id,
+          amount = excluded.amount,
+          subtotal = excluded.subtotal,
+          discount_amount = excluded.discount_amount,
+          discount_type = excluded.discount_type,
+          discount_value = excluded.discount_value,
+          service_fee = excluded.service_fee,
+          service_rate = excluded.service_rate,
+          rounding_delta = excluded.rounding_delta,
+          notes = excluded.notes,
+          paid = excluded.paid,
+          payment_method = excluded.payment_method,
+          shift_id = excluded.shift_id,
+          created_by = excluded.created_by,
+          issued_at = excluded.issued_at,
+          paid_at = excluded.paid_at,
+          tenant_id = excluded.tenant_id,
+          synced = 1,
+          synced_at = datetime('now')`
+    );
+    try {
       for (const inv of invoices) {
-        if (isLocalRecordPendingSync('invoices', inv.id)) continue;
-        safeRow('invoices', inv.id, () => {
-          // Reconcile any stale local invoice sharing the same session_id under a different UUID
-          if (inv.session_id) {
-            db.run('DELETE FROM invoices WHERE session_id = ? AND id != ?', [inv.session_id, inv.id]);
+        if (isPendingFast('invoices', inv.id)) continue;
+        // Reconcile any stale local invoice sharing the same session_id under a different UUID
+        if (inv.session_id) {
+          try {
+            delDupStmt.bind([inv.session_id, inv.id]);
+            delDupStmt.step();
+          } catch { } finally {
+            try { delDupStmt.reset(); } catch { }
           }
-          db.run(
-            `INSERT INTO invoices (
-              id, session_id, amount, subtotal, discount_amount, discount_type, discount_value,
-              service_fee, service_rate, rounding_delta, notes, paid, payment_method, shift_id,
-              created_by, issued_at, paid_at, tenant_id, synced, synced_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-            ON CONFLICT(id) DO UPDATE SET
-              session_id = excluded.session_id,
-              amount = excluded.amount,
-              subtotal = excluded.subtotal,
-              discount_amount = excluded.discount_amount,
-              discount_type = excluded.discount_type,
-              discount_value = excluded.discount_value,
-              service_fee = excluded.service_fee,
-              service_rate = excluded.service_rate,
-              rounding_delta = excluded.rounding_delta,
-              notes = excluded.notes,
-              paid = excluded.paid,
-              payment_method = excluded.payment_method,
-              shift_id = excluded.shift_id,
-              created_by = excluded.created_by,
-              issued_at = excluded.issued_at,
-              paid_at = excluded.paid_at,
-              tenant_id = excluded.tenant_id,
-              synced = 1,
-              synced_at = datetime('now')`,
-            [
-              inv.id,
-              inv.session_id,
-              Number(inv.amount) || 0,
-              Number(inv.subtotal) || 0,
-              Number(inv.discount_amount) || 0,
-              inv.discount_type || 'none',
-              Number(inv.discount_value) || 0,
-              Number(inv.service_fee) || 0,
-              Number(inv.service_rate) || 0,
-              Number(inv.rounding_delta) || 0,
-              inv.notes || null,
-              inv.paid ? 1 : 0,
-              inv.payment_method || 'cash',
-              inv.shift_id || null,
-              inv.created_by || null,
-              inv.issued_at || new Date().toISOString(),
-              inv.paid_at || null,
-              tenantId,
-            ]
-          );
-        });
+        }
+        execPreparedSafe(stmt, [
+          inv.id,
+          inv.session_id,
+          Number(inv.amount) || 0,
+          Number(inv.subtotal) || 0,
+          Number(inv.discount_amount) || 0,
+          inv.discount_type || 'none',
+          Number(inv.discount_value) || 0,
+          Number(inv.service_fee) || 0,
+          Number(inv.service_rate) || 0,
+          Number(inv.rounding_delta) || 0,
+          inv.notes || null,
+          inv.paid ? 1 : 0,
+          inv.payment_method || 'cash',
+          inv.shift_id || null,
+          inv.created_by || null,
+          inv.issued_at || nowIso,
+          inv.paid_at || null,
+          tenantId,
+        ], 'invoices', inv.id);
         const candidateTime = inv.paid_at || inv.issued_at;
         if (candidateTime && candidateTime > maxTime) maxTime = candidateTime;
       }
-      if (maxTime) setLastSyncedAt('invoices', tenantId, maxTime);
+    } finally {
+      delDupStmt.free();
+      stmt.free();
     }
+    if (maxTime) setLastSyncedAt('invoices', tenantId, maxTime);
+  }
 
-    // 8. Process reservations
-    const reservations = reservationsRes.data;
-    if (reservations && reservations.length > 0) {
-      let maxCreated = lastResSynced || '';
+  // 8. Process reservations
+  const reservations = reservationsRes.data;
+  if (reservations && reservations.length > 0) {
+    let maxCreated = lastResSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO reservations (id, device_id, customer_id, reserved_from, reserved_until, status, notes, created_by, tenant_id, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           device_id = excluded.device_id,
+           customer_id = excluded.customer_id,
+           reserved_from = excluded.reserved_from,
+           reserved_until = excluded.reserved_until,
+           status = excluded.status,
+           notes = excluded.notes,
+           created_by = excluded.created_by,
+           tenant_id = excluded.tenant_id,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const r of reservations) {
-        if (isLocalRecordPendingSync('reservations', r.id)) continue;
-        db.run(
-          `INSERT INTO reservations (id, device_id, customer_id, reserved_from, reserved_until, status, notes, created_by, tenant_id, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             device_id = excluded.device_id,
-             customer_id = excluded.customer_id,
-             reserved_from = excluded.reserved_from,
-             reserved_until = excluded.reserved_until,
-             status = excluded.status,
-             notes = excluded.notes,
-             created_by = excluded.created_by,
-             tenant_id = excluded.tenant_id,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            r.id,
-            r.device_id,
-            r.customer_id || null,
-            r.reserved_from,
-            r.reserved_until,
-            r.status || 'pending',
-            r.notes || null,
-            r.created_by || null,
-            tenantId,
-            r.created_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('reservations', r.id)) continue;
+        execPreparedSafe(stmt, [
+          r.id,
+          r.device_id,
+          r.customer_id || null,
+          r.reserved_from,
+          r.reserved_until,
+          r.status || 'pending',
+          r.notes || null,
+          r.created_by || null,
+          tenantId,
+          r.created_at || nowIso,
+        ], 'reservations', r.id);
         if (r.created_at && r.created_at > maxCreated) maxCreated = r.created_at;
       }
-      if (maxCreated) setLastSyncedAt('reservations', tenantId, maxCreated);
+    } finally {
+      stmt.free();
     }
+    if (maxCreated) setLastSyncedAt('reservations', tenantId, maxCreated);
+  }
 
-    // 9. Process shift expenses
-    const shiftExpenses = shiftExpensesRes.data;
-    if (shiftExpenses && shiftExpenses.length > 0) {
-      let maxCreated = lastExpSynced || '';
+  // 9. Process shift expenses
+  const shiftExpenses = shiftExpensesRes.data;
+  if (shiftExpenses && shiftExpenses.length > 0) {
+    let maxCreated = lastExpSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO shift_expenses (id, shift_id, tenant_id, amount, category, description, created_by, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           shift_id = excluded.shift_id,
+           tenant_id = excluded.tenant_id,
+           amount = excluded.amount,
+           category = excluded.category,
+           description = excluded.description,
+           created_by = excluded.created_by,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const ex of shiftExpenses) {
-        if (isLocalRecordPendingSync('shift_expenses', ex.id)) continue;
-        db.run(
-          `INSERT INTO shift_expenses (id, shift_id, tenant_id, amount, category, description, created_by, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             shift_id = excluded.shift_id,
-             tenant_id = excluded.tenant_id,
-             amount = excluded.amount,
-             category = excluded.category,
-             description = excluded.description,
-             created_by = excluded.created_by,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            ex.id,
-            ex.shift_id,
-            tenantId,
-            Number(ex.amount) || 0,
-            ex.category || '',
-            ex.description || '',
-            ex.created_by || null,
-            ex.created_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('shift_expenses', ex.id)) continue;
+        execPreparedSafe(stmt, [
+          ex.id,
+          ex.shift_id,
+          tenantId,
+          Number(ex.amount) || 0,
+          ex.category || '',
+          ex.description || '',
+          ex.created_by || null,
+          ex.created_at || nowIso,
+        ], 'shift_expenses', ex.id);
         if (ex.created_at && ex.created_at > maxCreated) maxCreated = ex.created_at;
       }
-      if (maxCreated) setLastSyncedAt('shift_expenses', tenantId, maxCreated);
+    } finally {
+      stmt.free();
     }
+    if (maxCreated) setLastSyncedAt('shift_expenses', tenantId, maxCreated);
+  }
 
-    // 9b. Process kitchen_orders and kitchen_order_items (must precede session_orders)
-    const kitchenOrders = kitchenOrdersRes.data;
-    if (kitchenOrders && kitchenOrders.length > 0) {
-      let maxUpdated = lastKitchenOrderSynced || '';
+  // 9b. Process kitchen_orders and kitchen_order_items (must precede session_orders)
+  const kitchenOrders = kitchenOrdersRes.data;
+  if (kitchenOrders && kitchenOrders.length > 0) {
+    let maxUpdated = lastKitchenOrderSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO kitchen_orders (
+           id, tenant_id, session_id, order_number, business_date, status,
+           location_label, notes, total_amount, client_request_id,
+           created_by, preparing_by, ready_by, delivered_by, cancelled_by, cancel_reason,
+           created_at, preparing_at, ready_at, delivered_at, cancelled_at, updated_at, synced, synced_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           location_label = excluded.location_label,
+           notes = excluded.notes,
+           total_amount = excluded.total_amount,
+           preparing_by = excluded.preparing_by,
+           ready_by = excluded.ready_by,
+           delivered_by = excluded.delivered_by,
+           cancelled_by = excluded.cancelled_by,
+           cancel_reason = excluded.cancel_reason,
+           preparing_at = excluded.preparing_at,
+           ready_at = excluded.ready_at,
+           delivered_at = excluded.delivered_at,
+           cancelled_at = excluded.cancelled_at,
+           updated_at = excluded.updated_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const ko of kitchenOrders) {
-        if (isLocalRecordPendingSync('kitchen_orders', ko.id)) continue;
-        db.run(
-          `INSERT INTO kitchen_orders (
-             id, tenant_id, session_id, order_number, business_date, status,
-             location_label, notes, total_amount, client_request_id,
-             created_by, preparing_by, ready_by, delivered_by, cancelled_by, cancel_reason,
-             created_at, preparing_at, ready_at, delivered_at, cancelled_at, updated_at, synced, synced_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             status = excluded.status,
-             location_label = excluded.location_label,
-             notes = excluded.notes,
-             total_amount = excluded.total_amount,
-             preparing_by = excluded.preparing_by,
-             ready_by = excluded.ready_by,
-             delivered_by = excluded.delivered_by,
-             cancelled_by = excluded.cancelled_by,
-             cancel_reason = excluded.cancel_reason,
-             preparing_at = excluded.preparing_at,
-             ready_at = excluded.ready_at,
-             delivered_at = excluded.delivered_at,
-             cancelled_at = excluded.cancelled_at,
-             updated_at = excluded.updated_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            ko.id,
-            tenantId,
-            ko.session_id,
-            Number(ko.order_number) || 1,
-            ko.business_date,
-            ko.status || 'pending',
-            ko.location_label || null,
-            ko.notes || null,
-            Number(ko.total_amount) || 0,
-            ko.client_request_id || null,
-            ko.created_by || null,
-            ko.preparing_by || null,
-            ko.ready_by || null,
-            ko.delivered_by || null,
-            ko.cancelled_by || null,
-            ko.cancel_reason || null,
-            ko.created_at || new Date().toISOString(),
-            ko.preparing_at || null,
-            ko.ready_at || null,
-            ko.delivered_at || null,
-            ko.cancelled_at || null,
-            ko.updated_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('kitchen_orders', ko.id)) continue;
+        execPreparedSafe(stmt, [
+          ko.id,
+          tenantId,
+          ko.session_id,
+          Number(ko.order_number) || 1,
+          ko.business_date,
+          ko.status || 'pending',
+          ko.location_label || null,
+          ko.notes || null,
+          Number(ko.total_amount) || 0,
+          ko.client_request_id || null,
+          ko.created_by || null,
+          ko.preparing_by || null,
+          ko.ready_by || null,
+          ko.delivered_by || null,
+          ko.cancelled_by || null,
+          ko.cancel_reason || null,
+          ko.created_at || nowIso,
+          ko.preparing_at || null,
+          ko.ready_at || null,
+          ko.delivered_at || null,
+          ko.cancelled_at || null,
+          ko.updated_at || nowIso,
+        ], 'kitchen_orders', ko.id);
         if (ko.updated_at && ko.updated_at > maxUpdated) maxUpdated = ko.updated_at;
       }
-      if (maxUpdated) setLastSyncedAt('kitchen_orders', tenantId, maxUpdated);
+    } finally {
+      stmt.free();
     }
+    if (maxUpdated) setLastSyncedAt('kitchen_orders', tenantId, maxUpdated);
+  }
 
-    const kitchenItems = kitchenItemsRes.data;
-    if (kitchenItems && kitchenItems.length > 0) {
-      let maxCreated = lastKitchenItemSynced || '';
+  const kitchenItems = kitchenItemsRes.data;
+  if (kitchenItems && kitchenItems.length > 0) {
+    let maxCreated = lastKitchenItemSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO kitchen_order_items (
+           id, order_id, tenant_id, product_id, product_name,
+           category_id, category_name, quantity, unit_price, total_price, notes, created_at, synced, synced_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           quantity = excluded.quantity,
+           unit_price = excluded.unit_price,
+           total_price = excluded.total_price,
+           notes = excluded.notes,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const ki of kitchenItems) {
-        if (isLocalRecordPendingSync('kitchen_order_items', ki.id)) continue;
-        db.run(
-          `INSERT INTO kitchen_order_items (
-             id, order_id, tenant_id, product_id, product_name,
-             category_id, category_name, quantity, unit_price, total_price, notes, created_at, synced, synced_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             quantity = excluded.quantity,
-             unit_price = excluded.unit_price,
-             total_price = excluded.total_price,
-             notes = excluded.notes,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            ki.id,
-            ki.order_id,
-            tenantId,
-            ki.product_id,
-            ki.product_name,
-            ki.category_id || null,
-            ki.category_name || null,
-            Number(ki.quantity) || 1,
-            Number(ki.unit_price) || 0,
-            Number(ki.total_price) || 0,
-            ki.notes || null,
-            ki.created_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('kitchen_order_items', ki.id)) continue;
+        execPreparedSafe(stmt, [
+          ki.id,
+          ki.order_id,
+          tenantId,
+          ki.product_id,
+          ki.product_name,
+          ki.category_id || null,
+          ki.category_name || null,
+          Number(ki.quantity) || 1,
+          Number(ki.unit_price) || 0,
+          Number(ki.total_price) || 0,
+          ki.notes || null,
+          ki.created_at || nowIso,
+        ], 'kitchen_order_items', ki.id);
         if (ki.created_at && ki.created_at > maxCreated) maxCreated = ki.created_at;
       }
-      if (maxCreated) setLastSyncedAt('kitchen_order_items', tenantId, maxCreated);
+    } finally {
+      stmt.free();
     }
+    if (maxCreated) setLastSyncedAt('kitchen_order_items', tenantId, maxCreated);
+  }
 
-    // 10. Process session orders
-    const sessionOrders = sessionOrdersRes.data;
-    if (sessionOrders && sessionOrders.length > 0) {
-      let maxCreated = lastOrderSynced || '';
+  // 10. Process session orders
+  const sessionOrders = sessionOrdersRes.data;
+  if (sessionOrders && sessionOrders.length > 0) {
+    let maxCreated = lastOrderSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO session_orders (id, session_id, product_id, quantity, unit_price, total_price, kitchen_order_item_id, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           session_id = excluded.session_id,
+           product_id = excluded.product_id,
+           quantity = excluded.quantity,
+           unit_price = excluded.unit_price,
+           total_price = excluded.total_price,
+           kitchen_order_item_id = excluded.kitchen_order_item_id,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const so of sessionOrders) {
-        if (isLocalRecordPendingSync('session_orders', so.id)) continue;
-        db.run(
-          `INSERT INTO session_orders (id, session_id, product_id, quantity, unit_price, total_price, kitchen_order_item_id, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             session_id = excluded.session_id,
-             product_id = excluded.product_id,
-             quantity = excluded.quantity,
-             unit_price = excluded.unit_price,
-             total_price = excluded.total_price,
-             kitchen_order_item_id = excluded.kitchen_order_item_id,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            so.id,
-            so.session_id,
-            so.product_id,
-            Number(so.quantity) || 1,
-            Number(so.unit_price) || 0,
-            Number(so.total_price) || 0,
-            so.kitchen_order_item_id || null,
-            so.created_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('session_orders', so.id)) continue;
+        execPreparedSafe(stmt, [
+          so.id,
+          so.session_id,
+          so.product_id,
+          Number(so.quantity) || 1,
+          Number(so.unit_price) || 0,
+          Number(so.total_price) || 0,
+          so.kitchen_order_item_id || null,
+          so.created_at || nowIso,
+        ], 'session_orders', so.id);
         if (so.created_at && so.created_at > maxCreated) maxCreated = so.created_at;
       }
-      if (maxCreated) setLastSyncedAt('session_orders', tenantId, maxCreated);
+    } finally {
+      stmt.free();
     }
+    if (maxCreated) setLastSyncedAt('session_orders', tenantId, maxCreated);
+  }
 
-    // 11. Process standalone orders
-    const standaloneOrders = standaloneOrdersRes.data;
-    if (standaloneOrders && standaloneOrders.length > 0) {
-      let maxCreated = lastStSynced || '';
+  // 11. Process standalone orders
+  const standaloneOrders = standaloneOrdersRes.data;
+  if (standaloneOrders && standaloneOrders.length > 0) {
+    let maxCreated = lastStSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO standalone_orders (id, tenant_id, product_id, quantity, unit_price, cost_price, total_price, payment_method, shift_id, created_by, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           tenant_id = excluded.tenant_id,
+           product_id = excluded.product_id,
+           quantity = excluded.quantity,
+           unit_price = excluded.unit_price,
+           cost_price = excluded.cost_price,
+           total_price = excluded.total_price,
+           payment_method = excluded.payment_method,
+           shift_id = excluded.shift_id,
+           created_by = excluded.created_by,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const st of standaloneOrders) {
-        if (isLocalRecordPendingSync('standalone_orders', st.id)) continue;
-        db.run(
-          `INSERT INTO standalone_orders (id, tenant_id, product_id, quantity, unit_price, cost_price, total_price, payment_method, shift_id, created_by, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             tenant_id = excluded.tenant_id,
-             product_id = excluded.product_id,
-             quantity = excluded.quantity,
-             unit_price = excluded.unit_price,
-             cost_price = excluded.cost_price,
-             total_price = excluded.total_price,
-             payment_method = excluded.payment_method,
-             shift_id = excluded.shift_id,
-             created_by = excluded.created_by,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            st.id,
-            tenantId,
-            st.product_id,
-            Number(st.quantity) || 1,
-            Number(st.unit_price) || 0,
-            st.cost_price !== null && st.cost_price !== undefined ? Number(st.cost_price) : null,
-            Number(st.total_price) || 0,
-            st.payment_method || 'cash',
-            st.shift_id || null,
-            st.created_by || null,
-            st.created_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('standalone_orders', st.id)) continue;
+        execPreparedSafe(stmt, [
+          st.id,
+          tenantId,
+          st.product_id,
+          Number(st.quantity) || 1,
+          Number(st.unit_price) || 0,
+          st.cost_price !== null && st.cost_price !== undefined ? Number(st.cost_price) : null,
+          Number(st.total_price) || 0,
+          st.payment_method || 'cash',
+          st.shift_id || null,
+          st.created_by || null,
+          st.created_at || nowIso,
+        ], 'standalone_orders', st.id);
         if (st.created_at && st.created_at > maxCreated) maxCreated = st.created_at;
       }
-      if (maxCreated) setLastSyncedAt('standalone_orders', tenantId, maxCreated);
+    } finally {
+      stmt.free();
     }
+    if (maxCreated) setLastSyncedAt('standalone_orders', tenantId, maxCreated);
+  }
 
-    // 12. Process transfers
-    const transfers = transfersRes.data;
-    if (transfers && transfers.length > 0) {
-      let maxCreated = lastTrSynced || '';
+  // 12. Process transfers
+  const transfers = transfersRes.data;
+  if (transfers && transfers.length > 0) {
+    let maxCreated = lastTrSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO session_transfers (id, session_id, from_device_id, to_device_id, started_at, transferred_at, duration_minutes, hourly_rate, play_mode, cost, transferred_by, tenant_id, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           session_id = excluded.session_id,
+           from_device_id = excluded.from_device_id,
+           to_device_id = excluded.to_device_id,
+           started_at = excluded.started_at,
+           transferred_at = excluded.transferred_at,
+           duration_minutes = excluded.duration_minutes,
+           hourly_rate = excluded.hourly_rate,
+           play_mode = excluded.play_mode,
+           cost = excluded.cost,
+           transferred_by = excluded.transferred_by,
+           tenant_id = excluded.tenant_id,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const tr of transfers) {
-        if (isLocalRecordPendingSync('session_transfers', tr.id)) continue;
-        db.run(
-          `INSERT INTO session_transfers (id, session_id, from_device_id, to_device_id, started_at, transferred_at, duration_minutes, hourly_rate, play_mode, cost, transferred_by, tenant_id, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             session_id = excluded.session_id,
-             from_device_id = excluded.from_device_id,
-             to_device_id = excluded.to_device_id,
-             started_at = excluded.started_at,
-             transferred_at = excluded.transferred_at,
-             duration_minutes = excluded.duration_minutes,
-             hourly_rate = excluded.hourly_rate,
-             play_mode = excluded.play_mode,
-             cost = excluded.cost,
-             transferred_by = excluded.transferred_by,
-             tenant_id = excluded.tenant_id,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            tr.id,
-            tr.session_id,
-            tr.from_device_id,
-            tr.to_device_id,
-            tr.started_at,
-            tr.transferred_at || new Date().toISOString(),
-            Number(tr.duration_minutes) || 0,
-            Number(tr.hourly_rate) || 0,
-            tr.play_mode || 'single',
-            Number(tr.cost) || 0,
-            tr.transferred_by || null,
-            tenantId,
-            tr.created_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('session_transfers', tr.id)) continue;
+        execPreparedSafe(stmt, [
+          tr.id,
+          tr.session_id,
+          tr.from_device_id,
+          tr.to_device_id,
+          tr.started_at,
+          tr.transferred_at || nowIso,
+          Number(tr.duration_minutes) || 0,
+          Number(tr.hourly_rate) || 0,
+          tr.play_mode || 'single',
+          Number(tr.cost) || 0,
+          tr.transferred_by || null,
+          tenantId,
+          tr.created_at || nowIso,
+        ], 'session_transfers', tr.id);
         if (tr.created_at && tr.created_at > maxCreated) maxCreated = tr.created_at;
       }
-      if (maxCreated) setLastSyncedAt('session_transfers', tenantId, maxCreated);
+    } finally {
+      stmt.free();
     }
+    if (maxCreated) setLastSyncedAt('session_transfers', tenantId, maxCreated);
+  }
 
-    // 13. Process pauses
-    const pauses = pausesRes.data;
-    if (pauses && pauses.length > 0) {
-      let maxTime = lastPauseSynced || '';
+  // 13. Process pauses
+  const pauses = pausesRes.data;
+  if (pauses && pauses.length > 0) {
+    let maxTime = lastPauseSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO session_pauses (id, session_id, tenant_id, paused_at, resumed_at, paused_by, resumed_by, reason, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           session_id = excluded.session_id,
+           tenant_id = excluded.tenant_id,
+           paused_at = excluded.paused_at,
+           resumed_at = excluded.resumed_at,
+           paused_by = excluded.paused_by,
+           resumed_by = excluded.resumed_by,
+           reason = excluded.reason,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const p of pauses) {
-        if (isLocalRecordPendingSync('session_pauses', p.id)) continue;
-        db.run(
-          `INSERT INTO session_pauses (id, session_id, tenant_id, paused_at, resumed_at, paused_by, resumed_by, reason, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             session_id = excluded.session_id,
-             tenant_id = excluded.tenant_id,
-             paused_at = excluded.paused_at,
-             resumed_at = excluded.resumed_at,
-             paused_by = excluded.paused_by,
-             resumed_by = excluded.resumed_by,
-             reason = excluded.reason,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            p.id,
-            p.session_id,
-            tenantId,
-            p.paused_at,
-            p.resumed_at || null,
-            p.paused_by || null,
-            p.resumed_by || null,
-            p.reason || null,
-          ]
-        );
+        if (isPendingFast('session_pauses', p.id)) continue;
+        execPreparedSafe(stmt, [
+          p.id,
+          p.session_id,
+          tenantId,
+          p.paused_at,
+          p.resumed_at || null,
+          p.paused_by || null,
+          p.resumed_by || null,
+          p.reason || null,
+        ], 'session_pauses', p.id);
         const candidateTime = p.resumed_at || p.paused_at;
         if (candidateTime && candidateTime > maxTime) maxTime = candidateTime;
       }
-      if (maxTime) setLastSyncedAt('session_pauses', tenantId, maxTime);
+    } finally {
+      stmt.free();
     }
+    if (maxTime) setLastSyncedAt('session_pauses', tenantId, maxTime);
+  }
 
-    // 14. Process stock logs
-    const stockLogs = stockLogsRes.data;
-    if (stockLogs && stockLogs.length > 0) {
-      let maxCreated = lastStockSynced || '';
+  // 14. Process stock logs
+  const stockLogs = stockLogsRes.data;
+  if (stockLogs && stockLogs.length > 0) {
+    let maxCreated = lastStockSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO product_stock_logs (id, product_id, tenant_id, actor_id, change_type, delta, balance_after, reason, created_at, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           product_id = excluded.product_id,
+           tenant_id = excluded.tenant_id,
+           actor_id = excluded.actor_id,
+           change_type = excluded.change_type,
+           delta = excluded.delta,
+           balance_after = excluded.balance_after,
+           reason = excluded.reason,
+           created_at = excluded.created_at,
+           synced = 1,
+           synced_at = datetime('now')`
+    );
+    try {
       for (const sl of stockLogs) {
-        if (isLocalRecordPendingSync('product_stock_logs', sl.id)) continue;
-        db.run(
-          `INSERT INTO product_stock_logs (id, product_id, tenant_id, actor_id, change_type, delta, balance_after, reason, created_at, synced, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-           ON CONFLICT(id) DO UPDATE SET
-             product_id = excluded.product_id,
-             tenant_id = excluded.tenant_id,
-             actor_id = excluded.actor_id,
-             change_type = excluded.change_type,
-             delta = excluded.delta,
-             balance_after = excluded.balance_after,
-             reason = excluded.reason,
-             created_at = excluded.created_at,
-             synced = 1,
-             synced_at = datetime('now')`,
-          [
-            sl.id,
-            sl.product_id,
-            tenantId,
-            sl.actor_id || null,
-            sl.change_type || 'manual_adjustment',
-            Number(sl.delta) || 0,
-            Number(sl.balance_after) || 0,
-            sl.reason || null,
-            sl.created_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('product_stock_logs', sl.id)) continue;
+        execPreparedSafe(stmt, [
+          sl.id,
+          sl.product_id,
+          tenantId,
+          sl.actor_id || null,
+          sl.change_type || 'manual_adjustment',
+          Number(sl.delta) || 0,
+          Number(sl.balance_after) || 0,
+          sl.reason || null,
+          sl.created_at || nowIso,
+        ], 'product_stock_logs', sl.id);
         if (sl.created_at && sl.created_at > maxCreated) maxCreated = sl.created_at;
       }
-      if (maxCreated) setLastSyncedAt('product_stock_logs', tenantId, maxCreated);
+    } finally {
+      stmt.free();
     }
+    if (maxCreated) setLastSyncedAt('product_stock_logs', tenantId, maxCreated);
+  }
 
-    // 15. Process monthly_closings
-    const closings = closingsRes.data;
-    if (closings && closings.length > 0) {
-      let maxUpdated = lastClosingSynced || '';
+  // 15. Process monthly_closings
+  const closings = closingsRes.data;
+  if (closings && closings.length > 0) {
+    let maxUpdated = lastClosingSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO monthly_closings (
+          id, tenant_id, year, month, status, total_revenue, device_revenue, cafe_revenue,
+          total_expenses, net_profit, shifts_count, cash_discrepancy, opening_balance,
+          closing_balance, closing_notes, closed_by, closed_at, created_at, updated_at, synced, synced_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          status = excluded.status,
+          total_revenue = excluded.total_revenue,
+          device_revenue = excluded.device_revenue,
+          cafe_revenue = excluded.cafe_revenue,
+          total_expenses = excluded.total_expenses,
+          net_profit = excluded.net_profit,
+          shifts_count = excluded.shifts_count,
+          cash_discrepancy = excluded.cash_discrepancy,
+          opening_balance = excluded.opening_balance,
+          closing_balance = excluded.closing_balance,
+          closing_notes = excluded.closing_notes,
+          closed_by = excluded.closed_by,
+          closed_at = excluded.closed_at,
+          updated_at = excluded.updated_at,
+          synced = 1,
+          synced_at = datetime('now')`
+    );
+    try {
       for (const mc of closings) {
-        if (isLocalRecordPendingSync('monthly_closings', mc.id)) continue;
-        db.run(
-          `INSERT INTO monthly_closings (
-            id, tenant_id, year, month, status, total_revenue, device_revenue, cafe_revenue,
-            total_expenses, net_profit, shifts_count, cash_discrepancy, opening_balance,
-            closing_balance, closing_notes, closed_by, closed_at, created_at, updated_at, synced, synced_at
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
-          ON CONFLICT(id) DO UPDATE SET
-            status = excluded.status,
-            total_revenue = excluded.total_revenue,
-            device_revenue = excluded.device_revenue,
-            cafe_revenue = excluded.cafe_revenue,
-            total_expenses = excluded.total_expenses,
-            net_profit = excluded.net_profit,
-            shifts_count = excluded.shifts_count,
-            cash_discrepancy = excluded.cash_discrepancy,
-            opening_balance = excluded.opening_balance,
-            closing_balance = excluded.closing_balance,
-            closing_notes = excluded.closing_notes,
-            closed_by = excluded.closed_by,
-            closed_at = excluded.closed_at,
-            updated_at = excluded.updated_at,
-            synced = 1,
-            synced_at = datetime('now')`,
-          [
-            mc.id,
-            tenantId,
-            Number(mc.year),
-            Number(mc.month),
-            mc.status || 'open',
-            Number(mc.total_revenue) || 0,
-            Number(mc.device_revenue) || 0,
-            Number(mc.cafe_revenue) || 0,
-            Number(mc.total_expenses) || 0,
-            Number(mc.net_profit) || 0,
-            Number(mc.shifts_count) || 0,
-            Number(mc.cash_discrepancy) || 0,
-            Number(mc.opening_balance) || 0,
-            Number(mc.closing_balance) || 0,
-            mc.closing_notes || null,
-            mc.closed_by || null,
-            mc.closed_at || null,
-            mc.created_at || new Date().toISOString(),
-            mc.updated_at || new Date().toISOString(),
-          ]
-        );
+        if (isPendingFast('monthly_closings', mc.id)) continue;
+        execPreparedSafe(stmt, [
+          mc.id,
+          tenantId,
+          Number(mc.year),
+          Number(mc.month),
+          mc.status || 'open',
+          Number(mc.total_revenue) || 0,
+          Number(mc.device_revenue) || 0,
+          Number(mc.cafe_revenue) || 0,
+          Number(mc.total_expenses) || 0,
+          Number(mc.net_profit) || 0,
+          Number(mc.shifts_count) || 0,
+          Number(mc.cash_discrepancy) || 0,
+          Number(mc.opening_balance) || 0,
+          Number(mc.closing_balance) || 0,
+          mc.closing_notes || null,
+          mc.closed_by || null,
+          mc.closed_at || null,
+          mc.created_at || nowIso,
+          mc.updated_at || nowIso,
+        ], 'monthly_closings', mc.id);
         if (mc.updated_at && mc.updated_at > maxUpdated) maxUpdated = mc.updated_at;
       }
-      if (maxUpdated) setLastSyncedAt('monthly_closings', tenantId, maxUpdated);
+    } finally {
+      stmt.free();
     }
+    if (maxUpdated) setLastSyncedAt('monthly_closings', tenantId, maxUpdated);
+  }
+
+    db.run('COMMIT;');
+    inTx = false;
+  } catch (txErr) {
+    if (inTx) {
+      try { db.run('ROLLBACK;'); } catch { }
+    }
+    throw txErr;
+  } finally {
+    setSuppressSave(false);
+  }
+
+  return appliedCount > 0;
+}
+
+export interface RunSyncOptions {
+  /** Push local mutations only (skip 20-table pull). Used by triggerImmediateSync(). */
+  pushOnly?: boolean;
+  /** Ignore incremental watermark and pull full snapshot (used by manual Sync button). */
+  forceFullPull?: boolean;
 }
 
 /** Proxy sync path for packaged Desktop clients using CLOUD_API_URL + tenant sync_token (no service-role key). */
-async function runProxySync(cloudApiUrl: string): Promise<void> {
+async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Promise<void> {
   const db = getDb();
   const cfg = getActiveTenantConfig(db);
   if (!cfg?.tenant_id) return;
@@ -1438,6 +1649,8 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${cfg.sync_token}`,
   };
+
+  let didWriteLocal = false;
 
   // 1. Push queued local mutations to Cloud API in FK dependency order
   const stmt = db.prepare('SELECT * FROM sync_queue WHERE synced = 0 ORDER BY id ASC LIMIT 100');
@@ -1460,6 +1673,7 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
         rowStmt.free();
         if (record?.tenant_id && record.tenant_id !== tenantId) {
           db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', ['[quarantine:tenant_mismatch]', item.id]);
+          didWriteLocal = true;
           continue;
         }
       }
@@ -1478,33 +1692,45 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
         method: 'POST',
         headers,
         body: JSON.stringify({ items: pushPayload }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(15000),
       });
       if (pushResp.ok) {
+        _consecutiveCloudFailures = 0;
         const pushJson: any = await pushResp.json();
         let okCount = 0;
-        for (const r of pushJson.results || []) {
-          const orig = itemByQueueId.get(r.queueId);
-          if (r.success) {
-            okCount++;
-            db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [r.queueId]);
-            if (orig && orig.operation !== 'DELETE') {
-              try {
-                db.run(`UPDATE "${orig.table_name}" SET synced = 1, synced_at = datetime('now') WHERE "id" = ?`, [orig.record_id]);
-              } catch { }
-            }
-          } else {
-            const currentAttempts = (orig?.error && String(orig.error).match(/\[attempt (\d+)\]/))
-              ? parseInt(String(orig.error).match(/\[attempt (\d+)\]/)![1], 10)
-              : 0;
-            const nextAttempt = currentAttempts + 1;
-            const errText = r.error || 'Proxy sync error';
-            if (nextAttempt >= 5) {
-              db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', [`Skipped after ${nextAttempt} attempts: ${errText}`, r.queueId]);
+        setSuppressSave(true);
+        db.run('BEGIN IMMEDIATE;');
+        try {
+          for (const r of pushJson.results || []) {
+            const orig = itemByQueueId.get(r.queueId);
+            if (r.success) {
+              okCount++;
+              db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [r.queueId]);
+              if (orig && orig.operation !== 'DELETE') {
+                try {
+                  db.run(`UPDATE "${orig.table_name}" SET synced = 1, synced_at = datetime('now') WHERE "id" = ?`, [orig.record_id]);
+                } catch { }
+              }
             } else {
-              db.run('UPDATE sync_queue SET error = ? WHERE id = ?', [`[attempt ${nextAttempt}] ${errText}`, r.queueId]);
+              const currentAttempts = (orig?.error && String(orig.error).match(/\[attempt (\d+)\]/))
+                ? parseInt(String(orig.error).match(/\[attempt (\d+)\]/)![1], 10)
+                : 0;
+              const nextAttempt = currentAttempts + 1;
+              const errText = r.error || 'Proxy sync error';
+              if (nextAttempt >= 5) {
+                db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', [`Skipped after ${nextAttempt} attempts: ${errText}`, r.queueId]);
+              } else {
+                db.run('UPDATE sync_queue SET error = ? WHERE id = ?', [`[attempt ${nextAttempt}] ${errText}`, r.queueId]);
+              }
             }
           }
+          db.run('COMMIT;');
+          didWriteLocal = true;
+        } catch (err) {
+          try { db.run('ROLLBACK;'); } catch { }
+          throw err;
+        } finally {
+          setSuppressSave(false);
         }
         console.log(`[sync] Proxy pushed ${okCount}/${pushPayload.length} item(s) to ${cloudApiUrl}.`);
       } else {
@@ -1513,44 +1739,81 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
     }
   }
 
-  // 2. Pull tenant status, signed license updates & latest records from Cloud API
-  const pullResp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/pull`, {
+  // Fast path: immediate post-mutation sync only pushes local writes (no redundant 20-table pull)
+  if (opts.pushOnly) {
+    if (didWriteLocal) saveDatabase();
+    return;
+  }
+
+  // 2. Pull tenant status, signed license updates & incremental records from Cloud API
+  const lastProxyPull = opts.forceFullPull ? null : getLastSyncedAt('__proxy_pull__', tenantId);
+  const pullUrl = lastProxyPull
+    ? `${cloudApiUrl}/api/auth/cloud-sync/pull?since=${encodeURIComponent(lastProxyPull)}`
+    : `${cloudApiUrl}/api/auth/cloud-sync/pull`;
+
+  const pullResp = await fetch(pullUrl, {
     headers,
     signal: AbortSignal.timeout(25000),
   });
   if (pullResp.ok) {
+    _consecutiveCloudFailures = 0;
     const pullJson: any = await pullResp.json();
-    if (pullJson?.license) {
-      updateLocalSignedLicense(
-        {
-          status: pullJson.license.effective_status || pullJson.license.status,
-          plan: pullJson.license.plan,
-          expires_at: pullJson.license.effective_ends_at ?? pullJson.tenant?.expires_at ?? null,
-          trial_started_at: pullJson.license.trial_started_at ?? null,
-          trial_ends_at: pullJson.license.trial_ends_at ?? null,
-          plan_ends_at: pullJson.license.plan_ends_at ?? null,
-          is_grandfathered: Boolean(pullJson.license.is_grandfathered),
-          signed_license_token: pullJson.signedLicenseToken ?? null,
-          license_key_id: pullJson.licenseKeyId ?? null,
-          server_time_iso: pullJson.serverTime || new Date().toISOString(),
-        },
-        db
-      );
-    } else if (pullJson?.tenant?.status) {
-      updateActiveTenantStatus(pullJson.tenant.status, db, pullJson.tenant.plan, pullJson.tenant.expires_at);
+    // Batch all metadata + snapshot updates so saveDatabase() runs at most ONCE at the end
+    setSuppressSave(true);
+    try {
+      if (pullJson?.license) {
+        updateLocalSignedLicense(
+          {
+            status: pullJson.license.effective_status || pullJson.license.status,
+            plan: pullJson.license.plan,
+            expires_at: pullJson.license.effective_ends_at ?? pullJson.tenant?.expires_at ?? null,
+            trial_started_at: pullJson.license.trial_started_at ?? null,
+            trial_ends_at: pullJson.license.trial_ends_at ?? null,
+            plan_ends_at: pullJson.license.plan_ends_at ?? null,
+            is_grandfathered: Boolean(pullJson.license.is_grandfathered),
+            signed_license_token: pullJson.signedLicenseToken ?? null,
+            license_key_id: pullJson.licenseKeyId ?? null,
+            server_time_iso: pullJson.serverTime || new Date().toISOString(),
+          },
+          db
+        );
+        didWriteLocal = true;
+      } else if (pullJson?.tenant?.status) {
+        updateActiveTenantStatus(pullJson.tenant.status, db, pullJson.tenant.plan, pullJson.tenant.expires_at);
+        didWriteLocal = true;
+      }
+      if (pullJson?.commercial) {
+        setCachedSetting('commercial_config', pullJson.commercial, db);
+        didWriteLocal = true;
+      }
+    } finally {
+      setSuppressSave(false);
     }
-    if (pullJson?.commercial) {
-      setCachedSetting('commercial_config', pullJson.commercial, db);
-    }
+
     if (pullJson?.data && typeof pullJson.data === 'object') {
-      applyCloudSnapshotToSqlite(db, tenantId, pullJson.data);
+      const applied = applyCloudSnapshotToSqlite(db, tenantId, pullJson.data);
+      if (applied) didWriteLocal = true;
     }
-    _lastFullSyncAt = Date.now();
-    console.log(`[sync] Proxy sync cycle completed for tenant: ${tenantId}.`);
+
+    setLastSyncedAt('__proxy_pull__', tenantId, pullJson.serverTime || new Date().toISOString());
+    didWriteLocal = true;
+    const now = Date.now();
+    _lastFullSyncAt = now;
+    _lastKitchenSyncAt = now;
+    console.log(`[sync] Proxy ${pullJson?.incremental ? 'incremental' : 'full'} sync completed for tenant: ${tenantId}.`);
   } else {
     console.warn(`[sync] Proxy pull failed with HTTP ${pullResp.status} from ${cloudApiUrl}`);
   }
-  saveDatabase();
+  if (didWriteLocal) {
+    saveDatabase();
+  }
+}
+
+export interface KitchenSyncOptions {
+  /** Skip network round-trip if live SSE is connected and kitchen data was synced within this window (ms). */
+  maxStaleMs?: number;
+  /** Skip emitting local SSE notifications (used during checkout where caller immediately refreshes). */
+  skipEmit?: boolean;
 }
 
 /**
@@ -1558,11 +1821,22 @@ async function runProxySync(cloudApiUrl: string): Promise<void> {
  * Fetches only active/recent sessions, kitchen_orders, kitchen_order_items, session_orders, and products stock.
  * Safe to call right before checkout (endSession / getSessionSummary) or on Cloud SSE events — never throws.
  */
-export async function syncKitchenScopeNow(timeoutMs = 2500): Promise<boolean> {
+export async function syncKitchenScopeNow(timeoutMs = 2500, opts: KitchenSyncOptions = {}): Promise<boolean> {
   const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
   if (cloudSupabase || isTestEnv) return false;
   const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
   if (!cloudApiUrl) return false;
+
+  // Fast path for checkout guard:
+  // 1) If Cloud SSE bridge is live, no SSE event is pending pull, and we synced within maxStaleMs -> 0ms!
+  if (opts.maxStaleMs && _cloudSseConnected && !_lightPullTimer && Date.now() - _lastKitchenSyncAt < opts.maxStaleMs) {
+    return true;
+  }
+  // 2) If Cloud has failed repeatedly in the last 30s (offline café), don't freeze checkout waiting for timeout
+  if (opts.maxStaleMs && _consecutiveCloudFailures >= 2 && Date.now() - _lastCloudFailureAt < 30_000) {
+    return false;
+  }
+
   if (_isLightPulling) return false;
 
   let db: ReturnType<typeof getDb>;
@@ -1581,19 +1855,28 @@ export async function syncKitchenScopeNow(timeoutMs = 2500): Promise<boolean> {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!resp.ok) {
+      _consecutiveCloudFailures++;
+      _lastCloudFailureAt = Date.now();
       return false;
     }
+    _consecutiveCloudFailures = 0;
     const json: any = await resp.json();
+    _lastKitchenSyncAt = Date.now();
     if (json?.data && typeof json.data === 'object') {
-      applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data);
-      saveDatabase();
-      // Wake up local Electron UI listeners immediately
-      emitTenantEvent(cfg.tenant_id, 'order.status_changed', { source: 'cloud_sse' });
-      emitTenantEvent(cfg.tenant_id, 'session.updated', { source: 'cloud_sse' });
+      const applied = applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data);
+      if (applied) {
+        saveDatabase();
+      }
+      // Wake up local Electron UI listeners with ONE coalesced event (prevents double refetch storms)
+      if (!opts.skipEmit) {
+        emitTenantEvent(cfg.tenant_id, 'order.status_changed', { source: 'cloud_sse', includesSessionUpdate: true });
+      }
       return true;
     }
     return false;
   } catch {
+    _consecutiveCloudFailures++;
+    _lastCloudFailureAt = Date.now();
     return false;
   } finally {
     _isLightPulling = false;
@@ -1608,7 +1891,7 @@ function scheduleLightKitchenPull(reason: string): void {
       .then((ok) => {
         if (ok) console.log(`[sync] Light kitchen pull synced after cloud SSE event (${reason}).`);
       })
-      .catch(() => {});
+      .catch(() => { });
   }, 1500);
 }
 
@@ -1671,6 +1954,7 @@ export function ensureCloudSseBridge(): void {
       }
 
       _cloudSseConnected = true;
+      _consecutiveCloudFailures = 0;
       backoffMs = 3000;
       console.log(`[sync] Cloud SSE bridge connected → ${cloudApiUrl}`);
 
@@ -1747,8 +2031,11 @@ function stopCloudSseBridge(): void {
 }
 
 /** Processes outstanding items in the SQLite sync queue. */
-export async function runSync(): Promise<void> {
-  if (_isSyncing) return;
+export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
+  if (_isSyncing) {
+    if (opts.pushOnly) _pendingImmediatePush = true;
+    return;
+  }
 
   // Packaged Desktop mode: sync securely through Railway Cloud API if cloudSupabase is unavailable
   const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
@@ -1756,11 +2043,19 @@ export async function runSync(): Promise<void> {
     if (!cloudApiUrl) return;
     _isSyncing = true;
     try {
-      await runProxySync(cloudApiUrl);
+      await runProxySync(cloudApiUrl, opts);
     } catch (err: any) {
+      _consecutiveCloudFailures++;
+      _lastCloudFailureAt = Date.now();
       console.warn('[sync] Proxy sync cycle skipped:', err?.message || err);
     } finally {
       _isSyncing = false;
+      if (_pendingImmediatePush) {
+        _pendingImmediatePush = false;
+        setTimeout(() => {
+          void runSync({ pushOnly: true });
+        }, 150);
+      }
     }
     return;
   }
@@ -1771,8 +2066,10 @@ export async function runSync(): Promise<void> {
     return;
   }
 
-  // 1. Check subscription status
-  await verifySubscription();
+  // 1. Check subscription status (skip on fast pushOnly bursts)
+  if (!opts.pushOnly) {
+    await verifySubscription();
+  }
 
   _isSyncing = true;
   console.log('[sync] Starting sync cycle...');
@@ -1986,17 +2283,25 @@ export async function runSync(): Promise<void> {
       }
     }
 
-    // 4. Then pull latest changes from Cloud down to SQLite
-    if (tenantId) {
+    // 4. Then pull latest changes from Cloud down to SQLite (unless pushOnly fast-path)
+    if (tenantId && !opts.pushOnly) {
       await pullFromCloud(tenantId);
     }
 
-    saveDatabase();
+    if (rawItems.length > 0) {
+      saveDatabase();
+    }
   } catch (err: any) {
     console.error('[sync] Error in sync execution:', err.message);
   } finally {
     _isSyncing = false;
     console.log('[sync] Sync cycle finished.');
+    if (_pendingImmediatePush) {
+      _pendingImmediatePush = false;
+      setTimeout(() => {
+        void runSync({ pushOnly: true });
+      }, 150);
+    }
   }
 }
 
@@ -2059,9 +2364,10 @@ function cleanForCloud(tableName: string, record: Record<string, any>): Record<s
 }
 
 /**
- * Trigger an immediate sync cycle after a critical operation
+ * Trigger an immediate lightweight push after a critical operation
  * (e.g. start/close shift, start/end session).
- * Debounces rapid calls — waits 2 seconds after the last call before syncing.
+ * Debounces rapid calls — waits 1.5 seconds after the last call and pushes local mutations
+ * without running a redundant 20-table cloud pull.
  */
 export function triggerImmediateSync(): void {
   if (_immediateSyncTimer) {
@@ -2069,25 +2375,26 @@ export function triggerImmediateSync(): void {
   }
   _immediateSyncTimer = setTimeout(() => {
     _immediateSyncTimer = null;
-    console.log('[sync] Immediate sync triggered after critical operation...');
-    runSync().catch(err => console.error('[sync] Immediate sync failed:', err));
-  }, 2000);
+    runSync({ pushOnly: true }).catch(err => console.error('[sync] Immediate push failed:', err));
+  }, 1500);
 }
 
 /** Start the background sync worker. */
 export function startSyncEngine(intervalMs = 60000): void {
   if (_syncInterval) return;
 
-  // Run immediately on start, then periodically
+  // Connect lightweight Cloud SSE bridge quickly, and stagger initial sync after UI boot settles
+  setTimeout(() => {
+    ensureCloudSseBridge();
+  }, 1500);
   setTimeout(() => {
     runSync().catch(err => console.error('[sync] Startup sync failed:', err));
-    ensureCloudSseBridge();
-  }, 1000);
+  }, 3500);
 
   _syncInterval = setInterval(() => {
     ensureCloudSseBridge();
     // When Cloud SSE bridge is connected & there are no queued local writes,
-    // relax heavy 20-table full sync to every 3 minutes (reduces idle server load by ~66%)
+    // relax periodic incremental sync to every 3 minutes (reduces idle server & DB load)
     if (!cloudSupabase && _cloudSseConnected && Date.now() - _lastFullSyncAt < 180000) {
       try {
         const qRes = getDb().exec('SELECT COUNT(*) FROM sync_queue WHERE synced = 0');

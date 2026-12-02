@@ -2765,29 +2765,68 @@ export async function cloudSyncPull(req: Request, res: Response) {
     return;
   }
 
+  const sinceRaw = String(req.query.since || '').trim();
+  const forceFull = String(req.query.full || '').trim() === '1';
+  const sinceDate = sinceRaw && !forceFull ? new Date(sinceRaw) : null;
+  const isIncremental = Boolean(sinceDate && !Number.isNaN(sinceDate.getTime()));
+  // 60-second safety overlap prevents missing concurrent cloud commits or minor clock drift
+  const safeSince = isIncremental ? new Date(sinceDate!.getTime() - 60_000).toISOString() : null;
+
+  let customersQuery = cloudSupabase.from('customers').select('*').eq('tenant_id', tenantId);
+  let shiftsQuery = cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false });
+  let sessionsQuery = cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false });
+  let invoicesQuery = cloudSupabase.from('invoices').select('*').eq('tenant_id', tenantId).order('issued_at', { ascending: false });
+  let reservationsQuery = cloudSupabase.from('reservations').select('*').eq('tenant_id', tenantId);
+  let expensesQuery = cloudSupabase.from('shift_expenses').select('*').eq('tenant_id', tenantId);
+  let kitchenOrdersQuery = cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
+  let kitchenItemsQuery = cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId);
+  let sessionOrdersQuery = cloudSupabase.from('session_orders').select('*, session:sessions!inner(tenant_id)').eq('session.tenant_id', tenantId);
+  let standaloneQuery = cloudSupabase.from('standalone_orders').select('*').eq('tenant_id', tenantId);
+  let transfersQuery = cloudSupabase.from('session_transfers').select('*').eq('tenant_id', tenantId);
+  let pausesQuery = cloudSupabase.from('session_pauses').select('*').eq('tenant_id', tenantId);
+  let stockLogsQuery = cloudSupabase.from('product_stock_logs').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
+  let closingsQuery = cloudSupabase.from('monthly_closings').select('*').eq('tenant_id', tenantId);
+
+  if (safeSince) {
+    customersQuery = customersQuery.gt('created_at', safeSince);
+    shiftsQuery = shiftsQuery.or(`status.eq.active,created_at.gt.${safeSince},ended_at.gt.${safeSince}`);
+    sessionsQuery = sessionsQuery.or(`status.eq.active,created_at.gt.${safeSince},ended_at.gt.${safeSince}`);
+    invoicesQuery = invoicesQuery.or(`issued_at.gt.${safeSince},paid_at.gt.${safeSince}`);
+    reservationsQuery = reservationsQuery.or(`status.in.(pending,active),created_at.gt.${safeSince}`);
+    expensesQuery = expensesQuery.gt('created_at', safeSince);
+    kitchenOrdersQuery = kitchenOrdersQuery.or(`status.in.(pending,preparing,ready),updated_at.gt.${safeSince}`);
+    kitchenItemsQuery = kitchenItemsQuery.gt('created_at', safeSince);
+    sessionOrdersQuery = sessionOrdersQuery.gt('created_at', safeSince);
+    standaloneQuery = standaloneQuery.gt('created_at', safeSince);
+    transfersQuery = transfersQuery.gt('created_at', safeSince);
+    pausesQuery = pausesQuery.or(`paused_at.gt.${safeSince},resumed_at.gt.${safeSince}`);
+    stockLogsQuery = stockLogsQuery.gt('created_at', safeSince);
+    closingsQuery = closingsQuery.gt('updated_at', safeSince);
+  }
+
   const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, shiftsRes, sessionsRes, invoicesRes, reservationsRes, expensesRes, kitchenOrdersRes, kitchenItemsRes, ordersRes, standaloneRes, transfersRes, pausesRes, stockLogsRes, closingsRes, issuedLicense, commercial] =
     await Promise.all([
       cloudSupabase.from('tenants').select('status, plan, expires_at').eq('id', tenantId).maybeSingle(),
       cloudSupabase.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId),
       cloudSupabase.from('devices').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('customers').select('*').eq('tenant_id', tenantId),
+      customersQuery,
       cloudSupabase.from('product_categories').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('products').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
       cloudSupabase.from('cafe_tables').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false }),
-      cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false }),
-      cloudSupabase.from('invoices').select('*').eq('tenant_id', tenantId).order('issued_at', { ascending: false }),
-      cloudSupabase.from('reservations').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('shift_expenses').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }),
-      cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('session_orders').select('*, session:sessions!inner(tenant_id)').eq('session.tenant_id', tenantId),
-      cloudSupabase.from('standalone_orders').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('session_transfers').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('session_pauses').select('*').eq('tenant_id', tenantId),
-      cloudSupabase.from('product_stock_logs').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }),
-      cloudSupabase.from('monthly_closings').select('*').eq('tenant_id', tenantId),
+      shiftsQuery,
+      sessionsQuery,
+      invoicesQuery,
+      reservationsQuery,
+      expensesQuery,
+      kitchenOrdersQuery,
+      kitchenItemsQuery,
+      sessionOrdersQuery,
+      standaloneQuery,
+      transfersQuery,
+      pausesQuery,
+      stockLogsQuery,
+      closingsQuery,
       issueSignedLicenseForTenant(tenantId).catch(() => null),
       getCommercialConfig().catch(() => null),
     ]);
@@ -2795,11 +2834,9 @@ export async function cloudSyncPull(req: Request, res: Response) {
   // Enforce strict FK integrity across the returned snapshot so Desktop SQLite (PRAGMA foreign_keys = ON) never rejects any row
   const users = usersRes.data || [];
   const devices = devicesRes.data || [];
-  const customers = customersRes.data || [];
   const categories = categoriesRes.data || [];
   const userIds = new Set<string>(users.map((u: any) => u.id));
   const deviceIds = new Set<string>(devices.map((d: any) => d.id));
-  const customerIds = new Set<string>(customers.map((c: any) => c.id));
   const categoryIds = new Set<string>(categories.map((c: any) => c.id));
 
   const products = (productsRes.data || []).map((p: any) => ({ ...p, category_id: pickOrNull(categoryIds, p.category_id) }));
@@ -2807,10 +2844,103 @@ export async function cloudSyncPull(req: Request, res: Response) {
   const rooms = (roomsRes.data || []).map((r: any) => ({ ...r, device_id: pickOrNull(deviceIds, r.device_id) }));
   const cafe_tables = (tablesRes.data || []).map((t: any) => ({ ...t, device_id: pickOrNull(deviceIds, t.device_id) }));
 
-  const shifts = (shiftsRes.data || []).filter((sh: any) => sh.user_id && userIds.has(sh.user_id));
+  // In incremental mode, fetch any parent rows referenced by incremental child rows so FK integrity stays 100% airtight
+  const rawSessionsList: any[] = [...(sessionsRes.data || [])];
+  const rawShiftsList: any[] = [...(shiftsRes.data || [])];
+  const rawCustomersList: any[] = [...(customersRes.data || [])];
+  const rawKitchenOrdersList: any[] = [...(kitchenOrdersRes.data || [])];
+  const rawInvoicesList: any[] = invoicesRes.data || [];
+  const rawReservationsList: any[] = reservationsRes.data || [];
+  const rawExpensesList: any[] = expensesRes.data || [];
+  const rawKitchenItemsList: any[] = kitchenItemsRes.data || [];
+  const rawSessionOrdersList: any[] = ordersRes.data || [];
+  const rawStandaloneList: any[] = standaloneRes.data || [];
+  const rawTransfersList: any[] = transfersRes.data || [];
+  const rawPausesList: any[] = pausesRes.data || [];
+
+  if (isIncremental) {
+    const presentSessionIds = new Set<string>(rawSessionsList.map((s: any) => s.id));
+    const missingSessionIds = Array.from(new Set<string>([
+      ...rawInvoicesList.map((r: any) => r.session_id),
+      ...rawKitchenOrdersList.map((r: any) => r.session_id),
+      ...rawSessionOrdersList.map((r: any) => r.session_id),
+      ...rawTransfersList.map((r: any) => r.session_id),
+      ...rawPausesList.map((r: any) => r.session_id),
+    ].filter((id: any): id is string => Boolean(id) && !presentSessionIds.has(id))));
+
+    const presentShiftIds = new Set<string>(rawShiftsList.map((sh: any) => sh.id));
+    const missingShiftIds = Array.from(new Set<string>([
+      ...rawInvoicesList.map((r: any) => r.shift_id),
+      ...rawExpensesList.map((r: any) => r.shift_id),
+      ...rawStandaloneList.map((r: any) => r.shift_id),
+    ].filter((id: any): id is string => Boolean(id) && !presentShiftIds.has(id))));
+
+    const presentKitchenOrderIds = new Set<string>(rawKitchenOrdersList.map((ko: any) => ko.id));
+    const missingKitchenOrderIds = Array.from(new Set<string>(
+      rawKitchenItemsList
+        .map((ki: any) => ki.order_id)
+        .filter((id: any): id is string => Boolean(id) && !presentKitchenOrderIds.has(id))
+    ));
+
+    const [extraSessionsRes, extraShiftsRes, extraKoRes] = await Promise.all([
+      missingSessionIds.length > 0
+        ? cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).in('id', missingSessionIds.slice(0, 200))
+        : Promise.resolve({ data: [] }),
+      missingShiftIds.length > 0
+        ? cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId).in('id', missingShiftIds.slice(0, 200))
+        : Promise.resolve({ data: [] }),
+      missingKitchenOrderIds.length > 0
+        ? cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).in('id', missingKitchenOrderIds.slice(0, 200))
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    for (const s of extraSessionsRes.data || []) {
+      if (!presentSessionIds.has(s.id)) {
+        presentSessionIds.add(s.id);
+        rawSessionsList.push(s);
+      }
+    }
+    for (const sh of extraShiftsRes.data || []) {
+      if (!presentShiftIds.has(sh.id)) {
+        presentShiftIds.add(sh.id);
+        rawShiftsList.push(sh);
+      }
+    }
+    for (const ko of extraKoRes.data || []) {
+      if (!presentKitchenOrderIds.has(ko.id)) {
+        presentKitchenOrderIds.add(ko.id);
+        rawKitchenOrdersList.push(ko);
+      }
+    }
+
+    const presentCustomerIds = new Set<string>(rawCustomersList.map((c: any) => c.id));
+    const missingCustomerIds = Array.from(new Set<string>([
+      ...rawSessionsList.map((s: any) => s.customer_id),
+      ...rawReservationsList.map((r: any) => r.customer_id),
+    ].filter((id: any): id is string => Boolean(id) && !presentCustomerIds.has(id))));
+
+    if (missingCustomerIds.length > 0) {
+      const extraCustRes = await cloudSupabase
+        .from('customers')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .in('id', missingCustomerIds.slice(0, 200));
+      for (const c of extraCustRes.data || []) {
+        if (!presentCustomerIds.has(c.id)) {
+          presentCustomerIds.add(c.id);
+          rawCustomersList.push(c);
+        }
+      }
+    }
+  }
+
+  const customers = rawCustomersList;
+  const customerIds = new Set<string>(customers.map((c: any) => c.id));
+
+  const shifts = rawShiftsList.filter((sh: any) => sh.user_id && userIds.has(sh.user_id));
   const shiftIds = new Set<string>(shifts.map((sh: any) => sh.id));
 
-  const sessions = (sessionsRes.data || [])
+  const sessions = rawSessionsList
     .filter((s: any) => s.device_id && deviceIds.has(s.device_id))
     .map((s: any) => ({
       ...s,
@@ -2819,7 +2949,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
     }));
   const sessionIds = new Set<string>(sessions.map((s: any) => s.id));
 
-  const invoices = (invoicesRes.data || [])
+  const invoices = rawInvoicesList
     .filter((inv: any) => inv.session_id && sessionIds.has(inv.session_id))
     .map((inv: any) => ({
       ...inv,
@@ -2827,7 +2957,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
       created_by: pickOrNull(userIds, inv.created_by),
     }));
 
-  const reservations = (reservationsRes.data || [])
+  const reservations = rawReservationsList
     .filter((r: any) => r.device_id && deviceIds.has(r.device_id))
     .map((r: any) => ({
       ...r,
@@ -2835,11 +2965,11 @@ export async function cloudSyncPull(req: Request, res: Response) {
       created_by: pickOrNull(userIds, r.created_by),
     }));
 
-  const shift_expenses = (expensesRes.data || [])
+  const shift_expenses = rawExpensesList
     .filter((ex: any) => ex.shift_id && shiftIds.has(ex.shift_id))
     .map((ex: any) => ({ ...ex, created_by: pickOrNull(userIds, ex.created_by) }));
 
-  const kitchen_orders = (kitchenOrdersRes.data || [])
+  const kitchen_orders = rawKitchenOrdersList
     .filter((ko: any) => ko.session_id && sessionIds.has(ko.session_id))
     .map((ko: any) => ({
       ...ko,
@@ -2851,16 +2981,16 @@ export async function cloudSyncPull(req: Request, res: Response) {
     }));
   const kitchenOrderIds = new Set<string>(kitchen_orders.map((ko: any) => ko.id));
 
-  const kitchen_order_items = (kitchenItemsRes.data || [])
+  const kitchen_order_items = rawKitchenItemsList
     .filter((ki: any) => ki.order_id && kitchenOrderIds.has(ki.order_id) && ki.product_id && productIds.has(ki.product_id))
     .map((ki: any) => ({ ...ki, category_id: pickOrNull(categoryIds, ki.category_id) }));
   const kitchenItemIds = new Set<string>(kitchen_order_items.map((ki: any) => ki.id));
 
-  const session_orders = (ordersRes.data || [])
+  const session_orders = rawSessionOrdersList
     .filter((so: any) => so.session_id && sessionIds.has(so.session_id) && so.product_id && productIds.has(so.product_id))
     .map((so: any) => ({ ...so, kitchen_order_item_id: pickOrNull(kitchenItemIds, so.kitchen_order_item_id) }));
 
-  const standalone_orders = (standaloneRes.data || [])
+  const standalone_orders = rawStandaloneList
     .filter((st: any) => st.product_id && productIds.has(st.product_id))
     .map((st: any) => ({
       ...st,
@@ -2868,11 +2998,11 @@ export async function cloudSyncPull(req: Request, res: Response) {
       created_by: pickOrNull(userIds, st.created_by),
     }));
 
-  const session_transfers = (transfersRes.data || [])
+  const session_transfers = rawTransfersList
     .filter((tr: any) => tr.session_id && sessionIds.has(tr.session_id) && tr.from_device_id && deviceIds.has(tr.from_device_id) && tr.to_device_id && deviceIds.has(tr.to_device_id))
     .map((tr: any) => ({ ...tr, transferred_by: pickOrNull(userIds, tr.transferred_by) }));
 
-  const session_pauses = (pausesRes.data || [])
+  const session_pauses = rawPausesList
     .filter((p: any) => p.session_id && sessionIds.has(p.session_id))
     .map((p: any) => ({
       ...p,
@@ -2893,6 +3023,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
 
   res.json({
     success: true,
+    incremental: isIncremental,
     tenant: tenantRes.data || null,
     // Additive V2 license refresh fields (ignored by v1.5.0 desktop clients)
     license: issuedLicense?.license ?? null,
@@ -2928,7 +3059,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
 /** POST /api/auth/sync — Manually trigger bidirectional cloud sync. */
 export async function triggerSync(_req: Request, res: Response) {
   const { runSync } = require('../lib/sync-engine');
-  await runSync();
+  await runSync({ forceFullPull: true });
   res.json({
     success: true,
     message: 'Synchronization completed successfully',

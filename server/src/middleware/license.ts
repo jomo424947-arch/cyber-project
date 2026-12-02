@@ -92,12 +92,21 @@ function logLicenseCheckFailureThrottled(
   });
 }
 
+let _cachedLocalLicCfg: LicensingConfig | null = null;
+let _cachedLocalLicCfgAt = 0;
+
 function getLocalLicensingConfigSync(): LicensingConfig {
-  const cached = getCachedSetting<Partial<LicensingConfig>>('licensing_config');
-  if (cached && typeof cached === 'object') {
-    return { ...DEFAULT_LICENSING_CONFIG, ...cached };
+  const now = Date.now();
+  if (_cachedLocalLicCfg && now - _cachedLocalLicCfgAt < 60_000) {
+    return _cachedLocalLicCfg;
   }
-  return DEFAULT_LICENSING_CONFIG;
+  const cached = getCachedSetting<Partial<LicensingConfig>>('licensing_config');
+  const resolved = cached && typeof cached === 'object'
+    ? { ...DEFAULT_LICENSING_CONFIG, ...cached }
+    : DEFAULT_LICENSING_CONFIG;
+  _cachedLocalLicCfg = resolved;
+  _cachedLocalLicCfgAt = now;
+  return resolved;
 }
 
 /**
@@ -187,7 +196,7 @@ export function licenseCheck(req: Request, res: Response, next: NextFunction) {
     if (evaluated.shouldFlagTamper) {
       updateLocalClockCheck({ clockTampered: true });
       logLicenseCheckFailureThrottled(tenantId, 'CLOCK_TAMPERED', 'clock_rollback', req);
-    } else if (evaluated.shouldAdvanceWatermark && Date.now() - _lastWatermarkSaveMs > 60_000) {
+    } else if (evaluated.shouldAdvanceWatermark && Date.now() - _lastWatermarkSaveMs > 5 * 60_000) {
       _lastWatermarkSaveMs = Date.now();
       updateLocalClockCheck({ lastLocalCheckAt: new Date().toISOString() });
     }

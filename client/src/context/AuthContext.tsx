@@ -4,6 +4,8 @@ import {
   useState,
   useEffect,
   useCallback,
+  useMemo,
+  useRef,
   ReactNode,
 } from 'react';
 import { dataService } from '../services';
@@ -101,7 +103,7 @@ interface AuthContextValue {
   logout: () => Promise<void>;
   activate: (email: string, password: string) => Promise<void>;
   retryConnection: () => void;
-  refreshActivationStatus: () => Promise<void>;
+  refreshActivationStatus: (force?: boolean) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -123,6 +125,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [serverOffline, setServerOffline] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
+  // Throttle periodic license/activation refreshes to avoid redundant requests on every route change or Alt-Tab
+  const lastActivationRefreshRef = useRef(0);
+  const lastLicenseRefreshRef = useRef(0);
+  const LICENSE_REFRESH_COOLDOWN_MS = 3 * 60 * 1000;
+
+  const openSubscribeModal = useCallback(() => setShowSubscribeModal(true), []);
+  const closeSubscribeModal = useCallback(() => setShowSubscribeModal(false), []);
+
   const loadPublicConfig = useCallback(async () => {
     try {
       const cfg = await dataService.getPublicConfig();
@@ -134,7 +144,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const loadMyLicense = useCallback(async () => {
+  const loadMyLicense = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastLicenseRefreshRef.current < LICENSE_REFRESH_COOLDOWN_MS) {
+      return null;
+    }
+    lastLicenseRefreshRef.current = now;
     try {
       const res = await dataService.getMyLicense();
       if (res?.commercial) {
@@ -174,12 +189,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return nextLic;
       }
     } catch {
-      // ignore when unauthenticated or endpoint unavailable
+      // Allow retry on next call if request failed
+      lastLicenseRefreshRef.current = 0;
     }
     return null;
   }, []);
 
-  const refreshActivationStatus = useCallback(async () => {
+  const refreshActivationStatus = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastActivationRefreshRef.current < LICENSE_REFRESH_COOLDOWN_MS) {
+      return;
+    }
+    lastActivationRefreshRef.current = now;
     try {
       const statusRes: any = await dataService.getActivationStatus();
       setActivationStatus(statusRes.status);
@@ -193,10 +214,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setTenant(statusRes.tenant);
       }
       if (user) {
-        await loadMyLicense();
+        await loadMyLicense(force);
       }
     } catch {
-      // ignore
+      lastActivationRefreshRef.current = 0;
     }
   }, [user, loadMyLicense]);
 
@@ -206,8 +227,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await dataService.syncCloud().catch(() => { });
       }
     } catch { }
-    await refreshActivationStatus();
-    return loadMyLicense();
+    await refreshActivationStatus(true);
+    return loadMyLicense(true);
   }, [refreshActivationStatus, loadMyLicense]);
 
   const logout = useCallback(async () => {
@@ -216,6 +237,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore — cookies will be cleared by the backend.
     }
+    lastActivationRefreshRef.current = 0;
+    lastLicenseRefreshRef.current = 0;
     setUser(null);
     setLicenseInfo(null);
     setShowSubscribeModal(false);
@@ -226,7 +249,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (res.success) {
       setIsActivated(true);
       setActivationStatus(res.tenant?.status || 'active');
-      await refreshActivationStatus();
+      await refreshActivationStatus(true);
       try {
         const loginRes = await dataService.login(email, password);
         setUser(loginRes.user);
@@ -245,7 +268,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Load license details whenever authenticated user changes
   useEffect(() => {
     if (user) {
-      void loadMyLicense();
+      void loadMyLicense(true);
     }
   }, [user, loadMyLicense]);
 
@@ -253,7 +276,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onLicenseRequired = () => {
       setShowSubscribeModal(true);
-      void loadMyLicense();
+      void loadMyLicense(true);
     };
     window.addEventListener('ccms:license-required', onLicenseRequired);
     return () => window.removeEventListener('ccms:license-required', onLicenseRequired);
@@ -274,16 +297,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         void loadPublicConfig();
 
+        // Fast progressive retries match parallel Electron server boot (~150ms first retry, up to ~3.2s total)
+        const retryDelaysMs = [150, 200, 300, 400, 500, 700, 900];
         let statusRes: any = null;
         let lastErr: any = null;
-        for (let attempt = 0; attempt < 5; attempt++) {
+        for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
           try {
             statusRes = await dataService.getActivationStatus();
             break;
           } catch (probeErr) {
             lastErr = probeErr;
-            if (isNetworkError(probeErr) && attempt < 4) {
-              await new Promise((r) => setTimeout(r, 700));
+            if (isNetworkError(probeErr) && attempt < retryDelaysMs.length) {
+              await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
             } else {
               break;
             }
@@ -293,6 +318,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!statusRes) {
           throw lastErr;
         }
+        lastActivationRefreshRef.current = Date.now();
 
         const v2 = Boolean(statusRes.licenseEnforcementV2);
         const canEnterApp =
@@ -353,38 +379,61 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       effStatus === 'signature_invalid');
   const isBlocked = licenseEnforcementV2 && (Boolean(licenseInfo?.blocked_all) || effStatus === 'blocked');
 
+  const contextValue = useMemo<AuthContextValue>(
+    () => ({
+      user,
+      tenant,
+      licenseInfo,
+      publicConfig,
+      licenseEnforcementV2,
+      isReadOnly,
+      isBlocked,
+      showSubscribeModal,
+      openSubscribeModal,
+      closeSubscribeModal,
+      refreshLicenseNow,
+      loading,
+      serverOffline,
+      isAuthenticated: !!user,
+      isAdmin: user?.role === 'admin',
+      isStaff: user?.role === 'staff',
+      isWaiter: user?.role === 'waiter',
+      isKitchen: user?.role === 'kitchen',
+      isStaffOrAdmin: user?.role === 'admin' || user?.role === 'staff',
+      homePath: getRoleHomePath(user?.role),
+      isActivated,
+      activationStatus,
+      setUser,
+      logout,
+      activate,
+      retryConnection,
+      refreshActivationStatus,
+    }),
+    [
+      user,
+      tenant,
+      licenseInfo,
+      publicConfig,
+      licenseEnforcementV2,
+      isReadOnly,
+      isBlocked,
+      showSubscribeModal,
+      openSubscribeModal,
+      closeSubscribeModal,
+      refreshLicenseNow,
+      loading,
+      serverOffline,
+      isActivated,
+      activationStatus,
+      logout,
+      activate,
+      retryConnection,
+      refreshActivationStatus,
+    ]
+  );
+
   return (
-    <AuthContext.Provider
-      value={{
-        user,
-        tenant,
-        licenseInfo,
-        publicConfig,
-        licenseEnforcementV2,
-        isReadOnly,
-        isBlocked,
-        showSubscribeModal,
-        openSubscribeModal: () => setShowSubscribeModal(true),
-        closeSubscribeModal: () => setShowSubscribeModal(false),
-        refreshLicenseNow,
-        loading,
-        serverOffline,
-        isAuthenticated: !!user,
-        isAdmin: user?.role === 'admin',
-        isStaff: user?.role === 'staff',
-        isWaiter: user?.role === 'waiter',
-        isKitchen: user?.role === 'kitchen',
-        isStaffOrAdmin: user?.role === 'admin' || user?.role === 'staff',
-        homePath: getRoleHomePath(user?.role),
-        isActivated,
-        activationStatus,
-        setUser,
-        logout,
-        activate,
-        retryConnection,
-        refreshActivationStatus,
-      }}
-    >
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

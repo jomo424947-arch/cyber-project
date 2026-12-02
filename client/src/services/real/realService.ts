@@ -1,5 +1,6 @@
 import { http, clearStoredTokens } from '../http';
 import { localDb } from '../localDb';
+import { naturalCompare } from '../../utils/naturalSort';
 import type { DataService } from '../api';
 import type {
   User,
@@ -278,7 +279,7 @@ export const realService: DataService = {
 
   async listDevices() {
     const { data } = await http.get<ListWrap<Device>>('/api/devices');
-    return data.data;
+    return [...(data.data ?? [])].sort((a, b) => naturalCompare(a.name, b.name));
   },
   async createDevice(payload: CreateDevicePayload) {
     const { data } = await http.post<OneWrap<Device>>('/api/devices', payload);
@@ -349,10 +350,14 @@ export const realService: DataService = {
 
   // ─── Billing ─────────────────────────────────────────────────────────────
 
-  async listInvoices(filter) {
-    const paidParam =
-      filter === 'paid' ? '?paid=true' : filter === 'unpaid' ? '?paid=false' : '';
-    const { data } = await http.get<ListWrap<Invoice>>(`/api/invoices${paidParam}`);
+  async listInvoices(filter, opts) {
+    const params = new URLSearchParams();
+    if (filter === 'paid') params.set('paid', 'true');
+    else if (filter === 'unpaid') params.set('paid', 'false');
+    if (opts?.since) params.set('since', opts.since);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    const { data } = await http.get<ListWrap<Invoice>>(`/api/invoices${qs ? `?${qs}` : ''}`);
     return data.data;
   },
   async payInvoice(id) {
@@ -550,7 +555,7 @@ export const realService: DataService = {
 
   async listRooms() {
     const { data } = await http.get<ListWrap<GamingRoom>>('/api/rooms');
-    return data.data;
+    return [...(data.data ?? [])].sort((a, b) => naturalCompare(a.name, b.name));
   },
   async createRoom(payload) {
     const { data } = await http.post<OneWrap<GamingRoom>>('/api/rooms', payload);
@@ -568,7 +573,9 @@ export const realService: DataService = {
 
   async listCafeTables() {
     const { data } = await http.get<ListWrap<CafeTable>>('/api/cafe-tables');
-    return data.data;
+    return [...(data.data ?? [])].sort((a, b) =>
+      naturalCompare(a.table_number || a.name, b.table_number || b.name)
+    );
   },
   async createCafeTable(payload) {
     const { data } = await http.post<OneWrap<CafeTable>>('/api/cafe-tables', payload);

@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
+import { naturalCompare } from '../lib/natural-sort';
 import type { DbCafeTable, DbSession } from '../lib/types';
 
 /** GET /api/cafe-tables — list all café tables with linked device details and active session. */
@@ -60,14 +61,16 @@ export async function listCafeTables(req: Request, res: Response) {
     }
   }
 
-  // 4. Attach active session and status to each table
-  const result: DbCafeTable[] = tables.map((t) => {
-    const activeSession = t.device_id ? activeSessionsMap.get(t.device_id) || null : null;
-    return {
-      ...t,
-      active_session: activeSession,
-    };
-  });
+  // 4. Attach active session and status to each table, sorted in natural numeric order (1, 2, ..., 10, 11)
+  const result: DbCafeTable[] = tables
+    .map((t) => {
+      const activeSession = t.device_id ? activeSessionsMap.get(t.device_id) || null : null;
+      return {
+        ...t,
+        active_session: activeSession,
+      };
+    })
+    .sort((a, b) => naturalCompare(a.table_number || a.name, b.table_number || b.name));
 
   res.json({ data: result });
 }

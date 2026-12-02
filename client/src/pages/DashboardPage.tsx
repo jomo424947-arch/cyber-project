@@ -74,17 +74,27 @@ export default function DashboardPage() {
   };
 
   // Fetch everything in parallel via a single async wrapper.
+  // Skip fetching the entire historical invoices table on every 15s poll:
+  // Admins get accurate today revenue from revenueReport(); only fetch today's paid invoices as a lightweight fallback.
   const { data, loading, error, refetch } = useAsync(async () => {
-    const [devices, sessions, invoices, reservations, revReport, activeShift, cafeTables, openKitchenOrders] = await Promise.all([
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayStartIso = todayStart.toISOString();
+
+    const [devices, sessions, reservations, revReport, activeShift, cafeTables, openKitchenOrders] = await Promise.all([
       dataService.listDevices(),
       dataService.listSessions('active'),
-      dataService.listInvoices(),
       dataService.listReservations(),
       isAdmin ? dataService.revenueReport().catch(() => null) : Promise.resolve(null),
       dataService.getActiveShift().catch(() => null),
       dataService.listCafeTables().catch(() => []),
       dataService.listKitchenOrders({ status: 'active' }).catch(() => []),
     ]);
+
+    const invoices = revReport?.totals
+      ? []
+      : await dataService.listInvoices('paid', { since: todayStartIso, limit: 250 }).catch(() => []);
+
     return {
       devices,
       sessions,
@@ -97,12 +107,13 @@ export default function DashboardPage() {
     };
   }, [isAdmin]);
 
-  // Auto-poll every 15 seconds + live SSE refresh when kitchen orders change or get delivered
+  // Single 15s poller + live debounced SSE push (no duplicate fallback timer or duplicate visibility listeners)
   usePolling(refetch, 15000);
   useKitchenEvents({
     enabled: true,
     onRefresh: refetch,
-    fallbackPollMs: 30000,
+    enableFallbackPolling: false,
+    enableVisibilityRefresh: false,
   });
 
   const stats = useMemo(() => {

@@ -785,8 +785,8 @@ export async function listSessionTransfers(req: Request, res: Response) {
 
 /** POST /api/sessions/:id/end — end a session, compute duration + cost, generate invoice. */
 export async function endSession(req: Request, res: Response) {
-  // Packaged Desktop checkout guard: pull latest waiter/kitchen orders from Cloud (<=2.5s) before billing
-  await syncKitchenScopeNow(2500);
+  // Packaged Desktop checkout guard: pull latest waiter/kitchen orders from Cloud (<=900ms, 0ms when live-synced or offline) before billing
+  await syncKitchenScopeNow(900, { maxStaleMs: 8000, skipEmit: true });
 
   const { id } = req.params;
   const {
@@ -1524,8 +1524,8 @@ export async function listSessionOrders(req: Request, res: Response) {
  * For active sessions the time cost is computed live up to "now".
  */
 export async function getSessionSummary(req: Request, res: Response) {
-  // Packaged Desktop checkout guard: ensure delivered waiter orders appear on bill preview immediately
-  await syncKitchenScopeNow(2500);
+  // Packaged Desktop checkout guard: ensure delivered waiter orders appear on bill preview (<=900ms, 0ms when live-synced or offline)
+  await syncKitchenScopeNow(900, { maxStaleMs: 8000, skipEmit: true });
 
   const { id } = req.params;
   const round2 = (n: number) => Math.round(n * 100) / 100;

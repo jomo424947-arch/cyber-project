@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, utilityProcess } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const fs = require('fs');
@@ -14,6 +14,9 @@ if (!gotTheLock) {
 }
 
 let mainWindow = null;
+let serverProcess = null;
+let serverReady = false;
+let isQuitting = false;
 const logPath = path.join(app.getPath('userData'), 'ccms-error.log');
 
 const origConsoleLog = console.log;
@@ -22,15 +25,64 @@ const origConsoleErr = console.error;
 let _isLogging = false;
 
 const MAX_LOG_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB log rotation threshold
+let _logBuffer = [];
+let _logFlushTimer = null;
+let _logWriteCount = 0;
+
+function flushLogsSync() {
+  if (_logFlushTimer) {
+    clearTimeout(_logFlushTimer);
+    _logFlushTimer = null;
+  }
+  if (_logBuffer.length === 0) return;
+  const chunk = _logBuffer.join('');
+  _logBuffer = [];
+  try {
+    fs.appendFileSync(logPath, chunk);
+  } catch {
+    // ignore
+  }
+}
+
+function flushLogsAsync() {
+  _logFlushTimer = null;
+  if (_logBuffer.length === 0) return;
+  const chunk = _logBuffer.join('');
+  _logBuffer = [];
+  _logWriteCount++;
+
+  const shouldCheckRotate = _logWriteCount % 50 === 0;
+  const writeChunk = () => {
+    fs.promises.appendFile(logPath, chunk).catch(() => {});
+  };
+
+  if (shouldCheckRotate) {
+    fs.promises.stat(logPath)
+      .then((st) => {
+        if (st.size >= MAX_LOG_SIZE_BYTES) {
+          const rotated = `${logPath}.old`;
+          return fs.promises.unlink(rotated).catch(() => {}).then(() => fs.promises.rename(logPath, rotated)).catch(() => {});
+        }
+      })
+      .catch(() => {})
+      .finally(writeChunk);
+  } else {
+    writeChunk();
+  }
+}
 
 function appendLogSafe(line) {
   try {
-    if (fs.existsSync(logPath) && fs.statSync(logPath).size >= MAX_LOG_SIZE_BYTES) {
-      const rotated = `${logPath}.old`;
-      try { fs.unlinkSync(rotated); } catch {}
-      fs.renameSync(logPath, rotated);
+    _logBuffer.push(line);
+    if (_logBuffer.length >= 40) {
+      if (_logFlushTimer) {
+        clearTimeout(_logFlushTimer);
+        _logFlushTimer = null;
+      }
+      flushLogsAsync();
+    } else if (!_logFlushTimer) {
+      _logFlushTimer = setTimeout(flushLogsAsync, 500);
     }
-    fs.appendFileSync(logPath, line);
   } catch {
     // ignore
   }
@@ -46,6 +98,7 @@ function logError(message, err) {
 // Global exception loggers
 process.on('uncaughtException', (err) => {
   logError('Uncaught Exception in Main Process', err);
+  flushLogsSync();
 });
 process.on('unhandledRejection', (reason) => {
   logError('Unhandled Rejection in Main Process', reason);
@@ -138,52 +191,105 @@ function getOrCreateMachineId() {
   }
 }
 
-// Start the embedded Express server in production
+// Start the embedded Express server in an isolated Electron utilityProcess
+// so SQLite WASM exports, sync cycles, and HTTP work NEVER block the Main/UI thread.
 function startServer() {
   try {
     const serverPath = path.join(__dirname, 'server', 'index.js');
-    if (fs.existsSync(serverPath)) {
-      logError('🚀 Starting embedded Express server...', '');
-
-      // Set production variables
-      process.env.PORT = '5000';
-      process.env.HOST = process.env.HOST || '127.0.0.1';
-      process.env.NODE_ENV = 'production';
-      process.env.OFFLINE_MODE = 'true';
-      if (!process.env.JWT_SECRET) {
-        process.env.JWT_SECRET = getOrCreateLocalJwtSecret();
-      }
-
-      // Ensure the SQLite database uses the app data directory
-      process.env.APPDATA = app.getPath('appData');
-
-      // Load the server
-      require(serverPath);
-      logError('✓ Embedded server module loaded.', '');
-    } else {
+    if (!fs.existsSync(serverPath)) {
       logError('ℹ Embedded server entry point not found (dev mode or separate server process): ' + serverPath, '');
+      return;
     }
+
+    const localJwtSecret = process.env.JWT_SECRET || getOrCreateLocalJwtSecret();
+    const serverEnv = {
+      ...process.env,
+      PORT: '5000',
+      HOST: process.env.HOST || '127.0.0.1',
+      NODE_ENV: 'production',
+      OFFLINE_MODE: 'true',
+      JWT_SECRET: localJwtSecret,
+      APPDATA: app.getPath('appData'),
+    };
+
+    if (utilityProcess && typeof utilityProcess.fork === 'function') {
+      try {
+        logError('🚀 Starting isolated Express server via Electron utilityProcess...', '');
+        const child = utilityProcess.fork(serverPath, [], {
+          env: serverEnv,
+          cwd: app.getPath('userData'),
+          stdio: 'pipe',
+          serviceName: 'CCMS Local API',
+        });
+        serverProcess = child;
+
+        child.on('message', (msg) => {
+          if (msg && msg.type === 'server-ready') {
+            serverReady = true;
+            logError(`✓ Isolated API server ready on port ${msg.port || 5000}.`, '');
+          }
+        });
+
+        if (child.stdout) {
+          child.stdout.on('data', (chunk) => {
+            const text = chunk.toString('utf8').trim();
+            if (text) appendLogSafe(`${new Date().toISOString()} - [Server] ${text}\n`);
+          });
+        }
+        if (child.stderr) {
+          child.stderr.on('data', (chunk) => {
+            const text = chunk.toString('utf8').trim();
+            if (text) appendLogSafe(`${new Date().toISOString()} - [Server Err] ${text}\n`);
+          });
+        }
+
+        child.on('exit', (code) => {
+          if (serverProcess === child) serverProcess = null;
+          serverReady = false;
+          if (!isQuitting && code !== 0) {
+            logError(`⚠ Isolated API server exited unexpectedly (code=${code}).`, '');
+          }
+        });
+
+        logError('✓ Isolated server utilityProcess spawned.', '');
+        return;
+      } catch (forkErr) {
+        logError('⚠ utilityProcess.fork failed, falling back to in-process server', forkErr);
+      }
+    }
+
+    // Safe fallback: in-process Express server
+    logError('🚀 Starting embedded Express server (in-process fallback)...', '');
+    Object.assign(process.env, serverEnv);
+    require(serverPath);
+    logError('✓ Embedded server module loaded.', '');
   } catch (err) {
     logError('❌ Failed to start embedded server', err);
   }
 }
 
 async function waitForServerReady(timeoutMs = 4000) {
+  if (serverReady) return true;
   const httpModule = require('http');
   const startTime = Date.now();
   while (Date.now() - startTime < timeoutMs) {
+    if (serverReady) return true;
     const ready = await new Promise((resolve) => {
-      const req = httpModule.get('http://localhost:5000/health', (res) => {
+      const req = httpModule.get('http://127.0.0.1:5000/health', (res) => {
+        res.resume();
         resolve(res.statusCode === 200);
       });
       req.on('error', () => resolve(false));
-      req.setTimeout(400, () => {
+      req.setTimeout(300, () => {
         req.destroy();
         resolve(false);
       });
     });
-    if (ready) return true;
-    await new Promise((r) => setTimeout(r, 200));
+    if (ready) {
+      serverReady = true;
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 120));
   }
   return false;
 }
@@ -273,18 +379,8 @@ function createWindow() {
       }
     }
 
-    // In production, give embedded server a brief moment to initialize SQLite and start listening
-    if (app.isPackaged) {
-      logError('Checking embedded server readiness...', '');
-      const ready = await waitForServerReady(3500);
-      if (ready) {
-        logError('✓ Embedded server responded OK to /health check.', '');
-      } else {
-        logError('⚠ Embedded server did not answer /health within timeout, proceeding to load UI.', '');
-      }
-    }
-
-    // 1. Try local production file via properly normalized file URL (avoids Windows backslash ERR_FAILED -2)
+    // 1. Load local production UI IMMEDIATELY in parallel with embedded server startup
+    //    (AuthContext handles graceful retry if API is still initializing for a few hundred ms)
     if (fs.existsSync(prodPath)) {
       try {
         const fileUrl = url.pathToFileURL(prodPath).href;
@@ -306,7 +402,10 @@ function createWindow() {
       }
     }
 
-    // 2. Fallback to embedded Express server (which is already running on port 5000!)
+    // 2. Fallback to embedded Express server — wait until ready before navigating to localhost:5000
+    if (app.isPackaged) {
+      await waitForServerReady(4000);
+    }
     try {
       logError('Fallback: Loading from embedded server http://localhost:5000 ...', '');
       await mainWindow.loadURL('http://localhost:5000');
@@ -353,6 +452,51 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+function stopServerProcessGracefully(timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const child = serverProcess;
+    if (!child) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { }
+      finish();
+    }, timeoutMs);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      finish();
+    });
+    try {
+      child.postMessage({ type: 'shutdown' });
+    } catch {
+      clearTimeout(timer);
+      try { child.kill(); } catch { }
+      finish();
+    }
+  });
+}
+
+app.on('before-quit', (event) => {
+  flushLogsSync();
+  if (serverProcess && !isQuitting) {
+    event.preventDefault();
+    isQuitting = true;
+    stopServerProcessGracefully(1500).finally(() => {
+      flushLogsSync();
+      app.quit();
+    });
+  } else {
+    isQuitting = true;
+  }
 });
 
 app.on('window-all-closed', () => {
@@ -409,7 +553,11 @@ function setupAutoUpdater() {
       cancelId: 1
     }).then((res) => {
       if (res.response === 0) {
-        autoUpdater.quitAndInstall();
+        isQuitting = true;
+        flushLogsSync();
+        stopServerProcessGracefully(1200).finally(() => {
+          autoUpdater.quitAndInstall();
+        });
       }
     }).catch(() => {});
   });
@@ -418,13 +566,13 @@ function setupAutoUpdater() {
     logError('AutoUpdater error', err);
   });
 
-  // Automatically check for updates 6 seconds after start (production build only)
+  // Automatically check for updates 25 seconds after start so cold boot & login stay instant
   if (app.isPackaged) {
     setTimeout(() => {
       autoUpdater.checkForUpdatesAndNotify().catch((err) => {
         logError('Automatic check for updates failed', err);
       });
-    }, 6000);
+    }, 25000);
   }
 }
 
@@ -447,7 +595,10 @@ ipcMain.handle('check-for-updates', async () => {
   }
 });
 
-ipcMain.handle('quit-and-install', () => {
+ipcMain.handle('quit-and-install', async () => {
+  isQuitting = true;
+  flushLogsSync();
+  await stopServerProcessGracefully(1200);
   autoUpdater.quitAndInstall();
 });
 

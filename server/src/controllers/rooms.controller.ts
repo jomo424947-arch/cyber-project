@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
+import { naturalCompare } from '../lib/natural-sort';
 import type { DbRoom } from '../lib/types';
 
 /** GET /api/rooms — list all gaming rooms with linked device details. */
@@ -13,7 +14,8 @@ export async function listRooms(req: Request, res: Response) {
 
   if (error) throw error;
 
-  res.json({ data: (data || []) as DbRoom[] });
+  const sortedRooms = ((data || []) as DbRoom[]).sort((a, b) => naturalCompare(a.name, b.name));
+  res.json({ data: sortedRooms });
 }
 
 /** POST /api/rooms — create a new gaming room. */

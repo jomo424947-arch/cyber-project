@@ -6,9 +6,14 @@ import type { DbInvoice } from '../lib/types';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
 import { assertPeriodNotClosed } from './monthly-closings.controller';
 
-/** GET /api/invoices — list all invoices (optional ?paid=true|false filter). */
+/** GET /api/invoices — list invoices (optional ?paid=true|false, ?shift_id=, ?since=<ISO>, ?limit=N). */
 export async function listInvoices(req: Request, res: Response) {
-  const { paid, shift_id } = req.query as { paid?: string; shift_id?: string };
+  const { paid, shift_id, since, limit } = req.query as {
+    paid?: string;
+    shift_id?: string;
+    since?: string;
+    limit?: string;
+  };
 
   let query = supabase
     .from('invoices')
@@ -25,6 +30,13 @@ export async function listInvoices(req: Request, res: Response) {
   if (paid === 'true') query = query.eq('paid', true);
   if (paid === 'false') query = query.eq('paid', false);
   if (shift_id) query = query.eq('shift_id', shift_id);
+  if (since && !Number.isNaN(new Date(since).getTime())) {
+    query = query.or(`paid_at.gte.${since},issued_at.gte.${since}`);
+  }
+  const parsedLimit = limit ? parseInt(limit, 10) : NaN;
+  if (!Number.isNaN(parsedLimit) && parsedLimit > 0 && parsedLimit <= 1000) {
+    query = query.limit(parsedLimit);
+  }
 
   const { data, error } = await query;
   if (error) throw error;
