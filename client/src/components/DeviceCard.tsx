@@ -48,8 +48,7 @@ function getDeviceBrandBadge(type: string, name?: string, specs?: Record<string,
         height: '36px',
         borderRadius: '50%',
         border: '2px solid rgba(34, 197, 94, 0.8)',
-        background: 'rgba(10, 15, 25, 0.85)',
-        backdropFilter: 'blur(4px)',
+        background: 'rgba(10, 15, 25, 0.92)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -73,8 +72,7 @@ function getDeviceBrandBadge(type: string, name?: string, specs?: Record<string,
         padding: '0 8px',
         borderRadius: '18px',
         border: '2px solid rgba(16, 185, 129, 0.8)',
-        background: 'rgba(10, 25, 15, 0.9)',
-        backdropFilter: 'blur(4px)',
+        background: 'rgba(10, 25, 15, 0.94)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -98,8 +96,7 @@ function getDeviceBrandBadge(type: string, name?: string, specs?: Record<string,
         padding: '0 8px',
         borderRadius: '18px',
         border: '2px solid rgba(0, 140, 255, 0.8)',
-        background: 'rgba(10, 15, 25, 0.9)',
-        backdropFilter: 'blur(4px)',
+        background: 'rgba(10, 15, 25, 0.94)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -123,8 +120,7 @@ function getDeviceBrandBadge(type: string, name?: string, specs?: Record<string,
         padding: '0 8px',
         borderRadius: '18px',
         border: '2px solid rgba(59, 130, 246, 0.8)',
-        background: 'rgba(10, 15, 25, 0.9)',
-        backdropFilter: 'blur(4px)',
+        background: 'rgba(10, 15, 25, 0.94)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -148,8 +144,7 @@ function getDeviceBrandBadge(type: string, name?: string, specs?: Record<string,
         padding: '0 8px',
         borderRadius: '18px',
         border: '2px solid rgba(239, 68, 68, 0.8)',
-        background: 'rgba(25, 10, 10, 0.9)',
-        backdropFilter: 'blur(4px)',
+        background: 'rgba(25, 10, 10, 0.94)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -173,8 +168,7 @@ function getDeviceBrandBadge(type: string, name?: string, specs?: Record<string,
         padding: '0 8px',
         borderRadius: '18px',
         border: '2px solid rgba(239, 68, 68, 0.8)',
-        background: 'rgba(30, 10, 15, 0.9)',
-        backdropFilter: 'blur(4px)',
+        background: 'rgba(30, 10, 15, 0.94)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -195,8 +189,7 @@ function getDeviceBrandBadge(type: string, name?: string, specs?: Record<string,
       height: '36px',
       borderRadius: '50%',
       border: '2px solid rgba(0, 140, 255, 0.8)',
-      background: 'rgba(10, 15, 25, 0.85)',
-      backdropFilter: 'blur(4px)',
+      background: 'rgba(10, 15, 25, 0.92)',
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
@@ -220,9 +213,11 @@ export function DeviceCard({
   onDeleteDevice,
   index = 0 
 }: DeviceCardProps) {
-  const liveNow = useNow(1000);
-  const currentNow = now ?? liveNow;
   const isActive = device.status === 'in_use';
+  const needsInternalTimer =
+    now === undefined && isActive && Boolean(activeSession) && !activeSession?.is_paused;
+  const liveNow = useNow(1000, needsInternalTimer);
+  const currentNow = now ?? liveNow;
   const [showAuditLogs, setShowAuditLogs] = useState(false);
   const isBilliards = device.type === 'table' || device.name.toLowerCase().includes('billiards') || device.name.toLowerCase().includes('بلياردو');
   const bgImg = getDeviceBgImage(device.type, device.name, device.specs);
@@ -422,8 +417,7 @@ export function DeviceCard({
                 title="Pause session"
                 onClick={() => onPauseSession(activeSession)}
                 style={{
-                  background: 'rgba(10, 15, 25, 0.75)',
-                  backdropFilter: 'blur(4px)',
+                  background: 'rgba(10, 15, 25, 0.88)',
                   border: '1px solid var(--accent-yellow)',
                   color: 'var(--accent-yellow)',
                   borderRadius: '6px',
@@ -445,8 +439,7 @@ export function DeviceCard({
                 title="Resume session"
                 onClick={() => onResumeSession(activeSession)}
                 style={{
-                  background: 'rgba(10, 15, 25, 0.75)',
-                  backdropFilter: 'blur(4px)',
+                  background: 'rgba(10, 15, 25, 0.88)',
                   border: '1px solid var(--accent-green)',
                   color: 'var(--accent-green)',
                   borderRadius: '6px',
@@ -468,8 +461,7 @@ export function DeviceCard({
                 title="تحويل الجلسة لغرفة أو جهاز آخر (Transfer Session)"
                 onClick={() => onTransferSession(activeSession)}
                 style={{
-                  background: 'rgba(10, 15, 25, 0.75)',
-                  backdropFilter: 'blur(4px)',
+                  background: 'rgba(10, 15, 25, 0.88)',
                   border: '1px solid rgba(168, 85, 247, 0.5)',
                   color: 'var(--accent-purple)',
                   borderRadius: '6px',
@@ -490,8 +482,7 @@ export function DeviceCard({
                 title="Edit active session"
                 onClick={() => onEditSession(activeSession)}
                 style={{
-                  background: 'rgba(10, 15, 25, 0.75)',
-                  backdropFilter: 'blur(4px)',
+                  background: 'rgba(10, 15, 25, 0.88)',
                   border: '1px solid rgba(0, 194, 255, 0.4)',
                   color: 'var(--accent-cyan)',
                   borderRadius: '6px',
@@ -509,8 +500,7 @@ export function DeviceCard({
                 title="Delete device"
                 onClick={() => onDeleteDevice(device)}
                 style={{
-                  background: 'rgba(10, 15, 25, 0.75)',
-                  backdropFilter: 'blur(4px)',
+                  background: 'rgba(10, 15, 25, 0.88)',
                   border: '1px solid rgba(239, 68, 68, 0.4)',
                   color: 'var(--accent-red)',
                   borderRadius: '6px',
