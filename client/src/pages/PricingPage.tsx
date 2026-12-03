@@ -87,6 +87,19 @@ export default function PricingPage() {
       toast(language === 'ar' ? 'يرجى إدخال سعر صحيح' : 'Please enter a valid price', 'error');
       return;
     }
+    const targetTier = (tiers ?? []).find((item) => item.type === type);
+    const hasMixedRates = targetTier
+      ? (field === 'hourly_rate' ? !targetTier.all_same : !targetTier.all_same_multi)
+      : false;
+    if (targetTier && targetTier.device_count > 1 && hasMixedRates) {
+      const typeName = language === 'ar' ? (TYPE_META[type]?.labelAr ?? type) : (TYPE_META[type]?.label ?? type);
+      const confirmMsg = language === 'ar'
+        ? `تنبيه: توجد أسعار فردية متفاوتة بين أجهزة "${typeName}". التعديل الجماعي سيوحّد سعر جميع الأجهزة (${targetTier.device_count}) إلى ${formatCurrency(rate)}/ساعة.\n\nهل تريد المتابعة؟ (لتعديل جهاز واحد فقط افتح "أسعار الأجهزة الفردية التفصيلية")`
+        : `Warning: "${typeName}" devices currently have mixed individual rates. Bulk editing will overwrite all ${targetTier.device_count} devices to ${formatCurrency(rate)}/hr.\n\nContinue?`;
+      if (!window.confirm(confirmMsg)) {
+        return;
+      }
+    }
     setSaving(true);
     try {
       await dataService.updateBulkPricing(type, { [field]: rate });
@@ -292,7 +305,7 @@ export default function PricingPage() {
                       {editingTier?.type === tier.type && editingTier?.field === 'hourly_rate' ? (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                           <div style={{ position: 'relative' }}>
-                            <span style={{ position: 'absolute', left: isRtl ? 'auto' : '12px', right: isRtl ? '12px' : 'auto', top: '50%', transform: 'translateY(-50%)', fontSize: '14px', fontWeight: 700, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono, monospace' }}>$</span>
+                            <span style={{ position: 'absolute', left: isRtl ? 'auto' : '12px', right: isRtl ? '12px' : 'auto', top: '50%', transform: 'translateY(-50%)', fontSize: '14px', fontWeight: 700, color: 'var(--text-muted)', fontFamily: isRtl ? 'Cairo, sans-serif' : 'JetBrains Mono, monospace' }}>{language === 'ar' ? 'ج' : '$'}</span>
                             <input
                               type="number"
                               value={editValue}
@@ -373,7 +386,7 @@ export default function PricingPage() {
                       {editingTier?.type === tier.type && editingTier?.field === 'hourly_rate_multi' ? (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                           <div style={{ position: 'relative' }}>
-                            <span style={{ position: 'absolute', left: isRtl ? 'auto' : '12px', right: isRtl ? '12px' : 'auto', top: '50%', transform: 'translateY(-50%)', fontSize: '14px', fontWeight: 700, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono, monospace' }}>$</span>
+                            <span style={{ position: 'absolute', left: isRtl ? 'auto' : '12px', right: isRtl ? '12px' : 'auto', top: '50%', transform: 'translateY(-50%)', fontSize: '14px', fontWeight: 700, color: 'var(--text-muted)', fontFamily: isRtl ? 'Cairo, sans-serif' : 'JetBrains Mono, monospace' }}>{language === 'ar' ? 'ج' : '$'}</span>
                             <input
                               type="number"
                               value={editValue}

@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { badRequest, forbidden, notFound } from '../lib/errors';
 import { naturalCompare } from '../lib/natural-sort';
+import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import type { DbDevice } from '../lib/types';
 
 /** GET /api/devices — list all devices with current status. */
@@ -75,6 +77,8 @@ export async function createDevice(req: Request, res: Response) {
     if (error.code === '23505') throw badRequest('A device with that name already exists');
     throw error;
   }
+  triggerImmediateSync();
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'device_created', device_id: data?.id });
   res.status(201).json({ data: data as DbDevice });
 }
 
@@ -124,6 +128,8 @@ export async function updateDevice(req: Request, res: Response) {
 
   if (error) throw error;
   if (!data) throw notFound('Device not found');
+  triggerImmediateSync();
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'device_updated', device_id: id });
   res.json({ data: data as DbDevice });
 }
 
@@ -150,7 +156,7 @@ export async function deleteDevice(req: Request, res: Response) {
   // 2. Unlink any room pointing to this device (never delete the room itself)
   await supabase
     .from('rooms')
-    .update({ device_id: null })
+    .update({ device_id: null, updated_at: new Date().toISOString() })
     .eq('device_id', id)
     .eq('tenant_id', req.user!.tenant_id);
 
@@ -175,10 +181,12 @@ export async function deleteDevice(req: Request, res: Response) {
     // Has history, archive instead of deleting
     const { error: updErr } = await supabase
       .from('devices')
-      .update({ archived: true, status: 'offline' })
+      .update({ archived: true, status: 'offline', updated_at: new Date().toISOString() })
       .eq('id', id)
       .eq('tenant_id', req.user!.tenant_id);
     if (updErr) throw updErr;
+    triggerImmediateSync();
+    emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'device_archived', device_id: id });
     res.json({ message: 'Device archived', action: 'archived' });
   } else {
     // Zero history, permanent delete
@@ -190,6 +198,8 @@ export async function deleteDevice(req: Request, res: Response) {
 
     if (error) throw error;
     if (!count) throw notFound('Device not found');
+    triggerImmediateSync();
+    emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'device_deleted', device_id: id });
     res.json({ message: 'Device removed', action: 'deleted' });
   }
 }

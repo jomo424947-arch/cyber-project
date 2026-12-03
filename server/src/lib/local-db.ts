@@ -142,6 +142,7 @@ class QueryBuilder {
   private _orClauses: string[] = [];
   private _orderBy: Array<{ col: string; asc: boolean }> = [];
   private _limitVal: number | null = null;
+  private _offsetVal: number | null = null;
   private _insertData: Record<string, any> | null = null;
   private _updateData: Record<string, any> | null = null;
   private _deleteMode = false;
@@ -306,6 +307,14 @@ class QueryBuilder {
     return this;
   }
 
+  range(from: number, to: number): this {
+    const safeFrom = Math.max(0, Math.floor(from));
+    const safeTo = Math.max(safeFrom, Math.floor(to));
+    this._offsetVal = safeFrom;
+    this._limitVal = safeTo - safeFrom + 1;
+    return this;
+  }
+
   // ─── DML ─────────────────────────────────────────────────────────────────
 
   insert(data: Record<string, any> | Record<string, any>[]): QueryBuilder {
@@ -411,6 +420,41 @@ class QueryBuilder {
       }
     }
 
+    // Chunk large IN clauses (>500 values) to prevent SQLite's 999-parameter limit
+    const largeInIdx = this._where.findIndex(
+      (w) => w.op === 'IN' && Array.isArray(w.val) && w.val.length > 500
+    );
+    if (largeInIdx !== -1 && this._limitVal === null && this._offsetVal === null) {
+      const origIn = this._where[largeInIdx];
+      const allVals = origIn.val as any[];
+      const mergedRows: any[] = [];
+      const CHUNK_SIZE = 500;
+      try {
+        for (let i = 0; i < allVals.length; i += CHUNK_SIZE) {
+          this._where[largeInIdx] = { ...origIn, val: allVals.slice(i, i + CHUNK_SIZE) };
+          const { sql, params } = this._buildSelectSql();
+          const stmt = db.prepare(sql);
+          stmt.bind(params);
+          while (stmt.step()) {
+            mergedRows.push(stmt.getAsObject());
+          }
+          stmt.free();
+        }
+        this._where[largeInIdx] = origIn;
+        const processed = this._resolveJoinsBatch(mergedRows);
+        const result = processed.map((row) => this._convertTypes(row));
+        if (this._singleRow) {
+          if (result.length === 0) return { data: null, error: { message: 'Row not found', code: 'PGRST116' } };
+          return { data: result[0], error: null };
+        }
+        if (this._maybeSingle) return { data: result[0] ?? null, error: null };
+        return { data: result, error: null };
+      } catch (e: any) {
+        this._where[largeInIdx] = origIn;
+        return { data: null, error: { message: e.message, code: e.code } };
+      }
+    }
+
     const { sql, params } = this._buildSelectSql();
     try {
       const stmt = db.prepare(sql);
@@ -496,6 +540,10 @@ class QueryBuilder {
     if (this._limitVal !== null) {
       sql += ` LIMIT ?`;
       params.push(this._limitVal);
+      if (this._offsetVal !== null) {
+        sql += ` OFFSET ?`;
+        params.push(this._offsetVal);
+      }
     }
 
     return { sql, params };

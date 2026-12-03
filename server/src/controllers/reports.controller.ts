@@ -13,6 +13,75 @@ function parseDateUtc(val: any): Date {
   return new Date(s);
 }
 
+const PAGE_SIZE = 1000;
+const MAX_PAGES = 25;
+const SESSION_IN_CHUNK_SIZE = 80;
+
+/**
+ * Fetches all rows from a Supabase/localDb query builder, paginating in 1000-row
+ * slices when `.range()` is supported (prevents Supabase PostgREST 1000-row truncation).
+ */
+export async function fetchAllPages<T = any>(
+  buildQuery: () => any
+): Promise<{ data: T[]; error: any }> {
+  const all: T[] = [];
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const q = buildQuery();
+    const supportsRange = typeof q?.range === 'function';
+    const from = page * PAGE_SIZE;
+    const to = from + PAGE_SIZE - 1;
+    const res = await (supportsRange ? q.range(from, to) : q);
+    if (res?.error) {
+      return { data: all, error: res.error };
+    }
+    const rows: T[] = res?.data ?? [];
+    all.push(...rows);
+    if (!supportsRange || rows.length < PAGE_SIZE) {
+      break;
+    }
+  }
+  return { data: all, error: null };
+}
+
+/**
+ * Fetches `session_orders` for an arbitrarily large list of session IDs using small
+ * `.in()` chunks (80 UUIDs ≈ 3KB URL) + pagination per chunk.
+ * Prevents PostgREST 414 URI Too Long on Cloud and SQLite 999-param limits on Desktop.
+ */
+export async function fetchSessionOrdersChunked(
+  sessionIds: string[],
+  selectCols: string
+): Promise<{ data: any[]; error: any }> {
+  const uniqueIds = Array.from(new Set(sessionIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return { data: [], error: null };
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += SESSION_IN_CHUNK_SIZE) {
+    chunks.push(uniqueIds.slice(i, i + SESSION_IN_CHUNK_SIZE));
+  }
+
+  const chunkResults = await Promise.all(
+    chunks.map((chunk) =>
+      fetchAllPages(() =>
+        supabase
+          .from('session_orders')
+          .select(selectCols)
+          .in('session_id', chunk)
+          .order('created_at', { ascending: true })
+      )
+    )
+  );
+
+  const combined: any[] = [];
+  for (const res of chunkResults) {
+    if (res.error) {
+      return { data: combined, error: res.error };
+    }
+    combined.push(...res.data);
+  }
+  return { data: combined, error: null };
+}
+
 /**
  * GET /api/reports/revenue — revenue summary.
  * Returns totals for today, this week, this month, plus a per-bucket breakdown.
@@ -30,15 +99,19 @@ export async function revenueReport(req: Request, res: Response) {
 
   // Load all paid invoices in the last 30 days for revenue calculation and charts.
   const sinceUtc = subDays(now, 30);
+  const sinceIso = sinceUtc.toISOString();
 
-  // 1. Fetch tenant paid invoices for the period
-  const invoicesRes = await supabase
-    .from('invoices')
-    .select('id, session_id, amount, subtotal, discount_amount, service_fee, paid, paid_at, issued_at')
-    .eq('tenant_id', req.user!.tenant_id)
-    .eq('paid', true)
-    .or(`paid_at.gte.${sinceUtc.toISOString()},issued_at.gte.${sinceUtc.toISOString()}`)
-    .order('paid_at', { ascending: true });
+  // 1. Fetch ALL tenant paid invoices for the 30-day period (paginated beyond PostgREST's 1000-row cap)
+  const invoicesRes = await fetchAllPages(() =>
+    supabase
+      .from('invoices')
+      .select('id, session_id, amount, subtotal, discount_amount, service_fee, paid, paid_at, issued_at')
+      .eq('tenant_id', req.user!.tenant_id)
+      .eq('paid', true)
+      .or(`paid_at.gte.${sinceIso},issued_at.gte.${sinceIso}`)
+      .order('paid_at', { ascending: true })
+      .order('id', { ascending: true })
+  );
 
   if (invoicesRes.error) {
     console.error('[reports] invoices query error:', invoicesRes.error);
@@ -48,25 +121,25 @@ export async function revenueReport(req: Request, res: Response) {
   const invoices = invoicesRes.data ?? [];
   const sessionIds = invoices.map((inv: any) => inv.session_id).filter(Boolean);
 
-  // 2. Fetch session_orders (only for the invoiced sessions) and standalone_orders in parallel
+  // 2. Fetch session_orders (chunked to prevent 414 URI Too Long / 999-param limit) and standalone_orders in parallel
   const [sessionOrdersRes, standaloneOrdersRes] = await Promise.all([
-    sessionIds.length > 0
-      ? supabase
-          .from('session_orders')
-          .select('id, session_id, total_price, created_at')
-          .in('session_id', sessionIds)
-      : Promise.resolve({ data: [], error: null }),
-    supabase
-      .from('standalone_orders')
-      .select('id, product_id, total_price, created_at')
-      .eq('tenant_id', req.user!.tenant_id)
-      .gte('created_at', sinceUtc.toISOString()),
+    fetchSessionOrdersChunked(sessionIds, 'id, session_id, total_price, created_at'),
+    fetchAllPages(() =>
+      supabase
+        .from('standalone_orders')
+        .select('id, product_id, total_price, created_at')
+        .eq('tenant_id', req.user!.tenant_id)
+        .gte('created_at', sinceIso)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+    ),
   ]);
 
-  if (sessionOrdersRes.error) {
-    console.warn('[reports] session_orders query warning:', sessionOrdersRes.error);
+  if (sessionOrdersRes.error && sessionOrdersRes.error.code !== 'PGRST205') {
+    console.error('[reports] session_orders query error:', sessionOrdersRes.error);
+    throw sessionOrdersRes.error;
   }
-  if (standaloneOrdersRes.error) {
+  if (standaloneOrdersRes.error && standaloneOrdersRes.error.code !== 'PGRST205') {
     console.warn('[reports] standalone_orders query warning:', standaloneOrdersRes.error);
   }
 
@@ -189,12 +262,15 @@ export async function usageReport(req: Request, res: Response) {
   const tz = process.env.REPORT_TIMEZONE || 'Africa/Cairo';
   const sinceUtc = subDays(now, 30);
 
-  const { data: sessions, error } = await supabase
-    .from('sessions')
-    .select('id, device_id, started_at, ended_at, duration_minutes')
-    .eq('tenant_id', req.user!.tenant_id)
-    .gte('started_at', sinceUtc.toISOString())
-    .order('started_at', { ascending: true });
+  const { data: sessions, error } = await fetchAllPages(() =>
+    supabase
+      .from('sessions')
+      .select('id, device_id, started_at, ended_at, duration_minutes')
+      .eq('tenant_id', req.user!.tenant_id)
+      .gte('started_at', sinceUtc.toISOString())
+      .order('started_at', { ascending: true })
+      .order('id', { ascending: true })
+  );
 
   if (error) throw error;
 

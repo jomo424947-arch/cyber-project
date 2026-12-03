@@ -509,13 +509,30 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
  * statements so thousands of rows commit in milliseconds without freezing the event loop.
  * Returns true if any rows were applied.
  */
+function sortSyncQueueItems<T extends { table_name: string; operation?: string }>(
+  items: T[],
+  rankMap: Record<string, number>
+): T[] {
+  return [...items].sort((a, b) => {
+    const aDel = a.operation === 'DELETE' ? 1 : 0;
+    const bDel = b.operation === 'DELETE' ? 1 : 0;
+    if (aDel !== bDel) return aDel - bDel;
+    const rankA = rankMap[a.table_name] ?? 99;
+    const rankB = rankMap[b.table_name] ?? 99;
+    // Upserts: parents before children (ASC). Deletes: children before parents (DESC).
+    return aDel ? rankB - rankA : rankA - rankB;
+  });
+}
+
 function applyCloudSnapshotToSqlite(
   db: ReturnType<typeof getDb>,
   tenantId: string,
   snap: PulledCloudSnapshot,
-  wm: Record<string, string | null> = {}
+  wm: Record<string, string | null> = {},
+  opts: { pruneCatalogTables?: boolean } = {}
 ): boolean {
   const hasAnyRows =
+    opts.pruneCatalogTables === true ||
     (snap.users?.length ?? 0) > 0 ||
     (snap.devices?.length ?? 0) > 0 ||
     (snap.customers?.length ?? 0) > 0 ||
@@ -713,7 +730,9 @@ function applyCloudSnapshotToSqlite(
           d.status || 'available',
           d.specs ? (typeof d.specs === 'string' ? d.specs : JSON.stringify(d.specs)) : null,
           Number(d.hourly_rate) || 0,
-          Number(d.hourly_rate_multi) || Number(d.hourly_rate) || 0,
+          d.hourly_rate_multi !== null && d.hourly_rate_multi !== undefined
+            ? Number(d.hourly_rate_multi)
+            : (Number(d.hourly_rate) || 0),
           d.archived ? 1 : 0,
           tenantId,
           d.created_at || nowIso,
@@ -846,6 +865,25 @@ function applyCloudSnapshotToSqlite(
     }
     if (maxUpdated) setLastSyncedAt('rooms', tenantId, maxUpdated);
   }
+  if (opts.pruneCatalogTables && Array.isArray(rooms)) {
+    const cloudRoomIds = new Set<string>(rooms.map((rm: any) => String(rm.id)));
+    try {
+      const localStmt = db.prepare('SELECT id FROM rooms WHERE tenant_id = ? AND synced = 1');
+      localStmt.bind([tenantId]);
+      const toDelete: string[] = [];
+      while (localStmt.step()) {
+        const rid = String(localStmt.getAsObject().id || '');
+        if (rid && !cloudRoomIds.has(rid) && !isPendingFast('rooms', rid)) {
+          toDelete.push(rid);
+        }
+      }
+      localStmt.free();
+      for (const rid of toDelete) {
+        db.run('DELETE FROM rooms WHERE id = ? AND tenant_id = ?', [rid, tenantId]);
+        appliedCount++;
+      }
+    } catch { }
+  }
 
   // 4b. Process cafe_tables
   const cafeTables = cafeTablesRes.data;
@@ -884,6 +922,55 @@ function applyCloudSnapshotToSqlite(
       stmt.free();
     }
     if (maxUpdated) setLastSyncedAt('cafe_tables', tenantId, maxUpdated);
+  }
+  if (opts.pruneCatalogTables && Array.isArray(cafeTables)) {
+    const cloudTableIds = new Set<string>(cafeTables.map((ct: any) => String(ct.id)));
+    try {
+      const localStmt = db.prepare('SELECT id FROM cafe_tables WHERE tenant_id = ? AND synced = 1');
+      localStmt.bind([tenantId]);
+      const toDelete: string[] = [];
+      while (localStmt.step()) {
+        const tid = String(localStmt.getAsObject().id || '');
+        if (tid && !cloudTableIds.has(tid) && !isPendingFast('cafe_tables', tid)) {
+          toDelete.push(tid);
+        }
+      }
+      localStmt.free();
+      for (const tid of toDelete) {
+        db.run('DELETE FROM cafe_tables WHERE id = ? AND tenant_id = ?', [tid, tenantId]);
+        appliedCount++;
+      }
+    } catch { }
+  }
+  if (opts.pruneCatalogTables && Array.isArray(devices)) {
+    const cloudDeviceIds = new Set<string>(devices.map((d: any) => String(d.id)));
+    try {
+      const localStmt = db.prepare('SELECT id FROM devices WHERE tenant_id = ? AND synced = 1');
+      localStmt.bind([tenantId]);
+      const orphanDeviceIds: string[] = [];
+      while (localStmt.step()) {
+        const did = String(localStmt.getAsObject().id || '');
+        if (did && !cloudDeviceIds.has(did) && !isPendingFast('devices', did)) {
+          orphanDeviceIds.push(did);
+        }
+      }
+      localStmt.free();
+      for (const did of orphanDeviceIds) {
+        try {
+          // Only hard-delete if unreferenced; otherwise archive to preserve historical FK integrity
+          const refRes = db.exec(
+            `SELECT 1 FROM sessions WHERE device_id = ? LIMIT 1`,
+            [did]
+          );
+          if (refRes[0]?.values?.length) {
+            db.run(`UPDATE devices SET archived = 1, status = 'offline' WHERE id = ? AND tenant_id = ?`, [did, tenantId]);
+          } else {
+            db.run(`DELETE FROM devices WHERE id = ? AND tenant_id = ?`, [did, tenantId]);
+          }
+          appliedCount++;
+        } catch { }
+      }
+    } catch { }
   }
 
   // 5. Process shifts
@@ -1064,22 +1151,27 @@ function applyCloudSnapshotToSqlite(
     } finally {
       stmt.free();
     }
-    // Order-independent device status reconciliation from actual active sessions
+    if (maxTime) setLastSyncedAt('sessions', tenantId, maxTime);
+  }
+  // Order-independent device status reconciliation from actual active sessions
+  // (runs even when sessions array is empty so stranded 'in_use' devices self-heal)
+  if (Array.isArray(sessions) || Array.isArray(devices)) {
     try {
       db.run(
         `UPDATE devices SET status = 'in_use'
            WHERE tenant_id = ? AND status != 'in_use'
+             AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'devices' AND synced = 0)
              AND id IN (SELECT device_id FROM sessions WHERE tenant_id = ? AND status = 'active' AND device_id IS NOT NULL)`,
         [tenantId, tenantId]
       );
       db.run(
         `UPDATE devices SET status = 'available'
            WHERE tenant_id = ? AND status = 'in_use'
+             AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'devices' AND synced = 0)
              AND id NOT IN (SELECT device_id FROM sessions WHERE tenant_id = ? AND status = 'active' AND device_id IS NOT NULL)`,
         [tenantId, tenantId]
       );
     } catch { }
-    if (maxTime) setLastSyncedAt('sessions', tenantId, maxTime);
   }
 
   // 7. Process invoices
@@ -1667,10 +1759,10 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
   stmt.free();
 
   if (rawItems.length > 0) {
-    rawItems.sort((a, b) => (SYNC_TABLE_RANK[a.table_name] ?? 99) - (SYNC_TABLE_RANK[b.table_name] ?? 99));
+    const sortedItems = sortSyncQueueItems(rawItems, SYNC_TABLE_RANK);
     const pushPayload: any[] = [];
     const itemByQueueId = new Map<number, any>();
-    for (const item of rawItems) {
+    for (const item of sortedItems) {
       let record: Record<string, any> | undefined;
       if (item.operation !== 'DELETE') {
         const rowStmt = db.prepare(`SELECT * FROM "${item.table_name}" WHERE "id" = ?`);
@@ -1799,7 +1891,7 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
     }
 
     if (pullJson?.data && typeof pullJson.data === 'object') {
-      const applied = applyCloudSnapshotToSqlite(db, tenantId, pullJson.data);
+      const applied = applyCloudSnapshotToSqlite(db, tenantId, pullJson.data, {}, { pruneCatalogTables: true });
       if (applied) didWriteLocal = true;
     }
 
@@ -1871,7 +1963,7 @@ export async function syncKitchenScopeNow(timeoutMs = 2500, opts: KitchenSyncOpt
     const json: any = await resp.json();
     _lastKitchenSyncAt = Date.now();
     if (json?.data && typeof json.data === 'object') {
-      const applied = applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data);
+      const applied = applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data, {}, { pruneCatalogTables: true });
       if (applied) {
         saveDatabase();
       }
@@ -2152,12 +2244,8 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
     stmt.free();
 
     if (rawItems.length > 0) {
-      // Sort items by dependency rank
-      const items = rawItems.sort((a, b) => {
-        const rankA = TABLE_RANK[a.table_name] ?? 99;
-        const rankB = TABLE_RANK[b.table_name] ?? 99;
-        return rankA - rankB;
-      });
+      // Sort items by dependency rank (upserts ASC, deletes DESC)
+      const items = sortSyncQueueItems(rawItems, TABLE_RANK);
 
       console.log(`[sync] Found ${items.length} item(s) to synchronize.`);
 

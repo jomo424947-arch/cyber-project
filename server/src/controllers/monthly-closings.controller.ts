@@ -6,6 +6,7 @@ import {
   getDaysInMonth,
 } from 'date-fns';
 import { ApiError, badRequest, notFound } from '../lib/errors';
+import { fetchAllPages, fetchSessionOrdersChunked } from './reports.controller';
 import crypto from 'crypto';
 
 function parseDateUtc(val: any): Date {
@@ -179,14 +180,17 @@ export async function getMonthDetails(req: Request, res: Response) {
     .eq('month', month)
     .maybeSingle();
 
-  // 1. Fetch paid invoices for this month
-  const invoicesRes = await supabase
-    .from('invoices')
-    .select('id, session_id, amount, subtotal, discount_amount, service_fee, paid, paid_at, issued_at')
-    .eq('tenant_id', tenantId)
-    .eq('paid', true)
-    .or(`paid_at.gte.${startIso},issued_at.gte.${startIso}`)
-    .order('paid_at', { ascending: true });
+  // 1. Fetch paid invoices for this month (paginated beyond PostgREST's 1000-row cap)
+  const invoicesRes = await fetchAllPages(() =>
+    supabase
+      .from('invoices')
+      .select('id, session_id, amount, subtotal, discount_amount, service_fee, paid, paid_at, issued_at')
+      .eq('tenant_id', tenantId)
+      .eq('paid', true)
+      .or(`paid_at.gte.${startIso},issued_at.gte.${startIso}`)
+      .order('paid_at', { ascending: true })
+      .order('id', { ascending: true })
+  );
 
   if (invoicesRes.error) throw invoicesRes.error;
 
@@ -199,20 +203,19 @@ export async function getMonthDetails(req: Request, res: Response) {
 
   const sessionIds = invoices.map((inv: any) => inv.session_id).filter(Boolean);
 
-  // 2. Fetch session_orders (for invoiced sessions) & standalone orders
+  // 2. Fetch session_orders (chunked to avoid 414 URI Too Long / SQLite 999-param limit) & standalone orders
   const [sessionOrdersRes, standaloneOrdersRes, expensesRes, shiftsRes] = await Promise.all([
-    sessionIds.length > 0
-      ? supabase
-        .from('session_orders')
-        .select('id, session_id, total_price, created_at')
-        .in('session_id', sessionIds)
-      : Promise.resolve({ data: [], error: null }),
-    supabase
-      .from('standalone_orders')
-      .select('id, product_id, total_price, created_at')
-      .eq('tenant_id', tenantId)
-      .gte('created_at', startIso)
-      .lt('created_at', endIso),
+    fetchSessionOrdersChunked(sessionIds, 'id, session_id, total_price, created_at'),
+    fetchAllPages(() =>
+      supabase
+        .from('standalone_orders')
+        .select('id, product_id, total_price, created_at')
+        .eq('tenant_id', tenantId)
+        .gte('created_at', startIso)
+        .lt('created_at', endIso)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+    ),
     supabase
       .from('shift_expenses')
       .select('*, creator:users(id, full_name, email)')
@@ -473,18 +476,26 @@ export async function closeMonth(req: Request, res: Response) {
 
   // Calculate snapshot of financials (consistent with getMonthDetails)
   const [invoicesRes, standaloneRes, expensesRes, shiftsRes] = await Promise.all([
-    supabase
-      .from('invoices')
-      .select('amount, session_id, paid_at, issued_at')
-      .eq('tenant_id', tenantId)
-      .eq('paid', true)
-      .or(`paid_at.gte.${startIso},issued_at.gte.${startIso}`),
-    supabase
-      .from('standalone_orders')
-      .select('total_price')
-      .eq('tenant_id', tenantId)
-      .gte('created_at', startIso)
-      .lt('created_at', endIso),
+    fetchAllPages(() =>
+      supabase
+        .from('invoices')
+        .select('id, amount, session_id, paid_at, issued_at')
+        .eq('tenant_id', tenantId)
+        .eq('paid', true)
+        .or(`paid_at.gte.${startIso},issued_at.gte.${startIso}`)
+        .order('paid_at', { ascending: true })
+        .order('id', { ascending: true })
+    ),
+    fetchAllPages(() =>
+      supabase
+        .from('standalone_orders')
+        .select('id, total_price, created_at')
+        .eq('tenant_id', tenantId)
+        .gte('created_at', startIso)
+        .lt('created_at', endIso)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+    ),
     supabase
       .from('shift_expenses')
       .select('amount')
@@ -509,14 +520,9 @@ export async function closeMonth(req: Request, res: Response) {
   const expenses = expensesRes.data || [];
   const shifts = shiftsRes.data || [];
 
-  // Split device revenue vs café revenue accurately using session_orders
+  // Split device revenue vs café revenue accurately using chunked session_orders
   const sessionIds = invoices.map((inv: any) => inv.session_id).filter(Boolean);
-  const sessionOrdersRes = sessionIds.length > 0
-    ? await supabase
-      .from('session_orders')
-      .select('session_id, total_price')
-      .in('session_id', sessionIds)
-    : { data: [], error: null };
+  const sessionOrdersRes = await fetchSessionOrdersChunked(sessionIds, 'session_id, total_price');
 
   const sessionOrdersMap = new Map<string, number>();
   for (const ord of sessionOrdersRes.data || []) {

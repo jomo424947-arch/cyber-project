@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { naturalCompare } from '../lib/natural-sort';
+import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import type { DbRoom } from '../lib/types';
 
 /** GET /api/rooms — list all gaming rooms with linked device details. */
@@ -61,6 +63,7 @@ export async function createRoom(req: Request, res: Response) {
         .update({
           hourly_rate: Number(hourly_rate),
           hourly_rate_multi: Number(hourly_rate_multi ?? hourly_rate),
+          updated_at: new Date().toISOString(),
         })
         .eq('id', targetDeviceId)
         .eq('tenant_id', req.user!.tenant_id);
@@ -98,6 +101,9 @@ export async function createRoom(req: Request, res: Response) {
     .single();
 
   if (roomErr) throw roomErr;
+
+  triggerImmediateSync();
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'room_created', room_id: room?.id });
 
   res.status(201).json({ data: room as DbRoom });
 }
@@ -163,7 +169,9 @@ export async function updateRoom(req: Request, res: Response) {
 
   // Update rates on assigned device if provided
   if (activeDeviceId && (hourly_rate !== undefined || hourly_rate_multi !== undefined)) {
-    const devPatch: Record<string, any> = {};
+    const devPatch: Record<string, any> = {
+      updated_at: new Date().toISOString(),
+    };
     if (hourly_rate !== undefined) devPatch.hourly_rate = Number(hourly_rate);
     if (hourly_rate_multi !== undefined) devPatch.hourly_rate_multi = Number(hourly_rate_multi);
 
@@ -183,6 +191,9 @@ export async function updateRoom(req: Request, res: Response) {
     .single();
 
   if (updateErr) throw updateErr;
+
+  triggerImmediateSync();
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'room_updated', room_id: id });
 
   res.json({ data: updatedRoom as DbRoom });
 }
@@ -242,7 +253,7 @@ export async function deleteRoom(req: Request, res: Response) {
       // Has history, archive so invoices/logs are preserved
       await supabase
         .from('devices')
-        .update({ archived: true, status: 'offline' })
+        .update({ archived: true, status: 'offline', updated_at: new Date().toISOString() })
         .eq('id', room.device_id)
         .eq('tenant_id', req.user!.tenant_id);
     } else {
@@ -254,6 +265,9 @@ export async function deleteRoom(req: Request, res: Response) {
         .eq('tenant_id', req.user!.tenant_id);
     }
   }
+
+  triggerImmediateSync();
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'room_deleted', room_id: id });
 
   res.json({ message: 'Room deleted successfully', id });
 }

@@ -303,11 +303,11 @@ export default function RoomsPage() {
               ? (session.hourly_rate_override !== null && session.hourly_rate_override !== undefined
                 ? Number(session.hourly_rate_override)
                 : (currentPlayMode === 'multiplayer'
-                  ? Number(device?.hourly_rate_multi || device?.hourly_rate || 30)
-                  : Number(device?.hourly_rate || 20)))
+                  ? Number(device?.hourly_rate_multi ?? device?.hourly_rate ?? 30)
+                  : Number(device?.hourly_rate ?? 20)))
               : (currentPlayMode === 'multiplayer'
-                ? Number(device?.hourly_rate_multi || device?.hourly_rate || 30)
-                : Number(device?.hourly_rate || 20));
+                ? Number(device?.hourly_rate_multi ?? device?.hourly_rate ?? 30)
+                : Number(device?.hourly_rate ?? 20));
 
             return (
               <div

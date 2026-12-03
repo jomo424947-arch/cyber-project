@@ -2864,7 +2864,9 @@ export async function cloudSyncPush(req: Request, res: Response) {
         results.push({ queueId, success: true });
       }
 
-      if (table_name === 'sessions' || table_name === 'devices') touchedSessions = true;
+      if (table_name === 'sessions' || table_name === 'devices' || table_name === 'rooms' || table_name === 'cafe_tables') {
+        touchedSessions = true;
+      }
       if (table_name === 'kitchen_orders' || table_name === 'kitchen_order_items' || table_name === 'session_orders') {
         touchedKitchen = true;
       }
@@ -2897,25 +2899,30 @@ export async function cloudSyncPull(req: Request, res: Response) {
 
   // Ultra-lightweight event-driven sync slice (~5-15 KB) triggered by Cloud SSE events or pre-checkout guard
   if (scope === 'kitchen') {
-    const [usersRes, devicesRes, customersRes, categoriesRes, productsRes, activeSessionsRes, recentSessionsRes, kitchenOrdersRes] =
+    const [usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, activeSessionsRes, recentSessionsRes, kitchenOrdersRes] =
       await Promise.all([
         cloudSupabase.from('users').select('id').eq('tenant_id', tenantId),
-        cloudSupabase.from('devices').select('id').eq('tenant_id', tenantId),
+        cloudSupabase.from('devices').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('customers').select('id').eq('tenant_id', tenantId),
         cloudSupabase.from('product_categories').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('products').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
+        cloudSupabase.from('cafe_tables').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).eq('status', 'active'),
         cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false }).limit(50),
         cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false }).limit(60),
       ]);
 
     const userIds = new Set<string>((usersRes.data || []).map((u: any) => u.id));
-    const deviceIds = new Set<string>((devicesRes.data || []).map((d: any) => d.id));
+    const devices = devicesRes.data || [];
+    const deviceIds = new Set<string>(devices.map((d: any) => d.id));
     const customerIds = new Set<string>((customersRes.data || []).map((c: any) => c.id));
     const categories = categoriesRes.data || [];
     const categoryIds = new Set<string>(categories.map((c: any) => c.id));
     const products = (productsRes.data || []).map((p: any) => ({ ...p, category_id: pickOrNull(categoryIds, p.category_id) }));
     const productIds = new Set<string>(products.map((p: any) => p.id));
+    const rooms = (roomsRes.data || []).map((r: any) => ({ ...r, device_id: pickOrNull(deviceIds, r.device_id) }));
+    const cafe_tables = (tablesRes.data || []).map((t: any) => ({ ...t, device_id: pickOrNull(deviceIds, t.device_id) }));
 
     const sessionMap = new Map<string, any>();
     for (const s of [...(recentSessionsRes.data || []), ...(activeSessionsRes.data || [])]) {
@@ -2983,8 +2990,11 @@ export async function cloudSyncPull(req: Request, res: Response) {
       success: true,
       scope: 'kitchen',
       data: {
+        devices,
         product_categories: categories,
         products,
+        rooms,
+        cafe_tables,
         sessions,
         kitchen_orders,
         kitchen_order_items,
