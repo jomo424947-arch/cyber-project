@@ -6,8 +6,10 @@ import { LoadingSpinner } from './ui/LoadingSpinner';
 import { useLanguage } from '../context/LanguageContext';
 import { dataService } from '../services';
 import { formatCurrency } from '../utils/format';
+import { roundCurrency } from '../utils/billing';
 import { getDeviceTypeIcon, PAYMENT_METHOD_LABELS } from '../utils/constants';
-import type { Invoice, SessionOrder, SessionTransfer } from '../types';
+import { PlayModeBadge, SessionSegmentsBreakdown } from './SessionSegmentsBreakdown';
+import type { Invoice, SessionOrder, SessionTimeSegment, SessionTransfer } from '../types';
 
 interface InvoiceDetailsModalProps {
   invoice: Invoice | null;
@@ -48,7 +50,11 @@ export function InvoiceDetailsModal({ invoice, onClose, onPaySuccess }: InvoiceD
   const deviceType = session?.device?.type ?? 'pc';
   const typeIcon = getDeviceTypeIcon(deviceType);
 
-  const startTimeStr = session?.started_at ? new Date(session.started_at).toLocaleString(language === 'ar' ? 'ar-EG' : undefined) : '—';
+  const firstStartIso =
+    transfers && transfers.length > 0 && transfers[0].started_at
+      ? transfers[0].started_at
+      : session?.started_at;
+  const startTimeStr = firstStartIso ? new Date(firstStartIso).toLocaleString(language === 'ar' ? 'ar-EG' : undefined) : '—';
   const endTimeStr = session?.ended_at ? new Date(session.ended_at).toLocaleString(language === 'ar' ? 'ar-EG' : undefined) : '—';
   const durationMins = session?.duration_minutes ?? (
     session?.started_at && session?.ended_at
@@ -56,11 +62,66 @@ export function InvoiceDetailsModal({ invoice, onClose, onPaySuccess }: InvoiceD
       : null
   );
 
-  const cafeTotal = orders ? orders.reduce((sum, ord) => sum + Number(ord.total_price), 0) : 0;
-  const transfersTotal = transfers ? transfers.reduce((sum, tr) => sum + Number(tr.cost || 0), 0) : 0;
+  const cafeTotal = orders
+    ? orders.reduce((sum, ord) => sum + Math.round(Number(ord.total_price || 0) * 100), 0) / 100
+    : 0;
+  const transfersTotal = transfers
+    ? transfers.reduce((sum, tr) => sum + Math.round(Number(tr.cost || 0) * 100), 0) / 100
+    : 0;
+  const transfersMinutes = transfers
+    ? transfers.reduce((sum, tr) => sum + Number(tr.duration_minutes || 0), 0)
+    : 0;
 
-  const subtotal = invoice.subtotal || Math.round((invoice.amount + (invoice.discount_amount || 0) - (invoice.service_fee || 0) - (invoice.rounding_delta || 0)) * 100) / 100;
-  const currentDeviceCost = Math.max(0, Math.round((subtotal - cafeTotal - transfersTotal) * 100) / 100);
+  const subtotal = invoice.subtotal
+    ? Number(invoice.subtotal)
+    : roundCurrency(invoice.amount + (invoice.discount_amount || 0) - (invoice.service_fee || 0) - (invoice.rounding_delta || 0));
+  const totalTimeCost = Math.max(0, roundCurrency(subtotal - cafeTotal));
+  const currentDeviceCost = Math.max(0, roundCurrency(totalTimeCost - transfersTotal));
+  const currentSegmentMinutes = durationMins !== null ? Math.max(0, durationMins - transfersMinutes) : 0;
+
+  const finalPlayMode: 'single' | 'multiplayer' =
+    invoice.final_play_mode === 'multiplayer' || invoice.final_play_mode === 'single'
+      ? invoice.final_play_mode
+      : session?.play_mode === 'multiplayer'
+        ? 'multiplayer'
+        : 'single';
+  const fallbackDeviceRate =
+    finalPlayMode === 'multiplayer'
+      ? Number(session?.device?.hourly_rate_multi ?? 0)
+      : Number(session?.device?.hourly_rate ?? 0);
+  const finalHourlyRate =
+    invoice.final_hourly_rate !== undefined && invoice.final_hourly_rate !== null
+      ? Number(invoice.final_hourly_rate)
+      : session?.hourly_rate_override !== undefined && session?.hourly_rate_override !== null
+        ? Number(session.hourly_rate_override)
+        : fallbackDeviceRate > 0
+          ? fallbackDeviceRate
+          : currentSegmentMinutes > 0 && currentDeviceCost > 0
+            ? roundCurrency((currentDeviceCost / currentSegmentMinutes) * 60)
+            : 0;
+
+  const hasTransfers = Boolean(transfers && transfers.length > 0);
+  const allSegments: SessionTimeSegment[] = [
+    ...(transfers ?? []).map((tr) => ({
+      device_name: tr.from_device?.name ?? (language === 'ar' ? 'جهاز سابق' : 'Previous Device'),
+      play_mode: (tr.play_mode === 'multiplayer' ? 'multiplayer' : 'single') as 'single' | 'multiplayer',
+      minutes: Number(tr.duration_minutes || 0),
+      hourly_rate: Number(tr.hourly_rate || 0),
+      cost: roundCurrency(Number(tr.cost || 0)),
+      started_at: tr.started_at ?? null,
+      ended_at: tr.transferred_at ?? null,
+    })),
+    {
+      device_name: deviceName,
+      play_mode: finalPlayMode,
+      minutes: currentSegmentMinutes,
+      hourly_rate: finalHourlyRate,
+      cost: currentDeviceCost,
+      started_at: session?.started_at ?? null,
+      ended_at: session?.ended_at ?? null,
+    },
+  ];
+  const isGamingDevice = deviceType !== 'table' || hasTransfers || currentDeviceCost > 0;
 
   const handlePrint = () => {
     window.print();
@@ -93,7 +154,7 @@ export function InvoiceDetailsModal({ invoice, onClose, onPaySuccess }: InvoiceD
         </div>
       }
       onClose={onClose}
-      width={540}
+      width={hasTransfers ? 'min(650px, 95vw)' : 540}
       footer={
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
           <Button
@@ -201,26 +262,28 @@ export function InvoiceDetailsModal({ invoice, onClose, onPaySuccess }: InvoiceD
             {language === 'ar' ? 'تفاصيل الحساب والتكلفة' : 'Financial Breakdown'}
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
-            <span style={{ color: 'var(--text-secondary)' }}>{language === 'ar' ? `تكلفة الجهاز الحالي (${deviceName})` : 'Current Device Fee'}</span>
-            <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{formatCurrency(currentDeviceCost)}</span>
-          </div>
-
-          {/* Transfers list if any */}
-          {transfers && transfers.length > 0 && (
-            <div style={{ borderTop: '1px dashed var(--border-default)', paddingTop: '8px', marginTop: '4px' }}>
-              <span style={{ fontSize: '11px', color: 'var(--accent-purple)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '6px' }}>
-                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>swap_horiz</span>
-                {language === 'ar' ? 'مراحل التحويل السابقة:' : 'Transfers History:'}
+          {hasTransfers ? (
+            <SessionSegmentsBreakdown
+              segments={allSegments}
+              totalMinutes={durationMins ?? undefined}
+              totalCost={totalTimeCost}
+            />
+          ) : (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '13px', gap: '8px', flexWrap: 'wrap' }}>
+              <span style={{ color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <span>{language === 'ar' ? `تكلفة الجهاز (${deviceName})` : `Device Fee (${deviceName})`}</span>
+                {isGamingDevice && (
+                  <>
+                    <PlayModeBadge mode={finalPlayMode} language={language} compact />
+                    {finalHourlyRate > 0 && (
+                      <span style={{ fontSize: '11.5px', fontFamily: 'JetBrains Mono, monospace', color: 'var(--text-muted)' }}>
+                        ({formatCurrency(finalHourlyRate)}/{language === 'ar' ? 'س' : 'h'})
+                      </span>
+                    )}
+                  </>
+                )}
               </span>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                {transfers.map((tr) => (
-                  <div key={tr.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                    <span>{tr.from_device?.name ?? 'جهاز سابق'} ({tr.duration_minutes} دقيقة)</span>
-                    <span style={{ color: 'var(--accent-purple)', fontWeight: 600 }}>{formatCurrency(tr.cost)}</span>
-                  </div>
-                ))}
-              </div>
+              <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{formatCurrency(currentDeviceCost)}</span>
             </div>
           )}
 

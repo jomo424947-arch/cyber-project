@@ -5,12 +5,27 @@ import { Input } from './ui/Input';
 import { Select } from './ui/Select';
 import { LoadingSpinner } from './ui/LoadingSpinner';
 import { useLanguage } from '../context/LanguageContext';
+import { useAuth } from '../context/AuthContext';
 import { useSystemSettings } from '../context/SystemSettingsContext';
 import { useIsMobile } from '../hooks/useIsMobile';
+import { useTenantSettings } from '../hooks/useTenantSettings';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { formatCurrency, toDateTimeLocalValue, fromDateTimeLocalValue } from '../utils/format';
-import type { Device, Session, Customer, PaymentMethod, SessionAuditLog, SessionOrder, KitchenOrder } from '../types';
+import { calculateNearestFiveRounding, roundCurrency } from '../utils/billing';
+import { RoundingControlBox } from './RoundingControlBox';
+import { PlayModeBadge, SessionSegmentsBreakdown } from './SessionSegmentsBreakdown';
+import type {
+  Device,
+  Session,
+  Customer,
+  PaymentMethod,
+  SessionAuditLog,
+  SessionOrder,
+  KitchenOrder,
+  RoundingMode,
+  SessionTimeSegment,
+} from '../types';
 
 // Helper to format Date objects for datetime-local inputs
 const toLocalISOString = toDateTimeLocalValue;
@@ -332,8 +347,13 @@ export function EndSessionModal({
   onDone: () => void;
 }) {
   const { t, language, isRtl } = useLanguage();
+  const { user } = useAuth();
   const isMobile = useIsMobile();
   const { walletQrUrl, walletPhoneNumber, bankDetails } = useSystemSettings();
+  const { settings: tenantSettings } = useTenantSettings(true);
+  const isAdmin = user?.role === 'admin';
+  const canAdjustInvoice = isAdmin || Boolean(tenantSettings.staff_can_adjust_invoice);
+  const canRoundInvoice = isAdmin || Boolean(tenantSettings.staff_can_round_invoice);
   const customerDisplay = (() => {
     const c = session.customer;
     if (c?.name && c.name !== 'Walk-in') return c.name;
@@ -363,7 +383,27 @@ export function EndSessionModal({
   const [servicePercentVal, setServicePercentVal] = useState<string>('');
   const [serviceFixedVal, setServiceFixedVal] = useState<string>('');
 
+  // Nearest-5 rounding mode state (server computes exact delta)
+  const [roundingMode, setRoundingMode] = useState<RoundingMode>('none');
+
   const [invoiceNotes, setInvoiceNotes] = useState<string>('');
+
+  useEffect(() => {
+    if (!canAdjustInvoice) {
+      setDiscountType('none');
+      setDiscountPercentVal('');
+      setDiscountFixedVal('');
+      setServiceType('none');
+      setServicePercentVal('');
+      setServiceFixedVal('');
+    }
+  }, [canAdjustInvoice]);
+
+  useEffect(() => {
+    if (!canRoundInvoice) {
+      setRoundingMode('none');
+    }
+  }, [canRoundInvoice]);
 
   const loadSessionOrderData = () => {
     dataService.listSessionOrders(session.id)
@@ -416,16 +456,23 @@ export function EndSessionModal({
   const rawMinutes = elapsedSec > 0 ? Math.max(1, Math.round(elapsedSec / 60)) : 0;
   const effectiveMinutes = Math.max(0, rawMinutes - pausedMinutes);
   
-  // Previous transfers
-  const transfersCost = transfers ? transfers.reduce((sum, t) => sum + Number(t.cost || 0), 0) : 0;
+  // Previous transfers (exact cent sum)
+  const transfersCost = transfers
+    ? transfers.reduce((sum, t) => sum + Math.round(Number(t.cost || 0) * 100), 0) / 100
+    : 0;
+  const transfersMinutes = transfers
+    ? transfers.reduce((sum, t) => sum + Number(t.duration_minutes || 0), 0)
+    : 0;
   
   const minBilling = 0;
   const billedMinutes = Math.max(minBilling, effectiveMinutes);
+  const currentPlayMode: 'single' | 'multiplayer' =
+    session.play_mode === 'multiplayer' ? 'multiplayer' : 'single';
   
   const rate = Number(
     session.hourly_rate_override !== null
       ? session.hourly_rate_override
-      : (session.play_mode === 'multiplayer' ? session.device?.hourly_rate_multi : session.device?.hourly_rate) ?? 0
+      : (currentPlayMode === 'multiplayer' ? session.device?.hourly_rate_multi : session.device?.hourly_rate) ?? 0
   );
 
   let overtimeMinutes = 0;
@@ -436,52 +483,86 @@ export function EndSessionModal({
     const graceMinutes = Number(session.grace_period_minutes || 0);
     overtimeMinutes = Math.max(0, effectiveMinutes - scheduledMinutes - graceMinutes);
     if (overtimeMinutes > 0) {
-      overtimeCost = (overtimeMinutes / 60) * rate * 1.0;
+      overtimeCost = roundCurrency((overtimeMinutes / 60) * rate * 1.0);
     }
   }
 
   const baseMinutes = billedMinutes - overtimeMinutes;
-  const baseCost = (baseMinutes / 60) * rate;
-  const currentSegmentCost = baseCost + overtimeCost;
-  const totalDeviceCost = currentSegmentCost + transfersCost;
+  const baseCost = roundCurrency((baseMinutes / 60) * rate);
+  const currentSegmentCost = roundCurrency(baseCost + overtimeCost);
+  const totalDeviceCost = roundCurrency(currentSegmentCost + transfersCost);
+  const totalPlayMinutes = billedMinutes + transfersMinutes;
 
-  // Café orders cost
-  const cafeCost = orders ? orders.reduce((sum, ord) => sum + Number(ord.total_price), 0) : 0;
+  const allSegments: SessionTimeSegment[] = [
+    ...(transfers ?? []).map((tr) => ({
+      device_name: tr.from_device?.name ?? (language === 'ar' ? 'الجهاز السابق' : 'Previous Device'),
+      play_mode: (tr.play_mode === 'multiplayer' ? 'multiplayer' : 'single') as 'single' | 'multiplayer',
+      minutes: Number(tr.duration_minutes || 0),
+      hourly_rate: Number(tr.hourly_rate || 0),
+      cost: roundCurrency(Number(tr.cost || 0)),
+      started_at: tr.started_at ?? null,
+      ended_at: tr.transferred_at ?? null,
+    })),
+    {
+      device_name: session.device?.name ?? (language === 'ar' ? 'الجهاز الحالي' : 'Current Device'),
+      play_mode: currentPlayMode,
+      minutes: billedMinutes,
+      hourly_rate: rate,
+      cost: currentSegmentCost,
+      started_at: session.started_at ?? null,
+      ended_at: null,
+    },
+  ];
+  const sessionInitialStartIso =
+    transfers && transfers.length > 0 && transfers[0].started_at
+      ? transfers[0].started_at
+      : session.started_at;
+
+  // Café orders cost (exact cent sum)
+  const cafeCost = orders
+    ? orders.reduce((sum, ord) => sum + Math.round(Number(ord.total_price || 0) * 100), 0) / 100
+    : 0;
   
   // Subtotal before discounts and fees
-  const subtotal = Math.round((totalDeviceCost + cafeCost) * 100) / 100;
+  const subtotal = roundCurrency(totalDeviceCost + cafeCost);
 
-  // 1. Discount calculation
+  // 1. Discount calculation (only if permitted)
   let parsedDiscountVal = 0;
   let discountAmount = 0;
-  if (discountType === 'percentage') {
+  if (canAdjustInvoice && discountType === 'percentage') {
     parsedDiscountVal = parseFloat(discountPercentVal) || 0;
     if (parsedDiscountVal > 0) {
-      discountAmount = Math.round(subtotal * (Math.min(100, parsedDiscountVal) / 100) * 100) / 100;
+      discountAmount = roundCurrency(subtotal * (Math.min(100, parsedDiscountVal) / 100));
     }
-  } else if (discountType === 'fixed') {
+  } else if (canAdjustInvoice && discountType === 'fixed') {
     parsedDiscountVal = parseFloat(discountFixedVal) || 0;
     if (parsedDiscountVal > 0) {
-      discountAmount = Math.min(subtotal, Math.round(parsedDiscountVal * 100) / 100);
+      discountAmount = Math.min(subtotal, roundCurrency(parsedDiscountVal));
     }
   }
-  const afterDiscount = Math.max(0, Math.round((subtotal - discountAmount) * 100) / 100);
+  const afterDiscount = Math.max(0, roundCurrency(subtotal - discountAmount));
 
-  // 2. Service fee calculation
+  // 2. Service fee calculation (only if permitted)
   let parsedServiceVal = 0;
   let serviceFee = 0;
-  if (serviceType === 'percentage') {
+  if (canAdjustInvoice && serviceType === 'percentage') {
     parsedServiceVal = parseFloat(servicePercentVal) || 0;
     if (parsedServiceVal > 0) {
-      serviceFee = Math.round(afterDiscount * (parsedServiceVal / 100) * 100) / 100;
+      serviceFee = roundCurrency(afterDiscount * (parsedServiceVal / 100));
     }
-  } else if (serviceType === 'fixed') {
+  } else if (canAdjustInvoice && serviceType === 'fixed') {
     parsedServiceVal = parseFloat(serviceFixedVal) || 0;
     if (parsedServiceVal > 0) {
-      serviceFee = Math.round(parsedServiceVal * 100) / 100;
+      serviceFee = roundCurrency(parsedServiceVal);
     }
   }
-  const finalTotalCost = Math.max(0, Math.round((afterDiscount + serviceFee) * 100) / 100);
+  const beforeRounding = Math.max(0, roundCurrency(afterDiscount + serviceFee));
+
+  // 3. Nearest-5 cash rounding preview (server re-computes authoritatively from rounding_mode)
+  const effectiveRoundingMode: RoundingMode = canRoundInvoice ? roundingMode : 'none';
+  const roundingPreview = calculateNearestFiveRounding(beforeRounding, effectiveRoundingMode);
+  const roundingDelta = roundingPreview.roundingDelta;
+  const finalTotalCost = roundingPreview.roundedAmount;
 
   const submit = async () => {
     setLoading(true);
@@ -499,10 +580,11 @@ export function EndSessionModal({
         ended_at: hasCustomEnd ? fromDateTimeLocalValue(endedAt).toISOString() : new Date().toISOString(),
         mark_paid: markPaid,
         payment_method: paymentMethod,
-        discount_type: discountType,
-        discount_value: parsedDiscountVal,
-        service_fee: serviceFee,
-        service_rate: serviceType === 'percentage' ? parsedServiceVal : 0,
+        discount_type: canAdjustInvoice ? discountType : 'none',
+        discount_value: canAdjustInvoice ? parsedDiscountVal : 0,
+        service_fee: canAdjustInvoice ? serviceFee : 0,
+        service_rate: canAdjustInvoice && serviceType === 'percentage' ? parsedServiceVal : 0,
+        rounding_mode: effectiveRoundingMode,
         rounding_delta: 0,
         notes: invoiceNotes.trim() || undefined,
       });
@@ -670,10 +752,19 @@ export function EndSessionModal({
               </div>
 
               <Row label={language === 'ar' ? 'العميل' : 'Customer'} value={customerDisplay} />
-              <Row label={language === 'ar' ? 'الجهاز الحالي' : 'Current Device'} value={`${session.device?.name} (${formatCurrency(rate)}/س)`} />
-              <Row label={language === 'ar' ? 'تاريخ البدء' : 'Started At'} value={new Date(session.started_at).toLocaleString(language === 'ar' ? 'ar-EG' : undefined)} />
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '13px', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>{language === 'ar' ? 'الجهاز والنمط الحالي' : 'Current Device & Mode'}</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--text-primary)', fontWeight: 600 }}>
+                  <span>{session.device?.name}</span>
+                  <PlayModeBadge mode={currentPlayMode} language={language} compact />
+                  <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontFamily: 'JetBrains Mono, monospace' }}>
+                    ({formatCurrency(rate)}/{language === 'ar' ? 'س' : 'h'})
+                  </span>
+                </span>
+              </div>
+              <Row label={language === 'ar' ? 'تاريخ البدء' : 'Started At'} value={new Date(sessionInitialStartIso).toLocaleString(language === 'ar' ? 'ar-EG' : undefined)} />
               <Row 
-                label={language === 'ar' ? 'الوقت المحسوب للجهاز الحالي' : 'Current Billed Time'} 
+                label={language === 'ar' ? 'الوقت المحسوب للمرحلة الحالية' : 'Current Segment Time'} 
                 value={language === 'ar' 
                   ? `${effectiveMinutes} دقيقة`
                   : `${effectiveMinutes} minutes`
@@ -689,25 +780,17 @@ export function EndSessionModal({
                 />
               )}
               
-              <Row label={language === 'ar' ? 'تكلفة الجهاز الحالي' : 'Current Device Cost'} value={formatCurrency(currentSegmentCost)} isBold />
+              <Row label={language === 'ar' ? 'تكلفة المرحلة الحالية' : 'Current Segment Cost'} value={formatCurrency(currentSegmentCost)} isBold />
 
-              {/* Previous Transfers Breakdown */}
+              {/* Full Ordered Play Segments & Single/Multiplayer Breakdown */}
               {transfers && transfers.length > 0 && (
                 <>
                   <hr style={{ border: '0', borderTop: '1px dashed var(--border-default)', margin: '4px 0' }} />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                    <span style={{ fontSize: '11px', color: 'var(--accent-purple)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      <span className="material-symbols-outlined" style={{ fontSize: '14px' }}>swap_horiz</span>
-                      {language === 'ar' ? 'مراحل التحويل السابقة:' : 'Previous Transfers:'}
-                    </span>
-                    {transfers.map((tr, idx) => (
-                      <div key={tr.id || idx} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                        <span>{tr.from_device?.name ?? 'الجهاز السابق'} ({tr.duration_minutes} دقيقة)</span>
-                        <span style={{ color: 'var(--accent-purple)', fontWeight: 600 }}>{formatCurrency(tr.cost)}</span>
-                      </div>
-                    ))}
-                  </div>
-                  <Row label={language === 'ar' ? 'إجمالي تكلفة التحويلات السابقة' : 'Transfers Total'} value={formatCurrency(transfersCost)} valueColor="var(--accent-purple)" />
+                  <SessionSegmentsBreakdown
+                    segments={allSegments}
+                    totalMinutes={totalPlayMinutes}
+                    totalCost={totalDeviceCost}
+                  />
                 </>
               )}
 
@@ -787,21 +870,25 @@ export function EndSessionModal({
             }}
           >
             {/* ─── SECTION 1: DISCOUNT / التخفيض ─── */}
-            <div style={{ padding: '12px 14px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--accent-cyan)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>local_offer</span>
+            <div style={{ padding: '12px 14px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', gap: '10px', opacity: canAdjustInvoice ? 1 : 0.72 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700, color: canAdjustInvoice ? 'var(--accent-cyan)' : 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>{canAdjustInvoice ? 'local_offer' : 'lock'}</span>
                   {language === 'ar' ? 'الخصم / التخفيض' : 'Discount'}
                 </span>
-                {discountAmount > 0 && (
+                {!canAdjustInvoice ? (
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--accent-red)', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '2px 8px', borderRadius: '999px' }}>
+                    {language === 'ar' ? 'غير مسموح — تواصل مع المدير' : 'Locked — Contact Admin'}
+                  </span>
+                ) : discountAmount > 0 ? (
                   <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--accent-green)', fontFamily: 'JetBrains Mono, monospace' }}>
                     - {formatCurrency(discountAmount)}
                   </span>
-                )}
+                ) : null}
               </div>
 
               {/* Side-by-Side: Percentage Box and Fixed Amount Box */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px', pointerEvents: canAdjustInvoice ? 'auto' : 'none', opacity: canAdjustInvoice ? 1 : 0.5 }}>
                 {/* Field 1: Discount Percentage */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                   <label style={{ fontSize: '11px', fontWeight: 600, color: discountType === 'percentage' ? 'var(--accent-cyan)' : 'var(--text-secondary)' }}>
@@ -814,8 +901,10 @@ export function EndSessionModal({
                       max="100"
                       step="any"
                       placeholder="0"
+                      disabled={!canAdjustInvoice}
                       value={discountPercentVal}
                       onChange={(e) => {
+                        if (!canAdjustInvoice) return;
                         const v = e.target.value;
                         setDiscountPercentVal(v);
                         if (v && parseFloat(v) > 0) {
@@ -855,8 +944,10 @@ export function EndSessionModal({
                       min="0"
                       step="any"
                       placeholder="0.00"
+                      disabled={!canAdjustInvoice}
                       value={discountFixedVal}
                       onChange={(e) => {
+                        if (!canAdjustInvoice) return;
                         const v = e.target.value;
                         setDiscountFixedVal(v);
                         if (v && parseFloat(v) > 0) {
@@ -888,21 +979,25 @@ export function EndSessionModal({
             </div>
 
             {/* ─── SECTION 2: SERVICE FEE / خدمة الصالة ─── */}
-            <div style={{ padding: '12px 14px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--accent-yellow)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>room_service</span>
+            <div style={{ padding: '12px 14px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', gap: '10px', opacity: canAdjustInvoice ? 1 : 0.72 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700, color: canAdjustInvoice ? 'var(--accent-yellow)' : 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>{canAdjustInvoice ? 'room_service' : 'lock'}</span>
                   {language === 'ar' ? 'رسوم الخدمة / خدمة الصالة' : 'Service Fee'}
                 </span>
-                {serviceFee > 0 && (
+                {!canAdjustInvoice ? (
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--accent-red)', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '2px 8px', borderRadius: '999px' }}>
+                    {language === 'ar' ? 'غير مسموح — تواصل مع المدير' : 'Locked — Contact Admin'}
+                  </span>
+                ) : serviceFee > 0 ? (
                   <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--accent-yellow)', fontFamily: 'JetBrains Mono, monospace' }}>
                     + {formatCurrency(serviceFee)}
                   </span>
-                )}
+                ) : null}
               </div>
 
               {/* Side-by-Side: Percentage Box and Fixed Amount Box */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '10px', pointerEvents: canAdjustInvoice ? 'auto' : 'none', opacity: canAdjustInvoice ? 1 : 0.5 }}>
                 {/* Field 1: Service Percentage */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                   <label style={{ fontSize: '11px', fontWeight: 600, color: serviceType === 'percentage' ? 'var(--accent-yellow)' : 'var(--text-secondary)' }}>
@@ -915,8 +1010,10 @@ export function EndSessionModal({
                       max="100"
                       step="any"
                       placeholder="0"
+                      disabled={!canAdjustInvoice}
                       value={servicePercentVal}
                       onChange={(e) => {
+                        if (!canAdjustInvoice) return;
                         const v = e.target.value;
                         setServicePercentVal(v);
                         if (v && parseFloat(v) > 0) {
@@ -956,8 +1053,10 @@ export function EndSessionModal({
                       min="0"
                       step="any"
                       placeholder="0.00"
+                      disabled={!canAdjustInvoice}
                       value={serviceFixedVal}
                       onChange={(e) => {
+                        if (!canAdjustInvoice) return;
                         const v = e.target.value;
                         setServiceFixedVal(v);
                         if (v && parseFloat(v) > 0) {
@@ -987,6 +1086,14 @@ export function EndSessionModal({
                 </div>
               </div>
             </div>
+
+            {/* ─── SECTION 2.5: NEAREST-5 ROUNDING / تقريب الفكة ─── */}
+            <RoundingControlBox
+              beforeRounding={beforeRounding}
+              roundingMode={effectiveRoundingMode}
+              onChangeMode={setRoundingMode}
+              allowed={canRoundInvoice}
+            />
 
             {/* ─── SECTION 3: FINAL NET TOTAL BOX ─── */}
             <div
@@ -1018,11 +1125,16 @@ export function EndSessionModal({
                 </span>
               </div>
 
-              {(discountAmount > 0 || serviceFee > 0) && (
+              {(discountAmount > 0 || serviceFee > 0 || roundingDelta !== 0) && (
                 <div style={{ display: 'flex', gap: '12px', fontSize: '12px', color: 'var(--text-secondary)', flexWrap: 'wrap', paddingTop: '4px', borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
-                  <span>المجموع الفرعي: {formatCurrency(subtotal)}</span>
-                  {discountAmount > 0 && <span style={{ color: 'var(--accent-green)', fontWeight: 600 }}>خصم: -{formatCurrency(discountAmount)}</span>}
-                  {serviceFee > 0 && <span style={{ color: 'var(--accent-yellow)', fontWeight: 600 }}>خدمة: +{formatCurrency(serviceFee)}</span>}
+                  <span>{language === 'ar' ? 'المجموع الفرعي:' : 'Subtotal:'} {formatCurrency(subtotal)}</span>
+                  {discountAmount > 0 && <span style={{ color: 'var(--accent-green)', fontWeight: 600 }}>{language === 'ar' ? 'خصم:' : 'Discount:'} -{formatCurrency(discountAmount)}</span>}
+                  {serviceFee > 0 && <span style={{ color: 'var(--accent-yellow)', fontWeight: 600 }}>{language === 'ar' ? 'خدمة:' : 'Service:'} +{formatCurrency(serviceFee)}</span>}
+                  {roundingDelta !== 0 && (
+                    <span style={{ color: roundingDelta < 0 ? 'var(--accent-green)' : '#38bdf8', fontWeight: 600 }}>
+                      {language === 'ar' ? 'تقريب:' : 'Rounding:'} {roundingDelta < 0 ? `-${formatCurrency(Math.abs(roundingDelta))}` : `+${formatCurrency(roundingDelta)}`}
+                    </span>
+                  )}
                 </div>
               )}
             </div>

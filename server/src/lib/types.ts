@@ -144,6 +144,8 @@ export interface DbInvoice {
   service_fee?: number;
   service_rate?: number;
   rounding_delta?: number;
+  final_play_mode?: 'single' | 'multiplayer' | null;
+  final_hourly_rate?: number | null;
   notes?: string | null;
   paid: boolean;
   payment_method: PaymentMethod;
@@ -154,9 +156,24 @@ export interface DbInvoice {
   // joined relations
   creator?: Pick<DbUser, 'id' | 'full_name' | 'email'>;
   session?: Pick<DbSession, 'id' | 'started_at' | 'ended_at' | 'duration_minutes' | 'device_id'> & {
-    device?: Pick<DbDevice, 'id' | 'name' | 'type'>;
+    play_mode?: 'single' | 'multiplayer';
+    hourly_rate_override?: number | null;
+    device?: Pick<DbDevice, 'id' | 'name' | 'type'> & {
+      hourly_rate?: number;
+      hourly_rate_multi?: number;
+    };
     customer?: Pick<DbCustomer, 'id' | 'name'>;
   };
+}
+
+export interface DbTenantSettings {
+  id: string;
+  tenant_id: string;
+  staff_can_adjust_invoice: boolean;
+  staff_can_round_invoice: boolean;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface DbSessionTransfer {

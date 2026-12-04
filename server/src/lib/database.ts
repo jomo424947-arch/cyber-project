@@ -177,8 +177,10 @@ CREATE TABLE IF NOT EXISTS invoices (
   discount_value  REAL DEFAULT 0,
   service_fee     REAL DEFAULT 0,
   service_rate    REAL DEFAULT 0,
-  rounding_delta  REAL DEFAULT 0,
-  notes           TEXT,
+  rounding_delta    REAL DEFAULT 0,
+  final_play_mode   TEXT CHECK (final_play_mode IS NULL OR final_play_mode IN ('single','multiplayer')),
+  final_hourly_rate REAL,
+  notes             TEXT,
   paid            INTEGER NOT NULL DEFAULT 0,
   payment_method  TEXT DEFAULT 'cash' CHECK (payment_method IN ('cash','card','transfer','wallet')),
   shift_id        TEXT REFERENCES shifts(id),
@@ -563,6 +565,21 @@ CREATE TABLE IF NOT EXISTS app_settings_cache (
   value      TEXT NOT NULL,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- tenant_settings (per-tenant operational policies synced between desktop & cloud)
+CREATE TABLE IF NOT EXISTS tenant_settings (
+  id                       TEXT PRIMARY KEY,
+  tenant_id                TEXT NOT NULL UNIQUE,
+  staff_can_adjust_invoice INTEGER NOT NULL DEFAULT 0,
+  staff_can_round_invoice  INTEGER NOT NULL DEFAULT 1,
+  updated_by               TEXT REFERENCES users(id),
+  created_at               TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at               TEXT NOT NULL DEFAULT (datetime('now')),
+  synced                   INTEGER NOT NULL DEFAULT 0,
+  synced_at                TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenant_settings_tenant ON tenant_settings(tenant_id);
 `;
 
 /**
@@ -602,7 +619,7 @@ function executeSchemaSafe(db: SqlJsDatabase, schemaSql: string): void {
 }
 
 // ─── Schema Version & Clean Shutdown Marker ──────────────────────────────────
-const CURRENT_SCHEMA_VERSION = 22;
+const CURRENT_SCHEMA_VERSION = 23;
 
 function getLockPath(dbPath: string): string {
   return `${dbPath}.lock`;
@@ -679,6 +696,7 @@ function salvageMalformedDatabase(SQL: any, malformedBuf: Buffer): SqlJsDatabase
       'monthly_closings',
       'activity_logs',
       'app_settings_cache',
+      'tenant_settings',
       'sync_state'
     ];
 
@@ -1675,6 +1693,35 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
     `);
   } catch (m22Err: any) {
     console.error('[database] Migration 022 (performance indexes) failed:', m22Err.message);
+  }
+
+  // Migration 023: Per-tenant staff invoice permission settings + final segment snapshot columns on invoices
+  try {
+    executeSchemaSafe(_db, `
+      CREATE TABLE IF NOT EXISTS tenant_settings (
+        id                       TEXT PRIMARY KEY,
+        tenant_id                TEXT NOT NULL UNIQUE,
+        staff_can_adjust_invoice INTEGER NOT NULL DEFAULT 0,
+        staff_can_round_invoice  INTEGER NOT NULL DEFAULT 1,
+        updated_by               TEXT REFERENCES users(id),
+        created_at               TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at               TEXT NOT NULL DEFAULT (datetime('now')),
+        synced                   INTEGER NOT NULL DEFAULT 0,
+        synced_at                TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_tenant_settings_tenant ON tenant_settings(tenant_id);
+    `);
+
+    const inv23Info = _db.exec("PRAGMA table_info(invoices)");
+    const inv23Cols = inv23Info[0]?.values.map(v => v[1] as string) || [];
+    if (!inv23Cols.includes('final_play_mode')) {
+      _db.run('ALTER TABLE invoices ADD COLUMN final_play_mode TEXT;');
+    }
+    if (!inv23Cols.includes('final_hourly_rate')) {
+      _db.run('ALTER TABLE invoices ADD COLUMN final_hourly_rate REAL;');
+    }
+  } catch (m23Err: any) {
+    console.error('[database] Migration 023 (tenant_settings & invoice snapshot) failed:', m23Err.message);
   }
 
   try {

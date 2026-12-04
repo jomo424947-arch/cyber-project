@@ -7,6 +7,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { formatCurrency, formatDateTime, formatDuration } from '../utils/format';
+import { PlayModeBadge, SessionSegmentsBreakdown } from './SessionSegmentsBreakdown';
 import type { Session, SessionSummary } from '../types';
 
 const mono: CSSProperties = { fontFamily: 'JetBrains Mono, monospace' };
@@ -57,7 +58,7 @@ export function SessionReceiptModal({ session, onClose }: { session: Session; on
       open
       title={`${ar ? 'حساب' : 'Bill'} · ${session.device?.name ?? '—'}`}
       onClose={onClose}
-      width={460}
+      width={(summary?.time.segments.length ?? 0) > 1 ? 'min(620px, 95vw)' : 460}
       footer={
         <Button onClick={onClose} style={{ fontFamily: isRtl ? 'Cairo, sans-serif' : 'inherit' }}>
           {ar ? 'إغلاق' : 'Close'}
@@ -78,7 +79,7 @@ export function SessionReceiptModal({ session, onClose }: { session: Session; on
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
               <span style={{ color: 'var(--text-secondary)' }}>{ar ? 'البدء' : 'Started'}</span>
-              <span>{formatDateTime(session.started_at)}</span>
+              <span>{formatDateTime(summary.time.segments[0]?.started_at || session.started_at)}</span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
               <span style={{ color: 'var(--text-secondary)' }}>{ar ? 'الانتهاء' : 'Ended'}</span>
@@ -96,21 +97,32 @@ export function SessionReceiptModal({ session, onClose }: { session: Session; on
 
           {/* Time */}
           <Section icon="schedule" title={ar ? 'الوقت' : 'Time'} total={summary.time.cost}>
-            {summary.time.segments.map((seg, i) => (
-              <Row
-                key={i}
-                label={
-                  <>
-                    {summary.time.segments.length > 1 && <strong>{seg.device_name} · </strong>}
-                    {formatDuration(seg.minutes)}
-                    <span style={{ color: 'var(--text-secondary)', fontSize: '11px' }}>
-                      {' '}× {formatCurrency(seg.hourly_rate)}/{ar ? 'س' : 'h'}
-                    </span>
-                  </>
-                }
-                value={seg.cost}
+            {summary.time.segments.length > 1 ? (
+              <SessionSegmentsBreakdown
+                segments={summary.time.segments}
+                modeSummary={summary.time.mode_summary}
+                totalMinutes={summary.time.total_minutes}
+                totalCost={summary.time.cost}
               />
-            ))}
+            ) : (
+              summary.time.segments.map((seg, i) => (
+                <Row
+                  key={i}
+                  label={
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      {session.device?.type !== 'table' && (
+                        <PlayModeBadge mode={seg.play_mode || 'single'} language={language} compact />
+                      )}
+                      <span>{formatDuration(seg.minutes)}</span>
+                      <span style={{ color: 'var(--text-secondary)', fontSize: '11px' }}>
+                        × {formatCurrency(seg.hourly_rate)}/{ar ? 'س' : 'h'}
+                      </span>
+                    </span>
+                  }
+                  value={seg.cost}
+                />
+              ))
+            )}
             {summary.time.paused_minutes > 0 && (
               <div style={{ fontSize: '11px', color: 'var(--accent-yellow)' }}>
                 {ar ? `تعليق غير محسوب: ${formatDuration(summary.time.paused_minutes)}` : `Paused (not billed): ${formatDuration(summary.time.paused_minutes)}`}

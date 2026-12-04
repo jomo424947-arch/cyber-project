@@ -87,6 +87,7 @@ export const endSessionSchema = z.object({
   discount_value: z.number().nonnegative().optional().default(0),
   service_fee: z.number().nonnegative().optional().default(0),
   service_rate: z.number().nonnegative().optional().default(0),
+  rounding_mode: z.enum(['none', 'down', 'up']).optional().default('none'),
   rounding_delta: z.number().min(-5, 'Rounding cannot exceed -5').max(5, 'Rounding cannot exceed +5').optional().default(0),
   notes: z.string().max(500).optional().nullable(),
 });
@@ -270,6 +271,14 @@ export const updateEmployeeSchema = z.object({
   role: z.enum(['admin', 'staff', 'waiter', 'kitchen']).optional(),
   password: z.string().min(6, 'Password must be at least 6 characters').optional().or(z.literal('')),
 });
+
+export const updateTenantSettingsSchema = z.object({
+  staff_can_adjust_invoice: z.boolean().optional(),
+  staff_can_round_invoice: z.boolean().optional(),
+}).refine(
+  (d) => d.staff_can_adjust_invoice !== undefined || d.staff_can_round_invoice !== undefined,
+  { message: 'At least one setting field must be provided' }
+);
 
 
 

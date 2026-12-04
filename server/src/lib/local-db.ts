@@ -111,6 +111,9 @@ const FK_MAP: Record<string, Record<string, string>> = {
   activity_logs: {
     user_id: 'users',
   },
+  tenant_settings: {
+    updated_by: 'users',
+  },
 };
 
 // Nested join map for two-level joins  e.g.  session:sessions(… device:devices(…))
@@ -783,10 +786,13 @@ class QueryBuilder {
 
   /** Convert SQLite types to JS types matching Supabase output. */
   private _convertTypes(row: Record<string, any>): Record<string, any> {
-    const boolCols = ['paid', 'archived', 'is_overtime', 'is_paused', 'edited_start_at', 'synced', 'is_available', 'is_active'];
+    const boolCols = [
+      'paid', 'archived', 'is_overtime', 'is_paused', 'edited_start_at', 'synced', 'is_available', 'is_active',
+      'staff_can_adjust_invoice', 'staff_can_round_invoice'
+    ];
     const jsonCols = ['specs'];
     const numericCols = [
-      'hourly_rate', 'hourly_rate_multi', 'hourly_rate_override', 'amount', 'total_cost',
+      'hourly_rate', 'hourly_rate_multi', 'hourly_rate_override', 'final_hourly_rate', 'amount', 'total_cost',
       'price', 'cost_price', 'unit_price', 'total_price', 'opening_cash', 'closing_cash',
       'total_revenue', 'total_expenses', 'cost', 'duration_minutes', 'subtotal',
       'discount_amount', 'discount_value', 'service_fee', 'service_rate', 'rounding_delta'
@@ -834,6 +840,7 @@ class QueryBuilder {
       'product_stock_logs',
       'monthly_closings',
       'activity_logs',
+      'tenant_settings',
     ];
     if (multiTenantTables.includes(this._table) && !data.tenant_id) {
       const activeTenantId = getActiveTenantId(db);
@@ -843,7 +850,7 @@ class QueryBuilder {
     }
 
     // Convert JS types for SQLite
-    if (['users', 'devices', 'rooms', 'cafe_tables'].includes(this._table)) {
+    if (['users', 'devices', 'rooms', 'cafe_tables', 'tenant_settings'].includes(this._table)) {
       if (!data.updated_at) data.updated_at = new Date().toISOString();
       if (!data.created_at) data.created_at = new Date().toISOString();
     }
@@ -887,7 +894,7 @@ class QueryBuilder {
   private _execUpdate(): QueryResult {
     const db = getDb();
     const data = this._updateData!;
-    if (['users', 'devices', 'rooms', 'cafe_tables'].includes(this._table) && data.updated_at === undefined) {
+    if (['users', 'devices', 'rooms', 'cafe_tables', 'tenant_settings'].includes(this._table) && data.updated_at === undefined) {
       data.updated_at = new Date().toISOString();
     }
     const prepared = this._prepareForSqlite(data);

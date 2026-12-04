@@ -275,8 +275,8 @@ export async function getShiftSummary(req: Request, res: Response) {
     .select(`
       *,
       creator:users(id, full_name, email),
-      session:sessions(id, device_id, customer_id, started_at, ended_at, duration_minutes,
-        device:devices(id, name, type),
+      session:sessions(id, device_id, customer_id, started_at, ended_at, duration_minutes, play_mode, hourly_rate_override,
+        device:devices(id, name, type, hourly_rate, hourly_rate_multi),
         customer:customers(id, name))
     `)
     .eq('shift_id', id)

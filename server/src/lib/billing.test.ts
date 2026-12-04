@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { calculateSessionCost } from './billing';
+import { calculateSessionCost, calculateNearestFiveRounding, calculateInvoiceAdjustments } from './billing';
 
 describe('calculateSessionCost - Open Sessions', () => {
   const baseParams = {
@@ -362,5 +362,55 @@ describe('calculateSessionCost - Paused Time', () => {
     });
     expect(withZeroPause.billedMinutes).toBe(withoutParam.billedMinutes);
     expect(withZeroPause.totalCost).toBe(withoutParam.totalCost);
+  });
+});
+
+describe('calculateNearestFiveRounding & calculateInvoiceAdjustments', () => {
+  it('rounds down and up to exact multiples of 5 across all user examples & boundary values', () => {
+    expect(calculateNearestFiveRounding(31, 'down')).toEqual({ roundedAmount: 30, roundingDelta: -1 });
+    expect(calculateNearestFiveRounding(31, 'up')).toEqual({ roundedAmount: 35, roundingDelta: 4 });
+
+    expect(calculateNearestFiveRounding(43, 'down')).toEqual({ roundedAmount: 40, roundingDelta: -3 });
+    expect(calculateNearestFiveRounding(43, 'up')).toEqual({ roundedAmount: 45, roundingDelta: 2 });
+
+    expect(calculateNearestFiveRounding(46, 'down')).toEqual({ roundedAmount: 45, roundingDelta: -1 });
+    expect(calculateNearestFiveRounding(46, 'up')).toEqual({ roundedAmount: 50, roundingDelta: 4 });
+
+    expect(calculateNearestFiveRounding(442, 'down')).toEqual({ roundedAmount: 440, roundingDelta: -2 });
+    expect(calculateNearestFiveRounding(442, 'up')).toEqual({ roundedAmount: 445, roundingDelta: 3 });
+
+    // Already a multiple of 5
+    expect(calculateNearestFiveRounding(45, 'down')).toEqual({ roundedAmount: 45, roundingDelta: 0 });
+    expect(calculateNearestFiveRounding(45, 'up')).toEqual({ roundedAmount: 45, roundingDelta: 0 });
+
+    // Zero boundary
+    expect(calculateNearestFiveRounding(0, 'down')).toEqual({ roundedAmount: 0, roundingDelta: 0 });
+    expect(calculateNearestFiveRounding(0, 'up')).toEqual({ roundedAmount: 0, roundingDelta: 0 });
+
+    // Fractional piaster boundaries (zero floating-point drift)
+    expect(calculateNearestFiveRounding(45.01, 'down')).toEqual({ roundedAmount: 45, roundingDelta: -0.01 });
+    expect(calculateNearestFiveRounding(45.01, 'up')).toEqual({ roundedAmount: 50, roundingDelta: 4.99 });
+    expect(calculateNearestFiveRounding(44.99, 'down')).toEqual({ roundedAmount: 40, roundingDelta: -4.99 });
+    expect(calculateNearestFiveRounding(44.99, 'up')).toEqual({ roundedAmount: 45, roundingDelta: 0.01 });
+    expect(calculateNearestFiveRounding(2.5, 'down')).toEqual({ roundedAmount: 0, roundingDelta: -2.5 });
+    expect(calculateNearestFiveRounding(2.5, 'up')).toEqual({ roundedAmount: 5, roundingDelta: 2.5 });
+  });
+
+  it('computes rounding server-side after discount & service fee and ignores spoofed roundingDelta', () => {
+    // subtotal 50 - 10% discount = 45 + 1 service fee = 46 -> round up to 50 (+4), ignoring spoofed -4.5
+    const adj = calculateInvoiceAdjustments({
+      subtotal: 50,
+      discountType: 'percentage',
+      discountValue: 10,
+      serviceFee: 1,
+      roundingMode: 'up',
+      roundingDelta: -4.5,
+    });
+    expect(adj.discountAmount).toBe(5);
+    expect(adj.afterDiscount).toBe(45);
+    expect(adj.serviceFee).toBe(1);
+    expect(adj.beforeRounding).toBe(46);
+    expect(adj.roundingDelta).toBe(4);
+    expect(adj.finalAmount).toBe(50);
   });
 });

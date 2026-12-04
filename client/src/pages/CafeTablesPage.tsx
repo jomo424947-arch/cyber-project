@@ -12,14 +12,17 @@ import { usePolling } from '../hooks/usePolling';
 import { useKitchenEvents } from '../hooks/useKitchenEvents';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useNow } from '../hooks/useNow';
+import { useTenantSettings } from '../hooks/useTenantSettings';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { useSystemSettings } from '../context/SystemSettingsContext';
+import { RoundingControlBox } from '../components/RoundingControlBox';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { formatElapsed, formatCurrency } from '../utils/format';
-import type { CafeTable, Session, PaymentMethod } from '../types';
+import { calculateNearestFiveRounding, roundCurrency } from '../utils/billing';
+import type { CafeTable, Session, PaymentMethod, RoundingMode } from '../types';
 
 function TableElapsedTimer({ startedAt }: { startedAt: string }) {
   const now = useNow(1000);
@@ -32,6 +35,9 @@ export default function CafeTablesPage() {
   const { t, language, isRtl } = useLanguage();
   const { isAdmin } = useAuth();
   const { walletQrUrl, walletPhoneNumber, bankDetails } = useSystemSettings();
+  const { settings: tenantSettings, refresh: refreshTenantSettings } = useTenantSettings(true);
+  const canAdjustInvoice = isAdmin || Boolean(tenantSettings.staff_can_adjust_invoice);
+  const canRoundInvoice = isAdmin || Boolean(tenantSettings.staff_can_round_invoice);
 
   // Filter & Search states
   const [search, setSearch] = useState('');
@@ -73,6 +79,9 @@ export default function CafeTablesPage() {
   const [checkoutServicePercentVal, setCheckoutServicePercentVal] = useState<string>('');
   const [checkoutServiceFixedVal, setCheckoutServiceFixedVal] = useState<string>('');
 
+  // Nearest-5 rounding mode state
+  const [checkoutRoundingMode, setCheckoutRoundingMode] = useState<RoundingMode>('none');
+
   const resetCheckoutState = () => {
     setCheckoutTable(null);
     setCheckoutOrders(null);
@@ -87,18 +96,37 @@ export default function CafeTablesPage() {
     setCheckoutServiceType('none');
     setCheckoutServicePercentVal('');
     setCheckoutServiceFixedVal('');
+    setCheckoutRoundingMode('none');
   };
 
-  // Fetch fresh orders for table checkout workstation
+  useEffect(() => {
+    if (!canAdjustInvoice) {
+      setCheckoutDiscountType('none');
+      setCheckoutDiscountPercentVal('');
+      setCheckoutDiscountFixedVal('');
+      setCheckoutServiceType('none');
+      setCheckoutServicePercentVal('');
+      setCheckoutServiceFixedVal('');
+    }
+  }, [canAdjustInvoice]);
+
+  useEffect(() => {
+    if (!canRoundInvoice) {
+      setCheckoutRoundingMode('none');
+    }
+  }, [canRoundInvoice]);
+
+  // Fetch fresh orders & tenant settings for table checkout workstation
   useEffect(() => {
     if (checkoutTable?.active_session?.id) {
+      void refreshTenantSettings();
       dataService.listSessionOrders(checkoutTable.active_session.id)
         .then((fetched) => setCheckoutOrders(fetched))
         .catch(() => setCheckoutOrders((checkoutTable.active_session as any)?.orders || []));
     } else {
       setCheckoutOrders(null);
     }
-  }, [checkoutTable?.active_session?.id]);
+  }, [checkoutTable?.active_session?.id, refreshTenantSettings]);
 
   // Fetch cafe tables
   const { data, loading, refetch } = useAsync(async () => {
@@ -231,34 +259,34 @@ export default function CafeTablesPage() {
       const activeOrders = checkoutOrders ?? ((checkoutTable.active_session as any)?.orders || []);
       const subtotal = activeOrders.reduce((sum: number, o: any) => sum + Number(o.total_price || 0), 0);
 
-      // 1. Discount calculation
+      // 1. Discount calculation (only if permitted)
       let parsedDiscountVal = 0;
       let discountAmount = 0;
-      if (checkoutDiscountType === 'percentage') {
+      if (canAdjustInvoice && checkoutDiscountType === 'percentage') {
         parsedDiscountVal = parseFloat(checkoutDiscountPercentVal) || 0;
         if (parsedDiscountVal > 0) {
-          discountAmount = Math.round(subtotal * (Math.min(100, parsedDiscountVal) / 100) * 100) / 100;
+          discountAmount = roundCurrency(subtotal * (Math.min(100, parsedDiscountVal) / 100));
         }
-      } else if (checkoutDiscountType === 'fixed') {
+      } else if (canAdjustInvoice && checkoutDiscountType === 'fixed') {
         parsedDiscountVal = parseFloat(checkoutDiscountFixedVal) || 0;
         if (parsedDiscountVal > 0) {
-          discountAmount = Math.min(subtotal, Math.round(parsedDiscountVal * 100) / 100);
+          discountAmount = Math.min(subtotal, roundCurrency(parsedDiscountVal));
         }
       }
-      const afterDiscount = Math.max(0, Math.round((subtotal - discountAmount) * 100) / 100);
+      const afterDiscount = Math.max(0, roundCurrency(subtotal - discountAmount));
 
-      // 2. Service fee calculation
+      // 2. Service fee calculation (only if permitted)
       let parsedServiceVal = 0;
       let serviceFee = 0;
-      if (checkoutServiceType === 'percentage') {
+      if (canAdjustInvoice && checkoutServiceType === 'percentage') {
         parsedServiceVal = parseFloat(checkoutServicePercentVal) || 0;
         if (parsedServiceVal > 0) {
-          serviceFee = Math.round(afterDiscount * (parsedServiceVal / 100) * 100) / 100;
+          serviceFee = roundCurrency(afterDiscount * (parsedServiceVal / 100));
         }
-      } else if (checkoutServiceType === 'fixed') {
+      } else if (canAdjustInvoice && checkoutServiceType === 'fixed') {
         parsedServiceVal = parseFloat(checkoutServiceFixedVal) || 0;
         if (parsedServiceVal > 0) {
-          serviceFee = Math.round(parsedServiceVal * 100) / 100;
+          serviceFee = roundCurrency(parsedServiceVal);
         }
       }
 
@@ -277,10 +305,11 @@ export default function CafeTablesPage() {
         ended_at: new Date().toISOString(),
         mark_paid: checkoutMarkPaid,
         payment_method: checkoutPaymentMethod,
-        discount_type: checkoutDiscountType,
-        discount_value: parsedDiscountVal,
-        service_fee: serviceFee,
-        service_rate: checkoutServiceType === 'percentage' ? parsedServiceVal : 0,
+        discount_type: canAdjustInvoice ? checkoutDiscountType : 'none',
+        discount_value: canAdjustInvoice ? parsedDiscountVal : 0,
+        service_fee: canAdjustInvoice ? serviceFee : 0,
+        service_rate: canAdjustInvoice && checkoutServiceType === 'percentage' ? parsedServiceVal : 0,
+        rounding_mode: canRoundInvoice ? checkoutRoundingMode : 'none',
         rounding_delta: 0,
         notes: finalNotes || undefined,
       });
@@ -937,37 +966,41 @@ export default function CafeTablesPage() {
         const elapsedSec = Math.max(0, Math.floor((Date.now() - startedTime) / 1000));
         const seatedMinutes = Math.max(1, Math.round(elapsedSec / 60));
 
-        // 1. Discount calculation
+        // 1. Discount calculation (only if permitted)
         let parsedDiscountVal = 0;
         let discountAmount = 0;
-        if (checkoutDiscountType === 'percentage') {
+        if (canAdjustInvoice && checkoutDiscountType === 'percentage') {
           parsedDiscountVal = parseFloat(checkoutDiscountPercentVal) || 0;
           if (parsedDiscountVal > 0) {
-            discountAmount = Math.round(subtotal * (Math.min(100, parsedDiscountVal) / 100) * 100) / 100;
+            discountAmount = roundCurrency(subtotal * (Math.min(100, parsedDiscountVal) / 100));
           }
-        } else if (checkoutDiscountType === 'fixed') {
+        } else if (canAdjustInvoice && checkoutDiscountType === 'fixed') {
           parsedDiscountVal = parseFloat(checkoutDiscountFixedVal) || 0;
           if (parsedDiscountVal > 0) {
-            discountAmount = Math.min(subtotal, Math.round(parsedDiscountVal * 100) / 100);
+            discountAmount = Math.min(subtotal, roundCurrency(parsedDiscountVal));
           }
         }
-        const afterDiscount = Math.max(0, Math.round((subtotal - discountAmount) * 100) / 100);
+        const afterDiscount = Math.max(0, roundCurrency(subtotal - discountAmount));
 
-        // 2. Service fee calculation
+        // 2. Service fee calculation (only if permitted)
         let parsedServiceVal = 0;
         let serviceFee = 0;
-        if (checkoutServiceType === 'percentage') {
+        if (canAdjustInvoice && checkoutServiceType === 'percentage') {
           parsedServiceVal = parseFloat(checkoutServicePercentVal) || 0;
           if (parsedServiceVal > 0) {
-            serviceFee = Math.round(afterDiscount * (parsedServiceVal / 100) * 100) / 100;
+            serviceFee = roundCurrency(afterDiscount * (parsedServiceVal / 100));
           }
-        } else if (checkoutServiceType === 'fixed') {
+        } else if (canAdjustInvoice && checkoutServiceType === 'fixed') {
           parsedServiceVal = parseFloat(checkoutServiceFixedVal) || 0;
           if (parsedServiceVal > 0) {
-            serviceFee = Math.round(parsedServiceVal * 100) / 100;
+            serviceFee = roundCurrency(parsedServiceVal);
           }
         }
-        const finalTotal = Math.max(0, Math.round((afterDiscount + serviceFee) * 100) / 100);
+        const beforeRounding = Math.max(0, roundCurrency(afterDiscount + serviceFee));
+        const effectiveRoundingMode: RoundingMode = canRoundInvoice ? checkoutRoundingMode : 'none';
+        const roundingPreview = calculateNearestFiveRounding(beforeRounding, effectiveRoundingMode);
+        const roundingDelta = roundingPreview.roundingDelta;
+        const finalTotal = roundingPreview.roundedAmount;
 
         const customerDisplay = checkoutTable.active_session?.customer?.name 
           ? checkoutTable.active_session.customer.name 
@@ -1232,20 +1265,24 @@ export default function CafeTablesPage() {
                   }}
                 >
                   {/* SECTION 1: DISCOUNT */}
-                  <div style={{ padding: '12px 14px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--accent-cyan)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>local_offer</span>
+                  <div style={{ padding: '12px 14px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', gap: '10px', opacity: canAdjustInvoice ? 1 : 0.72 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '12px', fontWeight: 700, color: canAdjustInvoice ? 'var(--accent-cyan)' : 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>{canAdjustInvoice ? 'local_offer' : 'lock'}</span>
                         {language === 'ar' ? 'الخصم / التخفيض' : 'Discount'}
                       </span>
-                      {discountAmount > 0 && (
+                      {!canAdjustInvoice ? (
+                        <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--accent-red)', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '2px 8px', borderRadius: '999px' }}>
+                          {language === 'ar' ? 'غير مسموح — تواصل مع المدير' : 'Locked — Contact Admin'}
+                        </span>
+                      ) : discountAmount > 0 ? (
                         <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--accent-green)', fontFamily: 'JetBrains Mono, monospace' }}>
                           - {formatCurrency(discountAmount)}
                         </span>
-                      )}
+                      ) : null}
                     </div>
 
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', pointerEvents: canAdjustInvoice ? 'auto' : 'none', opacity: canAdjustInvoice ? 1 : 0.5 }}>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                         <label style={{ fontSize: '11px', fontWeight: 600, color: checkoutDiscountType === 'percentage' ? 'var(--accent-cyan)' : 'var(--text-secondary)' }}>
                           {language === 'ar' ? 'نسبة مئوية (%)' : 'Percentage (%)'}
@@ -1257,8 +1294,10 @@ export default function CafeTablesPage() {
                             max="100"
                             step="any"
                             placeholder="0"
+                            disabled={!canAdjustInvoice}
                             value={checkoutDiscountPercentVal}
                             onChange={(e) => {
+                              if (!canAdjustInvoice) return;
                               const v = e.target.value;
                               setCheckoutDiscountPercentVal(v);
                               if (v && parseFloat(v) > 0) {
@@ -1297,8 +1336,10 @@ export default function CafeTablesPage() {
                             min="0"
                             step="any"
                             placeholder="0.00"
+                            disabled={!canAdjustInvoice}
                             value={checkoutDiscountFixedVal}
                             onChange={(e) => {
+                              if (!canAdjustInvoice) return;
                               const v = e.target.value;
                               setCheckoutDiscountFixedVal(v);
                               if (v && parseFloat(v) > 0) {
@@ -1330,20 +1371,24 @@ export default function CafeTablesPage() {
                   </div>
 
                   {/* SECTION 2: SERVICE FEE */}
-                  <div style={{ padding: '12px 14px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--accent-yellow)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>room_service</span>
+                  <div style={{ padding: '12px 14px', background: 'var(--bg-surface)', borderRadius: '8px', border: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', gap: '10px', opacity: canAdjustInvoice ? 1 : 0.72 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '12px', fontWeight: 700, color: canAdjustInvoice ? 'var(--accent-yellow)' : 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>{canAdjustInvoice ? 'room_service' : 'lock'}</span>
                         {language === 'ar' ? 'رسوم الخدمة / خدمة الصالة' : 'Service Fee'}
                       </span>
-                      {serviceFee > 0 && (
+                      {!canAdjustInvoice ? (
+                        <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--accent-red)', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '2px 8px', borderRadius: '999px' }}>
+                          {language === 'ar' ? 'غير مسموح — تواصل مع المدير' : 'Locked — Contact Admin'}
+                        </span>
+                      ) : serviceFee > 0 ? (
                         <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--accent-yellow)', fontFamily: 'JetBrains Mono, monospace' }}>
                           + {formatCurrency(serviceFee)}
                         </span>
-                      )}
+                      ) : null}
                     </div>
 
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', pointerEvents: canAdjustInvoice ? 'auto' : 'none', opacity: canAdjustInvoice ? 1 : 0.5 }}>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                         <label style={{ fontSize: '11px', fontWeight: 600, color: checkoutServiceType === 'percentage' ? 'var(--accent-yellow)' : 'var(--text-secondary)' }}>
                           {language === 'ar' ? 'نسبة مئوية (%)' : 'Percentage (%)'}
@@ -1355,8 +1400,10 @@ export default function CafeTablesPage() {
                             max="100"
                             step="any"
                             placeholder="0"
+                            disabled={!canAdjustInvoice}
                             value={checkoutServicePercentVal}
                             onChange={(e) => {
+                              if (!canAdjustInvoice) return;
                               const v = e.target.value;
                               setCheckoutServicePercentVal(v);
                               if (v && parseFloat(v) > 0) {
@@ -1395,8 +1442,10 @@ export default function CafeTablesPage() {
                             min="0"
                             step="any"
                             placeholder="0.00"
+                            disabled={!canAdjustInvoice}
                             value={checkoutServiceFixedVal}
                             onChange={(e) => {
+                              if (!canAdjustInvoice) return;
                               const v = e.target.value;
                               setCheckoutServiceFixedVal(v);
                               if (v && parseFloat(v) > 0) {
@@ -1426,6 +1475,14 @@ export default function CafeTablesPage() {
                       </div>
                     </div>
                   </div>
+
+                  {/* SECTION 2.5: NEAREST-5 ROUNDING */}
+                  <RoundingControlBox
+                    beforeRounding={beforeRounding}
+                    roundingMode={effectiveRoundingMode}
+                    onChangeMode={setCheckoutRoundingMode}
+                    allowed={canRoundInvoice}
+                  />
 
                   {/* SECTION 3: FINAL NET TOTAL BOX */}
                   <div
@@ -1457,11 +1514,16 @@ export default function CafeTablesPage() {
                       </span>
                     </div>
 
-                    {(discountAmount > 0 || serviceFee > 0) && (
+                    {(discountAmount > 0 || serviceFee > 0 || roundingDelta !== 0) && (
                       <div style={{ display: 'flex', gap: '12px', fontSize: '12px', color: 'var(--text-secondary)', flexWrap: 'wrap', paddingTop: '4px', borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
-                        <span>المجموع الفرعي: {formatCurrency(subtotal)}</span>
-                        {discountAmount > 0 && <span style={{ color: 'var(--accent-green)', fontWeight: 600 }}>خصم: -{formatCurrency(discountAmount)}</span>}
-                        {serviceFee > 0 && <span style={{ color: 'var(--accent-yellow)', fontWeight: 600 }}>خدمة: +{formatCurrency(serviceFee)}</span>}
+                        <span>{language === 'ar' ? 'المجموع الفرعي:' : 'Subtotal:'} {formatCurrency(subtotal)}</span>
+                        {discountAmount > 0 && <span style={{ color: 'var(--accent-green)', fontWeight: 600 }}>{language === 'ar' ? 'خصم:' : 'Discount:'} -{formatCurrency(discountAmount)}</span>}
+                        {serviceFee > 0 && <span style={{ color: 'var(--accent-yellow)', fontWeight: 600 }}>{language === 'ar' ? 'خدمة:' : 'Service:'} +{formatCurrency(serviceFee)}</span>}
+                        {roundingDelta !== 0 && (
+                          <span style={{ color: roundingDelta < 0 ? 'var(--accent-green)' : '#38bdf8', fontWeight: 600 }}>
+                            {language === 'ar' ? 'تقريب:' : 'Rounding:'} {roundingDelta < 0 ? `-${formatCurrency(Math.abs(roundingDelta))}` : `+${formatCurrency(roundingDelta)}`}
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>

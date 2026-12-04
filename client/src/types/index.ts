@@ -76,6 +76,29 @@ export interface SessionPause {
 
 export type PaymentMethod = 'cash' | 'card' | 'transfer' | 'wallet';
 
+export type RoundingMode = 'none' | 'down' | 'up';
+
+export interface TenantSettings {
+  staff_can_adjust_invoice: boolean;
+  staff_can_round_invoice: boolean;
+  updated_at?: string | null;
+}
+
+export interface SessionTimeSegment {
+  device_name: string;
+  play_mode: 'single' | 'multiplayer';
+  minutes: number;
+  hourly_rate: number;
+  cost: number;
+  started_at?: string | null;
+  ended_at?: string | null;
+}
+
+export interface SessionModeSummary {
+  single: { minutes: number; cost: number; segments_count: number };
+  multiplayer: { minutes: number; cost: number; segments_count: number };
+}
+
 /** Per-session bill: time cost + café orders + total (GET /api/sessions/:id/summary). */
 export interface SessionSummary {
   session: Session;
@@ -84,7 +107,8 @@ export interface SessionSummary {
     paused_minutes: number;
     hourly_rate: number;
     cost: number;
-    segments: { device_name: string; minutes: number; hourly_rate: number; cost: number }[];
+    segments: SessionTimeSegment[];
+    mode_summary?: SessionModeSummary;
   };
   cafe: {
     cost: number;
@@ -110,6 +134,8 @@ export interface Invoice {
   service_fee?: number;
   service_rate?: number;
   rounding_delta?: number;
+  final_play_mode?: 'single' | 'multiplayer' | null;
+  final_hourly_rate?: number | null;
   notes?: string | null;
   paid: boolean;
   payment_method: PaymentMethod;
@@ -124,9 +150,14 @@ export interface Invoice {
     ended_at: string | null;
     duration_minutes: number | null;
     device_id: string;
+    play_mode?: 'single' | 'multiplayer';
+    hourly_rate_override?: number | null;
     is_paused?: boolean;
     total_paused_minutes?: number;
-    device?: Pick<Device, 'id' | 'name' | 'type'>;
+    device?: Pick<Device, 'id' | 'name' | 'type'> & {
+      hourly_rate?: number;
+      hourly_rate_multi?: number;
+    };
     customer?: Pick<Customer, 'id' | 'name'>;
   };
 }
@@ -577,6 +608,7 @@ export interface EndSessionPayload {
   discount_value?: number;
   service_fee?: number;
   service_rate?: number;
+  rounding_mode?: RoundingMode;
   rounding_delta?: number;
   notes?: string | null;
 }

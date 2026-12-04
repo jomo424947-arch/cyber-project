@@ -46,6 +46,7 @@ import type {
   MonthlyFinancialDetails,
   MonthlyClosingRecord,
   CloseMonthPayload,
+  TenantSettings,
 } from '../types';
 
 /**
@@ -377,4 +378,8 @@ export interface DataService {
   getMonthlyFinancialDetails(year: number, month: number): Promise<MonthlyFinancialDetails>;
   closeFinancialMonth(year: number, month: number, payload?: CloseMonthPayload): Promise<{ message: string; data: MonthlyClosingRecord }>;
   reopenFinancialMonth(year: number, month: number, reason?: string): Promise<{ message: string; data: MonthlyClosingRecord }>;
+
+  // tenant settings (server-side per-tenant operational permissions)
+  getTenantSettings(): Promise<TenantSettings>;
+  updateTenantSettings(patch: Partial<Pick<TenantSettings, 'staff_can_adjust_invoice' | 'staff_can_round_invoice'>>): Promise<TenantSettings>;
 }

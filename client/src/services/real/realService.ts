@@ -37,6 +37,7 @@ import type {
   MonthlyClosingItem,
   MonthlyFinancialDetails,
   MonthlyClosingRecord,
+  TenantSettings,
 } from '../../types';
 
 // The backend wraps every list response in { data: [...] }.
@@ -723,5 +724,17 @@ export const realService: DataService = {
       { reason }
     );
     return data;
+  },
+
+  // ─── Tenant Operational Settings ─────────────────────────────────────────
+
+  async getTenantSettings() {
+    const { data } = await http.get<OneWrap<TenantSettings>>('/api/tenant-settings');
+    return data.data;
+  },
+
+  async updateTenantSettings(patch) {
+    const { data } = await http.put<OneWrap<TenantSettings>>('/api/tenant-settings', patch);
+    return data.data;
   },
 };

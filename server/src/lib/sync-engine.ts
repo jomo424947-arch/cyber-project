@@ -258,6 +258,7 @@ export function isLocalRecordPendingSync(tableName: string, recordId: string): b
 const SYNC_TABLE_RANK: Record<string, number> = {
   tenants: 1,
   users: 2,
+  tenant_settings: 2.5,
   customers: 3,
   devices: 4,
   rooms: 5,
@@ -301,6 +302,7 @@ interface PulledCloudSnapshot {
   session_pauses?: any[] | null;
   product_stock_logs?: any[] | null;
   monthly_closings?: any[] | null;
+  tenant_settings?: any[] | null;
 }
 
 /** Pull latest records from Supabase Cloud into local SQLite DB using Parallel Incremental Sync. */
@@ -342,6 +344,7 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       if (lastClosingSynced) q = q.gt('updated_at', lastClosingSynced);
       return q;
     };
+    const lastTenantSettingsSynced = getLastSyncedAt('tenant_settings', tenantId);
 
     // Execute all queries concurrently with 1000+ row pagination support
     const [
@@ -365,6 +368,7 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       categoriesRes,
       kitchenOrdersRes,
       kitchenItemsRes,
+      tenantSettingsRes,
     ] = await Promise.all([
       fetchAllPages(() => {
         let q = cloudSupabase!.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId);
@@ -450,6 +454,11 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
         if (lastKitchenItemSynced) q = q.gt('created_at', lastKitchenItemSynced);
         return q;
       }),
+      fetchAllPages(() => {
+        let q = cloudSupabase!.from('tenant_settings').select('*').eq('tenant_id', tenantId);
+        if (lastTenantSettingsSynced) q = q.gt('updated_at', lastTenantSettingsSynced);
+        return q;
+      }).catch(() => ({ data: [], error: null })),
     ]);
 
     const didMutate = applyCloudSnapshotToSqlite(db, tenantId, {
@@ -473,6 +482,7 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       session_pauses: pausesRes.data,
       product_stock_logs: stockLogsRes.data,
       monthly_closings: closingsRes.data,
+      tenant_settings: tenantSettingsRes.data,
     }, {
       users: lastUsersSynced,
       devices: lastDevicesSynced,
@@ -493,6 +503,7 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       session_pauses: lastPauseSynced,
       product_stock_logs: lastStockSynced,
       monthly_closings: lastClosingSynced,
+      tenant_settings: lastTenantSettingsSynced,
     });
 
     if (didMutate) {
@@ -553,7 +564,8 @@ function applyCloudSnapshotToSqlite(
     (snap.session_transfers?.length ?? 0) > 0 ||
     (snap.session_pauses?.length ?? 0) > 0 ||
     (snap.product_stock_logs?.length ?? 0) > 0 ||
-    (snap.monthly_closings?.length ?? 0) > 0;
+    (snap.monthly_closings?.length ?? 0) > 0 ||
+    (snap.tenant_settings?.length ?? 0) > 0;
 
   if (!hasAnyRows) {
     return false;
@@ -613,6 +625,7 @@ function applyCloudSnapshotToSqlite(
   const lastPauseSynced = wm.session_pauses ?? getLastSyncedAt('session_pauses', tenantId);
   const lastStockSynced = wm.product_stock_logs ?? getLastSyncedAt('product_stock_logs', tenantId);
   const lastClosingSynced = wm.monthly_closings ?? getLastSyncedAt('monthly_closings', tenantId);
+  const lastTenantSettingsSynced = wm.tenant_settings ?? getLastSyncedAt('tenant_settings', tenantId);
 
   const usersRes = { data: snap.users };
   const devicesRes = { data: snap.devices };
@@ -634,6 +647,7 @@ function applyCloudSnapshotToSqlite(
   const pausesRes = { data: snap.session_pauses };
   const stockLogsRes = { data: snap.product_stock_logs };
   const closingsRes = { data: snap.monthly_closings };
+  const tenantSettingsRes = { data: snap.tenant_settings };
 
   let appliedCount = 0;
 
@@ -1183,10 +1197,10 @@ function applyCloudSnapshotToSqlite(
     const stmt = db.prepare(
       `INSERT INTO invoices (
           id, session_id, amount, subtotal, discount_amount, discount_type, discount_value,
-          service_fee, service_rate, rounding_delta, notes, paid, payment_method, shift_id,
+          service_fee, service_rate, rounding_delta, final_play_mode, final_hourly_rate, notes, paid, payment_method, shift_id,
           created_by, issued_at, paid_at, tenant_id, synced, synced_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
         ON CONFLICT(id) DO UPDATE SET
           session_id = excluded.session_id,
           amount = excluded.amount,
@@ -1197,6 +1211,8 @@ function applyCloudSnapshotToSqlite(
           service_fee = excluded.service_fee,
           service_rate = excluded.service_rate,
           rounding_delta = excluded.rounding_delta,
+          final_play_mode = excluded.final_play_mode,
+          final_hourly_rate = excluded.final_hourly_rate,
           notes = excluded.notes,
           paid = excluded.paid,
           payment_method = excluded.payment_method,
@@ -1231,6 +1247,8 @@ function applyCloudSnapshotToSqlite(
           Number(inv.service_fee) || 0,
           Number(inv.service_rate) || 0,
           Number(inv.rounding_delta) || 0,
+          inv.final_play_mode || null,
+          inv.final_hourly_rate !== null && inv.final_hourly_rate !== undefined ? Number(inv.final_hourly_rate) : null,
           inv.notes || null,
           inv.paid ? 1 : 0,
           inv.payment_method || 'cash',
@@ -1712,6 +1730,45 @@ function applyCloudSnapshotToSqlite(
       stmt.free();
     }
     if (maxUpdated) setLastSyncedAt('monthly_closings', tenantId, maxUpdated);
+  }
+
+  // 19. Process tenant_settings
+  const tenantSettingsRows = tenantSettingsRes.data;
+  if (tenantSettingsRows && tenantSettingsRows.length > 0) {
+    let maxUpdated = lastTenantSettingsSynced || '';
+    const stmt = db.prepare(
+      `INSERT INTO tenant_settings (
+          id, tenant_id, staff_can_adjust_invoice, staff_can_round_invoice,
+          updated_by, created_at, updated_at, synced, synced_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          staff_can_adjust_invoice = excluded.staff_can_adjust_invoice,
+          staff_can_round_invoice = excluded.staff_can_round_invoice,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at,
+          synced = 1,
+          synced_at = datetime('now')`
+    );
+    try {
+      for (const ts of tenantSettingsRows) {
+        const rowId = ts.id || tenantId;
+        if (isPendingFast('tenant_settings', rowId)) continue;
+        execPreparedSafe(stmt, [
+          rowId,
+          tenantId,
+          ts.staff_can_adjust_invoice ? 1 : 0,
+          ts.staff_can_round_invoice === false ? 0 : 1,
+          ts.updated_by || null,
+          ts.created_at || nowIso,
+          ts.updated_at || nowIso,
+        ], 'tenant_settings', rowId);
+        if (ts.updated_at && ts.updated_at > maxUpdated) maxUpdated = ts.updated_at;
+      }
+    } finally {
+      stmt.free();
+    }
+    if (maxUpdated) setLastSyncedAt('tenant_settings', tenantId, maxUpdated);
   }
 
     db.run('COMMIT;');
@@ -2210,12 +2267,14 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
       'product_stock_logs',
       'monthly_closings',
       'activity_logs',
+      'tenant_settings',
     ]);
 
     // 3. Push local changes from SQLite up to Cloud FIRST
     const TABLE_RANK: Record<string, number> = {
       tenants: 1,
       users: 2,
+      tenant_settings: 2.5,
       customers: 3,
       devices: 4,
       rooms: 5,
@@ -2418,12 +2477,16 @@ function cleanForCloud(tableName: string, record: Record<string, any>): Record<s
   delete result.password_hash; // Security: do not push local password hashes to cloud
 
   // List of tables and their column type converters
-  const boolCols = ['paid', 'archived', 'is_overtime', 'edited_start_at', 'is_paused', 'is_available', 'is_active'];
+  const boolCols = [
+    'paid', 'archived', 'is_overtime', 'edited_start_at', 'is_paused', 'is_available', 'is_active',
+    'staff_can_adjust_invoice', 'staff_can_round_invoice',
+  ];
   const jsonCols = ['specs', 'metadata'];
   const realCols = [
     'hourly_rate',
     'hourly_rate_multi',
     'hourly_rate_override',
+    'final_hourly_rate',
     'amount',
     'total_cost',
     'total_amount',

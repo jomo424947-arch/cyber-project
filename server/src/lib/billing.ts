@@ -148,12 +148,40 @@ export function calculateSessionCost(params: BillingParams): BillingResult {
   };
 }
 
+export type RoundingMode = 'none' | 'down' | 'up';
+
+/**
+ * Rounds a monetary amount to the nearest multiple of 5 (down or up) using integer cents
+ * to guarantee zero floating-point drift.
+ */
+export function calculateNearestFiveRounding(
+  amount: number,
+  mode: RoundingMode
+): { roundedAmount: number; roundingDelta: number } {
+  const safeAmount = Math.max(0, roundCurrency(Number(amount) || 0));
+  const cents = Math.round(safeAmount * 100);
+  if (mode === 'none' || cents === 0) {
+    return { roundedAmount: cents / 100, roundingDelta: 0 };
+  }
+  const stepCents = 500; // 5.00 EGP
+  const roundedCents =
+    mode === 'down'
+      ? Math.floor(cents / stepCents) * stepCents
+      : Math.ceil(cents / stepCents) * stepCents;
+  const deltaCents = roundedCents - cents;
+  return {
+    roundedAmount: roundedCents / 100,
+    roundingDelta: deltaCents / 100,
+  };
+}
+
 export interface InvoiceAdjustmentParams {
   subtotal: number;
   discountType?: 'none' | 'percentage' | 'fixed';
   discountValue?: number;
   serviceFee?: number;
   serviceRate?: number;
+  roundingMode?: RoundingMode;
   roundingDelta?: number;
 }
 
@@ -191,8 +219,17 @@ export function calculateInvoiceAdjustments(params: InvoiceAdjustmentParams): In
   }
 
   const beforeRounding = roundCurrency(afterDiscount + serviceFee);
-  const roundingDelta = params.roundingDelta ? roundCurrency(params.roundingDelta) : 0;
-  const finalAmount = Math.max(0, roundCurrency(beforeRounding + roundingDelta));
+  let roundingDelta = 0;
+  let finalAmount = beforeRounding;
+
+  if (params.roundingMode && params.roundingMode !== 'none') {
+    const rounded = calculateNearestFiveRounding(beforeRounding, params.roundingMode);
+    roundingDelta = rounded.roundingDelta;
+    finalAmount = rounded.roundedAmount;
+  } else {
+    roundingDelta = params.roundingDelta ? roundCurrency(params.roundingDelta) : 0;
+    finalAmount = Math.max(0, roundCurrency(beforeRounding + roundingDelta));
+  }
 
   return {
     subtotal,

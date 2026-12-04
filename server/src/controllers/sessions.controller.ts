@@ -5,7 +5,8 @@ import { cloudSupabase } from '../lib/cloud-supabase';
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { triggerImmediateSync, syncKitchenScopeNow } from '../lib/sync-engine';
 import type { DbSession } from '../lib/types';
-import { calculateSessionCost, calculateInvoiceAdjustments } from '../lib/billing';
+import { calculateSessionCost, calculateInvoiceAdjustments, type RoundingMode } from '../lib/billing';
+import { getTenantSettingsForTenant } from '../lib/tenant-settings';
 import { getDb, saveDatabase, setSuppressSave } from '../lib/database';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
 import { assertPeriodNotClosed } from './monthly-closings.controller';
@@ -802,6 +803,7 @@ export async function endSession(req: Request, res: Response) {
     discount_value = 0,
     service_fee = 0,
     service_rate = 0,
+    rounding_mode = 'none',
     rounding_delta = 0,
     notes = null,
   } = req.body;
@@ -864,7 +866,7 @@ export async function endSession(req: Request, res: Response) {
     throw badRequest('Session end time cannot be in the future');
   }
 
-  // Check backdate & discount authorization BEFORE any DB writes
+  // Check backdate, adjustment, and rounding authorization BEFORE any DB writes
   const isEndBackdated = ended_at && (new Date().getTime() - effectiveSessionEnd.getTime() > 60000);
   if (isEndBackdated) {
     if (req.user?.role !== 'admin') {
@@ -875,13 +877,48 @@ export async function endSession(req: Request, res: Response) {
     }
   }
 
-  if (
-    discount_type !== 'none' &&
-    Number(discount_value || 0) > 0 &&
-    req.user?.role !== 'admin' &&
-    req.user?.role !== 'staff'
-  ) {
-    throw forbidden('Only admins and staff can apply discounts');
+  const isAdmin = req.user?.role === 'admin';
+  const isStaff = req.user?.role === 'staff';
+  const hasDiscount = discount_type !== 'none' && Number(discount_value || 0) > 0;
+  const hasServiceFee = Number(service_fee || 0) > 0 || Number(service_rate || 0) > 0;
+  const normalizedRoundingMode: RoundingMode =
+    rounding_mode === 'down' || rounding_mode === 'up' ? rounding_mode : 'none';
+  const hasManualRoundingDelta = normalizedRoundingMode === 'none' && Number(rounding_delta || 0) !== 0;
+  const hasRounding = normalizedRoundingMode !== 'none' || hasManualRoundingDelta;
+
+  if (!isAdmin) {
+    if (!isStaff) {
+      if (hasDiscount || hasServiceFee) {
+        throw forbidden('Only admins and authorized staff can apply discounts or service fees');
+      }
+      if (hasRounding) {
+        throw forbidden('Only admins and authorized staff can round invoices');
+      }
+    } else if (hasDiscount || hasServiceFee || hasRounding) {
+      const tenantSettings = await getTenantSettingsForTenant(req.user!.tenant_id);
+
+      if ((hasDiscount || hasServiceFee) && !tenantSettings.staff_can_adjust_invoice) {
+        throw forbidden(
+          'غير مسموح للموظف بإضافة خصم أو رسوم خدمة على الفاتورة. يرجى مراجعة المدير لتفعيل هذه الصلاحية من الإعدادات.',
+          'STAFF_ADJUSTMENT_FORBIDDEN'
+        );
+      }
+
+      if (hasRounding) {
+        if (!tenantSettings.staff_can_round_invoice) {
+          throw forbidden(
+            'غير مسموح للموظف بتقريب الفاتورة حالياً. يرجى مراجعة المدير لتفعيل صلاحية التقريب من الإعدادات.',
+            'STAFF_ROUNDING_FORBIDDEN'
+          );
+        }
+        if (hasManualRoundingDelta) {
+          throw forbidden(
+            'غير مسموح بتعديل قيمة التقريب يدوياً — استخدم أزرار التقريب لأقرب 5 فقط.',
+            'STAFF_MANUAL_ROUNDING_FORBIDDEN'
+          );
+        }
+      }
+    }
   }
 
   await assertPeriodNotClosed(req.user!.tenant_id, effectiveSessionEnd);
@@ -900,7 +937,7 @@ export async function endSession(req: Request, res: Response) {
       .eq('session_id', id);
 
     if (!trErr && transfers) {
-      previousTransfersCost = transfers.reduce((sum: number, t: any) => sum + Number(t.cost || 0), 0);
+      previousTransfersCost = transfers.reduce((sum: number, t: any) => sum + Math.round(Number(t.cost || 0) * 100), 0) / 100;
       previousTransfersMinutes = transfers.reduce((sum: number, t: any) => sum + Number(t.duration_minutes || 0), 0);
     }
   } catch (trCatchErr) {
@@ -953,14 +990,15 @@ export async function endSession(req: Request, res: Response) {
 
   const rawSubtotal = Math.round((totalDeviceCost + cafeTotalCost) * 100) / 100;
 
-  // Compute adjustments: Discount, Service Fee, and Cash Rounding
+  // Compute adjustments: Discount, Service Fee, and server-side Cash Rounding (nearest 5)
   const adj = calculateInvoiceAdjustments({
     subtotal: rawSubtotal,
     discountType: discount_type,
     discountValue: Number(discount_value || 0),
     serviceFee: Number(service_fee || 0),
     serviceRate: Number(service_rate || 0),
-    roundingDelta: Number(rounding_delta || 0),
+    roundingMode: normalizedRoundingMode,
+    roundingDelta: normalizedRoundingMode === 'none' && isAdmin ? Number(rounding_delta || 0) : 0,
   });
 
   const finalTotalCost = adj.finalAmount;
@@ -1048,6 +1086,12 @@ export async function endSession(req: Request, res: Response) {
       throw shiftErr;
     }
 
+    const finalPlayMode: 'single' | 'multiplayer' = session.play_mode === 'multiplayer' ? 'multiplayer' : 'single';
+    const finalHourlyRate =
+      session.hourly_rate_override !== null && session.hourly_rate_override !== undefined
+        ? Number(session.hourly_rate_override)
+        : deviceHourlyRate;
+
     const invoicePayload = {
       session_id: id,
       amount: finalTotalCost,
@@ -1058,6 +1102,8 @@ export async function endSession(req: Request, res: Response) {
       service_fee: adj.serviceFee,
       service_rate: Number(service_rate || 0),
       rounding_delta: adj.roundingDelta,
+      final_play_mode: finalPlayMode,
+      final_hourly_rate: finalHourlyRate,
       notes: notes ?? null,
       paid: !!mark_paid,
       payment_method,
@@ -1067,24 +1113,33 @@ export async function endSession(req: Request, res: Response) {
       tenant_id: req.user!.tenant_id,
     };
 
-    if (existingInv) {
-      const { data: updInv, error: invUpdErr } = await supabase
+    const persistInvoice = async (payload: Record<string, any>) => {
+      if (existingInv) {
+        return supabase
+          .from('invoices')
+          .update(payload)
+          .eq('id', existingInv.id)
+          .select('*')
+          .single();
+      }
+      return supabase
         .from('invoices')
-        .update(invoicePayload)
-        .eq('id', existingInv.id)
+        .insert(payload)
         .select('*')
         .single();
-      if (invUpdErr) throw invUpdErr;
-      invoice = updInv;
-    } else {
-      const { data: invoiceData, error: invErr } = await supabase
-        .from('invoices')
-        .insert(invoicePayload)
-        .select('*')
-        .single();
-      if (invErr) throw invErr;
-      invoice = invoiceData;
+    };
+
+    let invRes = await persistInvoice(invoicePayload);
+    if (invRes.error) {
+      const errMsg = String(invRes.error.message || '');
+      const errCode = String((invRes.error as any).code || '');
+      if (errCode === 'PGRST204' || /final_play_mode|final_hourly_rate/i.test(errMsg)) {
+        const { final_play_mode: _m, final_hourly_rate: _r, ...legacyPayload } = invoicePayload;
+        invRes = await persistInvoice(legacyPayload);
+      }
     }
+    if (invRes.error) throw invRes.error;
+    invoice = invRes.data;
 
     // 5. Audit end backdating if applicable
     if (isEndBackdated) {
@@ -1593,7 +1648,7 @@ export async function getSessionSummary(req: Request, res: Response) {
       .order('created_at', { ascending: true });
     if (!error) transfers = data ?? [];
   }
-  const transfersCost = transfers.reduce((sum, t) => sum + Number(t.cost || 0), 0);
+  const transfersCost = Math.round(transfers.reduce((sum, t) => sum + Math.round(Number(t.cost || 0) * 100), 0)) / 100;
   const transfersMinutes = transfers.reduce((sum, t) => sum + Number(t.duration_minutes || 0), 0);
 
   const deviceHourlyRate = session.play_mode === 'multiplayer'
@@ -1609,6 +1664,15 @@ export async function getSessionSummary(req: Request, res: Response) {
     .select('*')
     .eq('session_id', id)
     .maybeSingle();
+
+  const finalPlayMode: 'single' | 'multiplayer' =
+    session.status === 'ended' && (invoice?.final_play_mode === 'single' || invoice?.final_play_mode === 'multiplayer')
+      ? invoice.final_play_mode
+      : (session.play_mode === 'multiplayer' ? 'multiplayer' : 'single');
+  const finalHourlyRate =
+    session.status === 'ended' && invoice?.final_hourly_rate !== null && invoice?.final_hourly_rate !== undefined
+      ? Number(invoice.final_hourly_rate)
+      : hourlyRate;
 
   let timeCost: number;
   let currentSegmentMinutes: number;
@@ -1668,28 +1732,58 @@ export async function getSessionSummary(req: Request, res: Response) {
     ? subtotal
     : (invoice ? Number(invoice.amount) : Number(session.total_cost || 0));
 
+  const segments = [
+    ...transfers.map((t) => ({
+      device_name: t.from_device?.name ?? '—',
+      play_mode: (t.play_mode === 'multiplayer' ? 'multiplayer' : 'single') as 'single' | 'multiplayer',
+      minutes: Number(t.duration_minutes || 0),
+      hourly_rate: Number(t.hourly_rate || 0),
+      cost: round2(Number(t.cost || 0)),
+      started_at: t.started_at ?? null,
+      ended_at: t.transferred_at ?? null,
+    })),
+    {
+      device_name: session.device?.name ?? '—',
+      play_mode: finalPlayMode,
+      minutes: currentSegmentMinutes,
+      hourly_rate: finalHourlyRate,
+      cost: currentSegmentCost,
+      started_at: session.started_at ?? null,
+      ended_at: session.ended_at ?? null,
+    },
+  ];
+
+  let singleMinutes = 0;
+  let singleCents = 0;
+  let singleCount = 0;
+  let multiMinutes = 0;
+  let multiCents = 0;
+  let multiCount = 0;
+  for (const seg of segments) {
+    if (seg.play_mode === 'multiplayer') {
+      multiMinutes += seg.minutes;
+      multiCents += Math.round(seg.cost * 100);
+      multiCount += 1;
+    } else {
+      singleMinutes += seg.minutes;
+      singleCents += Math.round(seg.cost * 100);
+      singleCount += 1;
+    }
+  }
+
   res.json({
     data: {
       session,
       time: {
         total_minutes: totalMinutes,
         paused_minutes: pausedMinutes,
-        hourly_rate: hourlyRate,
+        hourly_rate: finalHourlyRate,
         cost: timeCost,
-        segments: [
-          ...transfers.map((t) => ({
-            device_name: t.from_device?.name ?? '—',
-            minutes: Number(t.duration_minutes || 0),
-            hourly_rate: Number(t.hourly_rate || 0),
-            cost: Number(t.cost || 0),
-          })),
-          {
-            device_name: session.device?.name ?? '—',
-            minutes: currentSegmentMinutes,
-            hourly_rate: hourlyRate,
-            cost: currentSegmentCost,
-          },
-        ],
+        segments,
+        mode_summary: {
+          single: { minutes: singleMinutes, cost: singleCents / 100, segments_count: singleCount },
+          multiplayer: { minutes: multiMinutes, cost: multiCents / 100, segments_count: multiCount },
+        },
       },
       cafe: {
         cost: cafeCost,

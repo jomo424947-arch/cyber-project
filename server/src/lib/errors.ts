@@ -14,6 +14,6 @@ export class ApiError extends Error {
 
 export const badRequest = (msg: string, code = 'BAD_REQUEST', details?: unknown) => new ApiError(400, msg, code, details);
 export const unauthorized = (msg = 'Unauthorized') => new ApiError(401, msg, 'UNAUTHORIZED');
-export const forbidden = (msg = 'Forbidden') => new ApiError(403, msg, 'FORBIDDEN');
+export const forbidden = (msg = 'Forbidden', code = 'FORBIDDEN') => new ApiError(403, msg, code);
 export const notFound = (msg = 'Not found') => new ApiError(404, msg, 'NOT_FOUND');
 export const conflict = (msg: string, code = 'CONFLICT', details?: unknown) => new ApiError(409, msg, code, details);

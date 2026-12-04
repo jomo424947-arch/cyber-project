@@ -20,8 +20,8 @@ export async function listInvoices(req: Request, res: Response) {
     .select(
       `*,
        creator:users(id, full_name, email),
-       session:sessions(id, started_at, ended_at, duration_minutes, device_id,
-         device:devices(id, name, type),
+       session:sessions(id, started_at, ended_at, duration_minutes, device_id, play_mode, hourly_rate_override,
+         device:devices(id, name, type, hourly_rate, hourly_rate_multi),
          customer:customers(id, name))`
     )
     .eq('tenant_id', req.user!.tenant_id)
@@ -85,8 +85,8 @@ export async function payInvoice(req: Request, res: Response) {
     .select(
       `*,
        creator:users(id, full_name, email),
-       session:sessions(id, started_at, ended_at, duration_minutes, device_id,
-         device:devices(id, name, type),
+       session:sessions(id, started_at, ended_at, duration_minutes, device_id, play_mode, hourly_rate_override,
+         device:devices(id, name, type, hourly_rate, hourly_rate_multi),
          customer:customers(id, name))`
     )
     .maybeSingle();

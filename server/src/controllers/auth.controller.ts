@@ -2707,6 +2707,7 @@ const ALLOWED_SYNC_TABLES = new Set([
   'session_audit_log',
   'monthly_closings',
   'activity_logs',
+  'tenant_settings',
 ]);
 
 const TENANT_SCOPED_SYNC_TABLES = new Set([
@@ -2730,6 +2731,7 @@ const TENANT_SCOPED_SYNC_TABLES = new Set([
   'product_stock_logs',
   'monthly_closings',
   'activity_logs',
+  'tenant_settings',
 ]);
 
 /** POST /api/auth/cloud-activate — Cloud-hosted activation endpoint for Desktop clients. */
@@ -3149,7 +3151,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
     closingsQuery = closingsQuery.gt('updated_at', safeSince);
   }
 
-  const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, shiftsRes, sessionsRes, invoicesRes, reservationsRes, expensesRes, kitchenOrdersRes, kitchenItemsRes, ordersRes, standaloneRes, transfersRes, pausesRes, stockLogsRes, closingsRes, issuedLicense, commercial] =
+  const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, shiftsRes, sessionsRes, invoicesRes, reservationsRes, expensesRes, kitchenOrdersRes, kitchenItemsRes, ordersRes, standaloneRes, transfersRes, pausesRes, stockLogsRes, closingsRes, tenantSettingsRes, issuedLicense, commercial] =
     await Promise.all([
       cloudSupabase.from('tenants').select('status, plan, expires_at').eq('id', tenantId).maybeSingle(),
       cloudSupabase.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId),
@@ -3172,6 +3174,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
       pausesQuery,
       stockLogsQuery,
       closingsQuery,
+      cloudSupabase.from('tenant_settings').select('*').eq('tenant_id', tenantId).then((r) => (r.error ? { data: [] } : r)),
       issueSignedLicenseForTenant(tenantId).catch(() => null),
       getCommercialConfig().catch(() => null),
     ]);
@@ -3364,6 +3367,11 @@ export async function cloudSyncPull(req: Request, res: Response) {
     closed_by: pickOrNull(userIds, mc.closed_by),
   }));
 
+  const tenant_settings = (tenantSettingsRes.data || []).map((ts: any) => ({
+    ...ts,
+    updated_by: pickOrNull(userIds, ts.updated_by),
+  }));
+
   void touchTenantUserActivity(tenantId, req.user?.id ?? null, { isSync: true, req });
 
   res.json({
@@ -3397,6 +3405,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
       session_pauses,
       product_stock_logs,
       monthly_closings,
+      tenant_settings,
     },
   });
 }

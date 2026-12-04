@@ -11,9 +11,11 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useAsync } from '../hooks/useAsync';
 import { useToast } from '../context/ToastContext';
 import { useLanguage } from '../context/LanguageContext';
+import { useAuth } from '../context/AuthContext';
 import { useSystemSettings, DEFAULT_SYSTEM_LOGO } from '../context/SystemSettingsContext';
 import { useTheme } from '../context/ThemeContext';
 import { useIsMobile } from '../hooks/useIsMobile';
+import { useTenantSettings } from '../hooks/useTenantSettings';
 import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { DEVICE_TYPE_META } from '../utils/constants';
@@ -57,6 +59,7 @@ export default function SettingsPage() {
     >
       <SoftwareUpdateSection />
       <LanNetworkSection />
+      <StaffPermissionsSection />
       <ThemeSettingsSection />
       <SystemBrandingSection />
       <PaymentSettingsSection />
@@ -1107,6 +1110,223 @@ function KitchenSettingsSection() {
         <Button onClick={handleSave} style={{ minHeight: '38px' }}>
           {isAr ? 'حفظ إعدادات المطبخ' : 'Save Kitchen Settings'}
         </Button>
+      </div>
+    </Card>
+  );
+}
+
+function StaffPermissionsSection() {
+  const { user } = useAuth();
+  const { language, isRtl } = useLanguage();
+  const { toast } = useToast();
+  const isMobile = useIsMobile();
+  const isAr = language === 'ar';
+  const isAdmin = user?.role === 'admin';
+  const { settings, loading, saving, updateSettings } = useTenantSettings(isAdmin);
+
+  if (!isAdmin) return null;
+
+  const handleToggle = async (
+    key: 'staff_can_adjust_invoice' | 'staff_can_round_invoice',
+    nextVal: boolean
+  ) => {
+    try {
+      await updateSettings({ [key]: nextVal });
+      if (key === 'staff_can_adjust_invoice') {
+        toast(
+          isAr
+            ? nextVal
+              ? 'تم السماح للموظفين بإضافة خصم ورسوم خدمة على الفواتير'
+              : 'تم قفل الخصم ورسوم الخدمة على الموظفين (للمدير فقط)'
+            : nextVal
+              ? 'Staff can now apply discounts & service fees'
+              : 'Discounts & service fees restricted to admins only',
+          'success'
+        );
+      } else {
+        toast(
+          isAr
+            ? nextVal
+              ? 'تم تفعيل صلاحية تقريب الفاتورة لأقرب 5 للموظفين'
+              : 'تم إيقاف صلاحية تقريب الفاتورة للموظفين'
+            : nextVal
+              ? 'Staff invoice rounding enabled'
+              : 'Staff invoice rounding disabled',
+          'success'
+        );
+      }
+    } catch (err) {
+      toast(
+        apiErrorMessage(
+          err,
+          isAr ? 'تعذر حفظ صلاحيات الموظفين' : 'Could not update staff permissions'
+        ),
+        'error'
+      );
+    }
+  };
+
+  const renderToggleRow = (opts: {
+    title: string;
+    description: string;
+    checked: boolean;
+    activeBadge: string;
+    inactiveBadge: string;
+    icon: string;
+    accentColor: string;
+    onChange: (next: boolean) => void;
+  }) => (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: isMobile ? 'flex-start' : 'center',
+        justifyContent: 'space-between',
+        flexDirection: isMobile ? 'column' : 'row',
+        gap: '14px',
+        padding: '16px',
+        borderRadius: '12px',
+        background: 'var(--bg-elevated)',
+        border: opts.checked
+          ? `1px solid ${opts.accentColor}55`
+          : '1px solid var(--border-default)',
+        transition: 'border-color 0.2s ease',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', flex: 1 }}>
+        <div
+          style={{
+            width: '38px',
+            height: '38px',
+            borderRadius: '10px',
+            background: opts.checked ? `${opts.accentColor}1f` : 'rgba(148, 163, 184, 0.1)',
+            border: `1px solid ${opts.checked ? `${opts.accentColor}44` : 'var(--border-default)'}`,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: opts.checked ? opts.accentColor : 'var(--text-muted)',
+            flexShrink: 0,
+          }}
+        >
+          <span className="material-symbols-outlined" style={{ fontSize: '20px' }}>
+            {opts.icon}
+          </span>
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text-primary)' }}>
+              {opts.title}
+            </span>
+            <span
+              style={{
+                fontSize: '11px',
+                fontWeight: 700,
+                padding: '2px 8px',
+                borderRadius: '999px',
+                background: opts.checked ? 'rgba(34, 197, 94, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+                color: opts.checked ? 'var(--accent-green)' : 'var(--accent-red)',
+                border: `1px solid ${opts.checked ? 'rgba(34, 197, 94, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`,
+              }}
+            >
+              {opts.checked ? opts.activeBadge : opts.inactiveBadge}
+            </span>
+          </div>
+          <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '6px 0 0 0', lineHeight: 1.5 }}>
+            {opts.description}
+          </p>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        role="switch"
+        aria-checked={opts.checked}
+        disabled={loading || saving}
+        onClick={() => opts.onChange(!opts.checked)}
+        style={{
+          position: 'relative',
+          width: '54px',
+          height: '30px',
+          borderRadius: '999px',
+          border: 'none',
+          padding: 0,
+          cursor: loading || saving ? 'wait' : 'pointer',
+          background: opts.checked ? 'var(--accent-green)' : 'rgba(148, 163, 184, 0.35)',
+          transition: 'background 0.2s ease',
+          flexShrink: 0,
+          opacity: loading || saving ? 0.6 : 1,
+          alignSelf: isMobile ? (isRtl ? 'flex-start' : 'flex-end') : 'center',
+        }}
+      >
+        <span
+          style={{
+            position: 'absolute',
+            top: '3px',
+            left: opts.checked ? '27px' : '3px',
+            width: '24px',
+            height: '24px',
+            borderRadius: '50%',
+            background: '#FFFFFF',
+            boxShadow: '0 2px 6px rgba(0,0,0,0.3)',
+            transition: 'left 0.2s ease',
+          }}
+        />
+      </button>
+    </div>
+  );
+
+  return (
+    <Card style={{ padding: isMobile ? '16px' : '24px', marginBottom: '24px' }}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: '12px',
+          marginBottom: '18px',
+          borderBottom: '1px solid var(--border-default)',
+          paddingBottom: '14px',
+        }}
+      >
+        <span className="material-symbols-outlined" style={{ fontSize: '22px', color: 'var(--accent-cyan)', marginTop: '2px' }}>
+          admin_panel_settings
+        </span>
+        <div>
+          <h2 style={{ fontFamily: 'Space Grotesk, sans-serif', fontSize: isMobile ? '16px' : '18px', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
+            {isAr ? 'صلاحيات الموظفين في الفواتير والحسابات' : 'Staff Invoice Permissions'}
+          </h2>
+          <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '4px 0 0 0', lineHeight: 1.5 }}>
+            {isAr
+              ? 'التحكم المركزي في صلاحيات الكاشير / الموظف عند إنهاء الجلسات وتحصيل الفواتير. يتم تطبيق الإعدادات فوراً على جميع الأجهزة والسيرفر.'
+              : 'Control what cashiers/staff can modify during checkout. Enforced immediately on the server across all terminals.'}
+          </p>
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        {renderToggleRow({
+          title: isAr ? 'السماح للموظف بإضافة خصم أو رسوم خدمة' : 'Allow Staff to Apply Discounts & Service Fees',
+          description: isAr
+            ? 'الافتراضي (مغلق): لا يستطيع الموظف عمل خصم أو إضافة رسوم خدمة أو تعديل مبلغ الفاتورة إلا إذا قمت بتفعيل هذا الزر. المدير دائماً مسموح له.'
+            : 'Default (Locked): Staff cannot apply discounts or add service fees unless enabled here. Admins always retain full access.',
+          checked: settings.staff_can_adjust_invoice,
+          activeBadge: isAr ? 'مفتوح للموظفين' : 'Allowed for Staff',
+          inactiveBadge: isAr ? 'مغلق (للمدير فقط)' : 'Locked (Admin Only)',
+          icon: 'local_offer',
+          accentColor: '#f59e0b',
+          onChange: (next) => void handleToggle('staff_can_adjust_invoice', next),
+        })}
+
+        {renderToggleRow({
+          title: isAr ? 'السماح للموظف بتقريب الفاتورة لأقرب 5 جنيه' : 'Allow Staff to Round Invoices (Nearest 5)',
+          description: isAr
+            ? 'الافتراضي (مفتوح): يتيح للموظف استخدام زراير التقريب لأقرب 5 (لأسفل أو لأعلى) لإزالة الفكة عند الدفع. يمكنك إغلاقه في أي وقت.'
+            : 'Default (Enabled): Lets staff use Round Down / Round Up to nearest 5 buttons to remove loose change at checkout.',
+          checked: settings.staff_can_round_invoice,
+          activeBadge: isAr ? 'مفتوح للموظفين' : 'Allowed for Staff',
+          inactiveBadge: isAr ? 'مغلق (للمدير فقط)' : 'Locked (Admin Only)',
+          icon: 'exposure',
+          accentColor: '#00c2ff',
+          onChange: (next) => void handleToggle('staff_can_round_invoice', next),
+        })}
       </div>
     </Card>
   );

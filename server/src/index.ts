@@ -32,6 +32,7 @@ import shiftRoutes from './routes/shifts.routes';
 import monthlyClosingsRoutes from './routes/monthly-closings.routes';
 import superAdminRoutes from './routes/super-admin.routes';
 import networkRoutes from './routes/network.routes';
+import tenantSettingsRoutes from './routes/tenant-settings.routes';
 import { errorHandler, notFoundHandler } from './middleware/error';
 import { supabase } from './lib/supabase';
 import { csrfProtection } from './middleware/csrf';
@@ -193,6 +194,7 @@ app.use('/api/shifts', shiftRoutes);
 app.use('/api/financial-closings', monthlyClosingsRoutes);
 app.use('/api/super-admin', superAdminRoutes);
 app.use('/api/network', networkRoutes);
+app.use('/api/tenant-settings', tenantSettingsRoutes);
 
 // Serve Static Frontend if compiled client/dist exists
 const possibleDistPaths = [
