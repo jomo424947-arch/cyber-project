@@ -6,6 +6,7 @@ import {
   initDatabase,
   resetDatabaseForTest,
   getDbPath,
+  pruneSyncedQueue,
 } from './database';
 import {
   generateEd25519KeyPair,
@@ -133,5 +134,50 @@ describe('Performance Optimizations & Regression Safeguards', () => {
     expect([...mixedSpaces].sort(naturalCompare)).toEqual([
       'جهاز 1', 'جهاز  2', 'جهاز 10', 'جهاز11',
     ]);
+  });
+
+  it('creates Migration 022 performance indexes and prunes bloated completed sync_queue rows while preserving pending rows', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccms-prune-'));
+    try {
+      process.env.CCMS_DB_DIR = tmpDir;
+      resetDatabaseForTest();
+      const db = await initDatabase();
+
+      // Verify Migration 022 indexes exist
+      const idxRows = db.exec(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_session_orders_session','idx_sessions_tenant_status_started','idx_invoices_tenant_paid_at','idx_sync_queue_synced_id','idx_sync_queue_lookup')"
+      );
+      const idxNames = (idxRows[0]?.values ?? []).map((r) => String(r[0]));
+      expect(idxNames).toContain('idx_session_orders_session');
+      expect(idxNames).toContain('idx_sessions_tenant_status_started');
+      expect(idxNames).toContain('idx_invoices_tenant_paid_at');
+      expect(idxNames).toContain('idx_sync_queue_synced_id');
+      expect(idxNames).toContain('idx_sync_queue_lookup');
+
+      // Insert 260 completed rows (synced = 1) + 5 pending rows (synced = 0)
+      db.run('BEGIN');
+      const stmt = db.prepare(
+        "INSERT INTO sync_queue (table_name, record_id, operation, payload, synced) VALUES ('sessions', ?, 'UPDATE', '{}', ?)"
+      );
+      for (let i = 0; i < 260; i++) {
+        stmt.run([`done-${i}`, 1]);
+      }
+      for (let i = 0; i < 5; i++) {
+        stmt.run([`pending-${i}`, 0]);
+      }
+      stmt.free();
+      db.run('COMMIT');
+
+      const pruned = pruneSyncedQueue(db, 100);
+      expect(pruned).toBe(160);
+
+      const remainingDone = Number(db.exec('SELECT COUNT(*) FROM sync_queue WHERE synced = 1')[0]?.values[0]?.[0] || 0);
+      const remainingPending = Number(db.exec('SELECT COUNT(*) FROM sync_queue WHERE synced = 0')[0]?.values[0]?.[0] || 0);
+      expect(remainingDone).toBe(100);
+      expect(remainingPending).toBe(5);
+    } finally {
+      resetDatabaseForTest();
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { }
+    }
   });
 });

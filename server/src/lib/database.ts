@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_device   ON sessions(device_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_customer ON sessions(customer_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_status   ON sessions(status);
+CREATE INDEX IF NOT EXISTS idx_sessions_tenant_status_started ON sessions(tenant_id, status, started_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_one_active_per_device ON sessions(device_id) WHERE status = 'active';
 
 -- invoices
@@ -192,6 +193,8 @@ CREATE TABLE IF NOT EXISTS invoices (
 CREATE INDEX IF NOT EXISTS idx_invoices_session ON invoices(session_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_session_unique ON invoices(session_id);
 CREATE INDEX IF NOT EXISTS idx_invoices_paid    ON invoices(paid);
+CREATE INDEX IF NOT EXISTS idx_invoices_tenant_paid_at   ON invoices(tenant_id, paid, paid_at DESC);
+CREATE INDEX IF NOT EXISTS idx_invoices_tenant_issued_at ON invoices(tenant_id, issued_at DESC);
 
 -- session_transfers (tracks device transfers during an active session)
 CREATE TABLE IF NOT EXISTS session_transfers (
@@ -337,6 +340,7 @@ CREATE TABLE IF NOT EXISTS session_orders (
   synced_at             TEXT
 );
 
+CREATE INDEX IF NOT EXISTS idx_session_orders_session ON session_orders(session_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_session_orders_kitchen_item ON session_orders(kitchen_order_item_id) WHERE kitchen_order_item_id IS NOT NULL;
 
 -- product_stock_logs
@@ -376,6 +380,7 @@ CREATE TABLE IF NOT EXISTS standalone_orders (
 
 CREATE INDEX IF NOT EXISTS idx_standalone_orders_tenant  ON standalone_orders(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_standalone_orders_product ON standalone_orders(product_id);
+CREATE INDEX IF NOT EXISTS idx_standalone_orders_tenant_created ON standalone_orders(tenant_id, created_at DESC);
 
 -- session_pauses
 CREATE TABLE IF NOT EXISTS session_pauses (
@@ -523,6 +528,9 @@ CREATE TABLE IF NOT EXISTS sync_queue (
   error       TEXT
 );
 
+CREATE INDEX IF NOT EXISTS idx_sync_queue_synced_id ON sync_queue(synced, id);
+CREATE INDEX IF NOT EXISTS idx_sync_queue_lookup    ON sync_queue(table_name, record_id, synced);
+
 -- sync_state for tracking incremental sync timestamps per table and tenant
 CREATE TABLE IF NOT EXISTS sync_state (
   table_name     TEXT NOT NULL,
@@ -594,7 +602,7 @@ function executeSchemaSafe(db: SqlJsDatabase, schemaSql: string): void {
 }
 
 // ─── Schema Version & Clean Shutdown Marker ──────────────────────────────────
-const CURRENT_SCHEMA_VERSION = 21;
+const CURRENT_SCHEMA_VERSION = 22;
 
 function getLockPath(dbPath: string): string {
   return `${dbPath}.lock`;
@@ -1654,6 +1662,21 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
     console.error('[database] Migration 021 (licensing/activity_logs) failed:', m21Err.message);
   }
 
+  // Migration 022: Performance composite indexes for high-frequency queries & sync_queue lookups
+  try {
+    executeSchemaSafe(_db, `
+      CREATE INDEX IF NOT EXISTS idx_session_orders_session ON session_orders(session_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_tenant_status_started ON sessions(tenant_id, status, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_invoices_tenant_paid_at ON invoices(tenant_id, paid, paid_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_invoices_tenant_issued_at ON invoices(tenant_id, issued_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_standalone_orders_tenant_created ON standalone_orders(tenant_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sync_queue_synced_id ON sync_queue(synced, id);
+      CREATE INDEX IF NOT EXISTS idx_sync_queue_lookup ON sync_queue(table_name, record_id, synced);
+    `);
+  } catch (m22Err: any) {
+    console.error('[database] Migration 022 (performance indexes) failed:', m22Err.message);
+  }
+
   try {
     _db.run(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
   } catch { }
@@ -1672,8 +1695,11 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
   // Run self-healing routine for DST clock jumps, broken sessions and runaway overtime
   const healed = runIntegrityAndDstSelfHealing(_db);
 
-  // Save to disk on startup ONLY if schema migrated, DB was newly created/recovered, or self-healing modified rows
-  if (schemaModified || healed) {
+  // Prune stale completed sync_queue rows if table grew large (keeps SQLite RAM & export fast)
+  const prunedSyncRows = pruneSyncedQueue(_db, 100);
+
+  // Save to disk on startup ONLY if schema migrated, DB was newly created/recovered, or rows changed
+  if (schemaModified || healed || prunedSyncRows > 0) {
     saveDatabaseSync();
   }
 
@@ -1997,6 +2023,47 @@ export interface TenantConfigInput {
 }
 
 /**
+ * Removes old completed (`synced = 1`) rows from `sync_queue` when the table grows
+ * beyond `keepLatest + 100` rows, keeping SQLite memory footprint and `_db.export()` fast.
+ * Returns the number of rows deleted.
+ */
+export function pruneSyncedQueue(database?: SqlJsDatabase, keepLatest = 100): number {
+  let db: SqlJsDatabase;
+  try {
+    db = database || getDb();
+  } catch {
+    return 0;
+  }
+  try {
+    const countRes = db.exec('SELECT COUNT(*) FROM sync_queue WHERE synced = 1');
+    const syncedCount = Number(countRes[0]?.values[0]?.[0] || 0);
+    if (syncedCount <= keepLatest + 100) {
+      return 0;
+    }
+    const cutoffStmt = db.prepare(
+      'SELECT id FROM sync_queue WHERE synced = 1 ORDER BY id DESC LIMIT 1 OFFSET ?'
+    );
+    cutoffStmt.bind([keepLatest]);
+    let cutoffId: number | null = null;
+    if (cutoffStmt.step()) {
+      cutoffId = Number(cutoffStmt.getAsObject().id);
+    }
+    cutoffStmt.free();
+    if (cutoffId !== null && !Number.isNaN(cutoffId)) {
+      db.run('DELETE FROM sync_queue WHERE synced = 1 AND id <= ?', [cutoffId]);
+      const deleted = syncedCount - keepLatest;
+      if (deleted > 0) {
+        console.log(`[database] Pruned ~${deleted} completed sync_queue row(s) to keep DB lean.`);
+      }
+      return deleted;
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * Gets the authoritative active tenant configuration for this local installation.
  * Resolves the single active tenant row. If multiple rows exist (from legacy versions),
  * it resolves the tenant matching the local active admin user or the latest updated row.
@@ -2010,11 +2077,6 @@ export function getActiveTenantConfig(database?: SqlJsDatabase): TenantConfig | 
   }
 
   try {
-    const check = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_config'");
-    if (!check || !check[0] || !check[0].values || check[0].values.length === 0) {
-      return null;
-    }
-
     const rowsRes = db.exec('SELECT * FROM tenant_config');
     if (!rowsRes || !rowsRes[0] || !rowsRes[0].values || rowsRes[0].values.length === 0) {
       return null;

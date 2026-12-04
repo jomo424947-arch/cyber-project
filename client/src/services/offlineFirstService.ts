@@ -16,14 +16,8 @@ export const offlineFirstService: DataService = {
   async listDevices() {
     try {
       const devices = await realService.listDevices();
-      try {
-        await localDb.clearStore('devices');
-        for (const device of devices) {
-          await localDb.setItem('devices', device);
-        }
-      } catch {
-        // Ignore IndexedDB cache errors
-      }
+      // Persist to IndexedDB in a single non-blocking background transaction
+      void localDb.putMany('devices', devices, true).catch(() => {});
       return devices;
     } catch (err) {
       if (!isNetworkFailure(err)) throw err;
@@ -31,19 +25,12 @@ export const offlineFirstService: DataService = {
     }
   },
 
-  async listSessions(filter) {
+  async listSessions(filter, opts) {
     try {
-      const sessions = await realService.listSessions(filter);
-      try {
-        if (!filter) {
-          await localDb.clearStore('sessions');
-        }
-        for (const session of sessions) {
-          await localDb.setItem('sessions', session);
-        }
-      } catch {
-        // Ignore IndexedDB cache errors
-      }
+      const sessions = await realService.listSessions(filter, opts);
+      // Persist to IndexedDB in a single non-blocking background transaction (cap cached history to 200 rows)
+      const toCache = sessions.length > 200 ? sessions.slice(0, 200) : sessions;
+      void localDb.putMany('sessions', toCache, !filter && !opts?.limit).catch(() => {});
       return sessions;
     } catch (err) {
       if (!isNetworkFailure(err)) throw err;
@@ -55,33 +42,23 @@ export const offlineFirstService: DataService = {
 
   async startSession(payload) {
     const session = await realService.startSession(payload);
-    try {
-      await localDb.setItem('sessions', session);
-    } catch {
-      // Ignore cache write errors
-    }
+    void localDb.setItem('sessions', session).catch(() => {});
     return session;
   },
 
   async endSession(id, payload) {
     const res = await realService.endSession(id, payload);
-    try {
-      await localDb.setItem('sessions', res.session);
-      await localDb.setItem('invoices', res.invoice);
-    } catch {
-      // Ignore cache write errors
-    }
+    void Promise.all([
+      localDb.setItem('sessions', res.session),
+      localDb.setItem('invoices', res.invoice),
+    ]).catch(() => {});
     return res;
   },
 
   async transferSession(id, payload) {
     const res = await realService.transferSession(id, payload);
     if (res?.session) {
-      try {
-        await localDb.setItem('sessions', res.session);
-      } catch {
-        // Ignore cache write errors
-      }
+      void localDb.setItem('sessions', res.session).catch(() => {});
     }
     return res;
   },

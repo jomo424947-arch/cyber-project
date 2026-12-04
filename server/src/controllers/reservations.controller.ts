@@ -6,13 +6,21 @@ import type { DbReservation } from '../lib/types';
 
 /** GET /api/reservations — list all reservations. */
 export async function listReservations(req: Request, res: Response) {
-  const { data, error } = await supabase
+  const { status } = req.query as { status?: string };
+
+  let query = supabase
     .from('reservations')
     .select(
       '*, device:devices(id,name,type), customer:customers(id,name,phone)'
     )
     .eq('tenant_id', req.user!.tenant_id)
     .order('reserved_from', { ascending: true });
+
+  if (status && ['pending', 'active', 'cancelled', 'completed'].includes(status)) {
+    query = query.eq('status', status);
+  }
+
+  const { data, error } = await query;
 
   if (error) throw error;
   res.json({ data: (data ?? []) as unknown as DbReservation[] });

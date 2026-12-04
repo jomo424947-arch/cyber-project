@@ -812,6 +812,7 @@ export function EndSessionModal({
                       type="number"
                       min="0"
                       max="100"
+                      step="any"
                       placeholder="0"
                       value={discountPercentVal}
                       onChange={(e) => {
@@ -852,6 +853,7 @@ export function EndSessionModal({
                     <input
                       type="number"
                       min="0"
+                      step="any"
                       placeholder="0.00"
                       value={discountFixedVal}
                       onChange={(e) => {
@@ -911,6 +913,7 @@ export function EndSessionModal({
                       type="number"
                       min="0"
                       max="100"
+                      step="any"
                       placeholder="0"
                       value={servicePercentVal}
                       onChange={(e) => {
@@ -951,6 +954,7 @@ export function EndSessionModal({
                     <input
                       type="number"
                       min="0"
+                      step="any"
                       placeholder="0.00"
                       value={serviceFixedVal}
                       onChange={(e) => {

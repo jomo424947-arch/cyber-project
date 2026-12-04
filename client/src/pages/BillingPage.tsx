@@ -35,10 +35,13 @@ export default function BillingPage() {
   const [detailInvoice, setDetailInvoice] = useState<Invoice | null>(null);
   const { t, language, isRtl } = useLanguage();
 
-  const { data, loading, refetch } = useAsync(() => dataService.listInvoices(), []);
+  const { data, loading, refetch } = useAsync(
+    () => (mainTab === 'invoices' ? dataService.listInvoices(undefined, { limit: 500 }) : Promise.resolve<Invoice[]>([])),
+    [mainTab]
+  );
 
-  // Auto-poll every 15 seconds for cross-instance sync (Desktop ↔ Web ↔ Mobile)
-  usePolling(refetch, 15000);
+  // Auto-poll every 15 seconds only while viewing the invoices tab
+  usePolling(refetch, 15000, mainTab === 'invoices');
 
   const invoices = data ?? [];
 

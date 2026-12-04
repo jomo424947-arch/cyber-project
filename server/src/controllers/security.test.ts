@@ -9,6 +9,8 @@ import { redactSensitiveBody } from '../middleware/validate';
 import { isSubscriptionExpired } from '../middleware/license';
 import { getMonthBoundaries, assertPeriodNotClosed } from './monthly-closings.controller';
 import { closeShift } from './shifts.controller';
+import { endSession } from './sessions.controller';
+import { revenueReport } from './reports.controller';
 import { supabase } from '../lib/supabase';
 import { Request, Response } from 'express';
 
@@ -300,6 +302,189 @@ describe('Phase 5 — Accounting Timezone, Closed Period Lock & Shift Ownership'
     const res = { json: vi.fn(), status: vi.fn().mockReturnThis() } as unknown as Response;
 
     await expect(closeShift(req, res)).rejects.toThrow('You can only close your own shift');
+
+    (supabase as any).from = originalFrom;
+  });
+
+  it('closeShift allows staff to close their own shift with decimal surplus cash above expected drawer', async () => {
+    const originalFrom = supabase.from;
+    let capturedPatch: any = null;
+    (supabase as any).from = vi.fn((table: string) => {
+      if (table === 'shifts') {
+        return {
+          select: vi.fn().mockReturnThis(),
+          update: vi.fn((patch: any) => {
+            capturedPatch = patch;
+            return {
+              eq: vi.fn().mockReturnThis(),
+              select: vi.fn().mockReturnThis(),
+              single: vi.fn().mockResolvedValue({
+                data: { id: 'shift-own', user_id: 'staff-A', tenant_id: 'tenant-1', status: 'closed', ...patch },
+                error: null,
+              }),
+            };
+          }),
+          eq: vi.fn().mockReturnThis(),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: {
+              id: 'shift-own',
+              user_id: 'staff-A',
+              tenant_id: 'tenant-1',
+              status: 'active',
+              opening_cash: 325,
+              total_revenue: 1292.42,
+              total_expenses: 415,
+              notes: null,
+            },
+            error: null,
+          }),
+        };
+      }
+      return {
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        then: (resolve: any) => resolve({ data: [], error: null }),
+      };
+    });
+
+    const req = {
+      params: { id: 'shift-own' },
+      body: { closing_cash: 1252.42, notes: 'زيادة 50 جنيه في الدرج' },
+      user: { id: 'staff-A', email: 'a@cafe.com', role: 'staff', tenant_id: 'tenant-1' },
+    } as unknown as Request;
+    const res = { json: vi.fn(), status: vi.fn().mockReturnThis() } as unknown as Response;
+
+    await closeShift(req, res);
+
+    expect(capturedPatch).toBeTruthy();
+    expect(capturedPatch.closing_cash).toBe(1252.42);
+    expect(capturedPatch.status).toBe('closed');
+    expect(res.json).toHaveBeenCalled();
+
+    (supabase as any).from = originalFrom;
+  });
+
+  it('endSession allows staff (not only admin) to apply discounts at checkout', async () => {
+    const originalFrom = supabase.from;
+    const nowIso = new Date().toISOString();
+    const tenMinAgoIso = new Date(Date.now() - 10 * 60_000).toISOString();
+
+    (supabase as any).from = vi.fn((table: string) => {
+      if (table === 'sessions') {
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: {
+              id: 'sess-1',
+              tenant_id: 'tenant-1',
+              status: 'active',
+              is_paused: false,
+              started_at: tenMinAgoIso,
+              session_type: 'open',
+              play_mode: 'single',
+              hourly_rate_override: null,
+              device: { id: 'dev-1', name: 'Room 1', type: 'console', hourly_rate: 60, hourly_rate_multi: 90 },
+            },
+            error: null,
+          }),
+          update: vi.fn().mockReturnThis(),
+        };
+      }
+      if (table === 'monthly_closings') {
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          maybeSingle: vi.fn().mockResolvedValue({ data: { status: 'closed' }, error: null }),
+        };
+      }
+      return {
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        in: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        then: (resolve: any) => resolve({ data: [], error: null }),
+      };
+    });
+
+    const req = {
+      params: { id: 'sess-1' },
+      body: {
+        ended_at: nowIso,
+        mark_paid: true,
+        payment_method: 'cash',
+        discount_type: 'fixed',
+        discount_value: 2,
+      },
+      user: { id: 'staff-A', email: 'a@cafe.com', role: 'staff', tenant_id: 'tenant-1' },
+    } as unknown as Request;
+    const res = { json: vi.fn(), status: vi.fn().mockReturnThis() } as unknown as Response;
+
+    // Passes discount role check and advances to assertPeriodNotClosed (throws MONTH_CLOSED, NOT 'Only admins can apply discounts')
+    await expect(endSession(req, res)).rejects.toThrow(/Financial period .* is closed/);
+
+    // Waiter role must still be rejected from applying discounts
+    const waiterReq = {
+      ...req,
+      user: { id: 'waiter-1', email: 'w@cafe.com', role: 'waiter', tenant_id: 'tenant-1' },
+    } as unknown as Request;
+    await expect(endSession(waiterReq, res)).rejects.toThrow('Only admins and staff can apply discounts');
+
+    (supabase as any).from = originalFrom;
+  });
+
+  it('revenueReport computes today/week/month/daily totals in a single O(N) pass and supports ?scope=today fast path', async () => {
+    const originalFrom = supabase.from;
+    const nowIso = new Date().toISOString();
+    const fiveDaysAgoIso = new Date(Date.now() - 5 * 86_400_000).toISOString();
+
+    (supabase as any).from = vi.fn((table: string) => {
+      const rows =
+        table === 'invoices'
+          ? [
+              { id: 'inv-1', session_id: 's1', amount: 100, paid: true, paid_at: nowIso, issued_at: nowIso },
+              { id: 'inv-2', session_id: 's2', amount: 200, paid: true, paid_at: fiveDaysAgoIso, issued_at: fiveDaysAgoIso },
+            ]
+          : table === 'session_orders'
+            ? [{ id: 'so-1', session_id: 's1', total_price: 30, created_at: nowIso }]
+            : table === 'standalone_orders'
+              ? [{ id: 'st-1', product_id: 'p1', total_price: 25, created_at: nowIso }]
+              : [];
+
+      const chain: any = {
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        or: vi.fn().mockReturnThis(),
+        gte: vi.fn().mockReturnThis(),
+        in: vi.fn().mockReturnThis(),
+        order: vi.fn().mockReturnThis(),
+        then: (resolve: any) => resolve({ data: rows, error: null }),
+      };
+      return chain;
+    });
+
+    const jsonFull = vi.fn();
+    await revenueReport(
+      { query: {}, user: { id: 'u1', email: 'a@b.com', role: 'admin', tenant_id: 't1' } } as unknown as Request,
+      { json: jsonFull } as unknown as Response
+    );
+
+    const fullData = jsonFull.mock.calls[0][0].data;
+    expect(fullData.totals.today_device).toBe(70);
+    expect(fullData.totals.today_cafe).toBe(55);
+    expect(fullData.totals.today).toBe(125);
+    expect(fullData.daily).toHaveLength(14);
+
+    const jsonToday = vi.fn();
+    await revenueReport(
+      { query: { scope: 'today' }, user: { id: 'u1', email: 'a@b.com', role: 'admin', tenant_id: 't1' } } as unknown as Request,
+      { json: jsonToday } as unknown as Response
+    );
+    const todayData = jsonToday.mock.calls[0][0].data;
+    expect(todayData.totals.today_device).toBe(70);
+    expect(todayData.totals.today_cafe).toBe(55);
+    expect(todayData.totals.today).toBe(125);
+    expect(todayData.daily).toHaveLength(0);
 
     (supabase as any).from = originalFrom;
   });

@@ -58,7 +58,11 @@ export default function RoomsPage() {
 
   // Auto-poll every 15 seconds + instant SSE refresh across all LAN devices
   usePolling(refetch, 15000);
-  useKitchenEvents({ onRefresh: refetch });
+  useKitchenEvents({
+    onRefresh: refetch,
+    enableFallbackPolling: false,
+    enableVisibilityRefresh: false,
+  });
 
   const activeByDevice = useMemo(() => {
     const map = new Map<string, Session>();

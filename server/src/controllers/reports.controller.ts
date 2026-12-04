@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
-import { toZonedTime, format } from 'date-fns-tz';
-import { startOfDay, startOfWeek, startOfMonth, subDays, addDays, getHours } from 'date-fns';
+import { toZonedTime, fromZonedTime, format } from 'date-fns-tz';
+import { startOfDay, startOfWeek, startOfMonth, subDays, addDays } from 'date-fns';
 
 function parseDateUtc(val: any): Date {
   if (val instanceof Date) return val;
@@ -91,17 +91,25 @@ export async function fetchSessionOrdersChunked(
 export async function revenueReport(req: Request, res: Response) {
   const now = new Date();
   const tz = process.env.REPORT_TIMEZONE || 'Africa/Cairo';
+  const scope = req.query.scope === 'today' ? 'today' : 'full';
 
   const nowZoned = toZonedTime(now, tz);
   const startOfDayZoned = startOfDay(nowZoned);
   const startOfWeekZoned = startOfWeek(nowZoned, { weekStartsOn: 1 }); // Monday-start
   const startOfMonthZoned = startOfMonth(nowZoned);
 
-  // Load all paid invoices in the last 30 days for revenue calculation and charts.
-  const sinceUtc = subDays(now, 30);
-  const sinceIso = sinceUtc.toISOString();
+  // Precompute UTC epoch boundaries ONCE so per-row comparisons are pure integer checks
+  // (avoids calling Intl.DateTimeFormat / toZonedTime 20x per row inside nested filters).
+  const todayStartMs = fromZonedTime(startOfDayZoned, tz).getTime();
+  const weekStartMs = fromZonedTime(startOfWeekZoned, tz).getTime();
+  const monthStartMs = fromZonedTime(startOfMonthZoned, tz).getTime();
 
-  // 1. Fetch ALL tenant paid invoices for the 30-day period (paginated beyond PostgREST's 1000-row cap)
+  // Dashboard only needs today's totals (?scope=today) — avoid scanning 30 days of history every 15s.
+  const sinceIso = scope === 'today'
+    ? new Date(todayStartMs).toISOString()
+    : subDays(now, 30).toISOString();
+
+  // 1. Fetch paid invoices for the target window (paginated beyond PostgREST's 1000-row cap)
   const invoicesRes = await fetchAllPages(() =>
     supabase
       .from('invoices')
@@ -157,88 +165,95 @@ export async function revenueReport(req: Request, res: Response) {
     }
   }
 
-  // Helper: compute device revenue from paid invoices >= boundary
-  const calcDeviceRevenue = (boundaryZoned: Date) => {
-    return invoices
-      .filter((inv: any) => {
-        const paymentDate = parseDateUtc(inv.paid_at || inv.issued_at);
-        const paymentZoned = toZonedTime(paymentDate, tz);
-        return paymentZoned.getTime() >= boundaryZoned.getTime();
-      })
-      .reduce((acc: number, inv: any) => {
-        const cafeTotalForSession = sessionOrdersMap.get(inv.session_id) ?? 0;
-        const totalInvoiceAmount = Number(inv.amount || 0);
-        const sessionCafePortion = Math.min(totalInvoiceAmount, cafeTotalForSession);
-        const devicePortion = Math.max(0, totalInvoiceAmount - sessionCafePortion);
-        return acc + devicePortion;
-      }, 0);
-  };
-
-  // Helper: compute total cafe revenue (session cafe orders in paid invoices + standalone orders) >= boundary
-  const calcCafeRevenue = (boundaryZoned: Date) => {
-    const sessionCafe = invoices
-      .filter((inv: any) => {
-        const paymentDate = parseDateUtc(inv.paid_at || inv.issued_at);
-        const paymentZoned = toZonedTime(paymentDate, tz);
-        return paymentZoned.getTime() >= boundaryZoned.getTime();
-      })
-      .reduce((acc: number, inv: any) => {
-        const cafeTotalForSession = sessionOrdersMap.get(inv.session_id) ?? 0;
-        const totalInvoiceAmount = Number(inv.amount || 0);
-        const sessionCafePortion = Math.min(totalInvoiceAmount, cafeTotalForSession);
-        return acc + sessionCafePortion;
-      }, 0);
-
-    const standaloneCafe = standaloneOrders
-      .filter((ord: any) => {
-        const createdZoned = toZonedTime(parseDateUtc(ord.created_at), tz);
-        return createdZoned.getTime() >= boundaryZoned.getTime();
-      })
-      .reduce((acc: number, ord: any) => acc + Number(ord.total_price || 0), 0);
-
-    return sessionCafe + standaloneCafe;
-  };
-
-  const todayDevice = calcDeviceRevenue(startOfDayZoned);
-  const todayCafe = calcCafeRevenue(startOfDayZoned);
-  const today = todayDevice + todayCafe;
-
-  const weekDevice = calcDeviceRevenue(startOfWeekZoned);
-  const weekCafe = calcCafeRevenue(startOfWeekZoned);
-  const week = weekDevice + weekCafe;
-
-  const monthDevice = calcDeviceRevenue(startOfMonthZoned);
-  const monthCafe = calcCafeRevenue(startOfMonthZoned);
-  const month = monthDevice + monthCafe;
-
-  // Daily breakdown for the chart (last 14 days) including both device invoices & all cafe orders
-  const daily: { date: string; total: number }[] = [];
-  for (let i = 13; i >= 0; i--) {
-    const d = subDays(nowZoned, i);
-    const dayStartBoundary = startOfDay(d);
-    const dayEndBoundary = addDays(dayStartBoundary, 1);
-
-    // Invoices paid in this calendar day
-    const dayInvoices = invoices.filter((inv: any) => {
-      const paymentDate = parseDateUtc(inv.paid_at || inv.issued_at);
-      const paymentZoned = toZonedTime(paymentDate, tz);
-      return paymentZoned.getTime() >= dayStartBoundary.getTime() && paymentZoned.getTime() < dayEndBoundary.getTime();
-    });
-
-    const dayInvoiceTotal = dayInvoices.reduce((acc: number, inv: any) => acc + Number(inv.amount || 0), 0);
-
-    // Standalone orders created in this calendar day
-    const dayStandaloneCafe = standaloneOrders
-      .filter((ord: any) => {
-        const createdZoned = toZonedTime(parseDateUtc(ord.created_at), tz);
-        return createdZoned.getTime() >= dayStartBoundary.getTime() && createdZoned.getTime() < dayEndBoundary.getTime();
-      })
-      .reduce((acc: number, ord: any) => acc + Number(ord.total_price || 0), 0);
-
-    const total = dayInvoiceTotal + dayStandaloneCafe;
-    const dateStr = format(dayStartBoundary, 'yyyy-MM-dd', { timeZone: tz });
-    daily.push({ date: dateStr, total: Number(total.toFixed(2)) });
+  // Precompute 14 daily buckets (UTC ms ranges) only for full report
+  const dayBuckets: Array<{ date: string; startMs: number; endMs: number; total: number }> = [];
+  if (scope === 'full') {
+    for (let i = 13; i >= 0; i--) {
+      const dayStartZoned = startOfDay(subDays(nowZoned, i));
+      const dayEndZoned = addDays(dayStartZoned, 1);
+      dayBuckets.push({
+        date: format(dayStartZoned, 'yyyy-MM-dd', { timeZone: tz }),
+        startMs: fromZonedTime(dayStartZoned, tz).getTime(),
+        endMs: fromZonedTime(dayEndZoned, tz).getTime(),
+        total: 0,
+      });
+    }
   }
+  const firstBucketStartMs = dayBuckets.length > 0 ? dayBuckets[0].startMs : Infinity;
+  const lastBucketEndMs = dayBuckets.length > 0 ? dayBuckets[dayBuckets.length - 1].endMs : -Infinity;
+
+  let todayDevice = 0;
+  let todayCafe = 0;
+  let weekDevice = 0;
+  let weekCafe = 0;
+  let monthDevice = 0;
+  let monthCafe = 0;
+
+  // Single O(N) pass over paid invoices
+  for (const inv of invoices) {
+    const ts = parseDateUtc(inv.paid_at || inv.issued_at).getTime();
+    if (Number.isNaN(ts)) continue;
+
+    const totalInvoiceAmount = Number(inv.amount || 0);
+    const cafeTotalForSession = sessionOrdersMap.get(inv.session_id) ?? 0;
+    const sessionCafePortion = Math.min(totalInvoiceAmount, cafeTotalForSession);
+    const devicePortion = Math.max(0, totalInvoiceAmount - sessionCafePortion);
+
+    if (ts >= todayStartMs) {
+      todayDevice += devicePortion;
+      todayCafe += sessionCafePortion;
+    }
+    if (scope === 'full') {
+      if (ts >= weekStartMs) {
+        weekDevice += devicePortion;
+        weekCafe += sessionCafePortion;
+      }
+      if (ts >= monthStartMs) {
+        monthDevice += devicePortion;
+        monthCafe += sessionCafePortion;
+      }
+      if (ts >= firstBucketStartMs && ts < lastBucketEndMs) {
+        for (let b = 0; b < dayBuckets.length; b++) {
+          if (ts >= dayBuckets[b].startMs && ts < dayBuckets[b].endMs) {
+            dayBuckets[b].total += totalInvoiceAmount;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Single O(M) pass over standalone orders
+  for (const ord of standaloneOrders) {
+    const ts = parseDateUtc(ord.created_at).getTime();
+    if (Number.isNaN(ts)) continue;
+    const price = Number(ord.total_price || 0);
+
+    if (ts >= todayStartMs) {
+      todayCafe += price;
+    }
+    if (scope === 'full') {
+      if (ts >= weekStartMs) {
+        weekCafe += price;
+      }
+      if (ts >= monthStartMs) {
+        monthCafe += price;
+      }
+      if (ts >= firstBucketStartMs && ts < lastBucketEndMs) {
+        for (let b = 0; b < dayBuckets.length; b++) {
+          if (ts >= dayBuckets[b].startMs && ts < dayBuckets[b].endMs) {
+            dayBuckets[b].total += price;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const today = todayDevice + todayCafe;
+  const week = scope === 'full' ? weekDevice + weekCafe : today;
+  const month = scope === 'full' ? monthDevice + monthCafe : today;
+  const daily = dayBuckets.map((b) => ({ date: b.date, total: Number(b.total.toFixed(2)) }));
 
   res.json({
     data: {
@@ -285,13 +300,22 @@ export async function usageReport(req: Request, res: Response) {
   // Peak hours: count sessions starting in each hour bucket (0-23).
   const hourBuckets = new Array(24).fill(0) as number[];
 
+  // Reuse a single Intl.DateTimeFormat for hour extraction instead of allocating toZonedTime per row
+  const hourFormatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    hour: 'numeric',
+    hourCycle: 'h23',
+  });
+
   for (const s of sessions ?? []) {
     // Sanitize duration to max 1440 min (24h) to avoid distortion from stale forgotten sessions
     const sanitizedDuration = Math.min(1440, Math.max(0, Number(s.duration_minutes ?? 0)));
     byDevice.set(s.device_id, (byDevice.get(s.device_id) ?? 0) + sanitizedDuration);
-    const startedZoned = toZonedTime(new Date(s.started_at), tz);
-    const h = getHours(startedZoned);
-    hourBuckets[h] += 1;
+    const parsedDate = parseDateUtc(s.started_at);
+    if (!Number.isNaN(parsedDate.getTime())) {
+      const h = Number(hourFormatter.format(parsedDate)) % 24;
+      if (h >= 0 && h < 24) hourBuckets[h] += 1;
+    }
   }
 
   const periodMinutes = 30 * 24 * 60;

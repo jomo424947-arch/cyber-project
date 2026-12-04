@@ -247,7 +247,7 @@ export interface DataService {
   deleteDevice(id: string): Promise<void>;
 
   // sessions
-  listSessions(filter?: 'active' | 'ended'): Promise<Session[]>;
+  listSessions(filter?: 'active' | 'ended', opts?: { limit?: number }): Promise<Session[]>;
   startSession(payload: StartSessionPayload): Promise<Session>;
   endSession(id: string, payload?: EndSessionPayload): Promise<{ session: Session; invoice: Invoice }>;
   updateSession(id: string, patch: { started_at?: string; scheduled_end?: string | null; hourly_rate_override?: number | null; grace_period_minutes?: number }): Promise<Session>;
@@ -265,12 +265,12 @@ export interface DataService {
   payInvoice(id: string): Promise<Invoice>;
 
   // reservations
-  listReservations(): Promise<Reservation[]>;
+  listReservations(status?: 'pending' | 'active' | 'cancelled' | 'completed'): Promise<Reservation[]>;
   createReservation(payload: CreateReservationPayload): Promise<Reservation>;
   updateReservation(id: string, patch: Partial<Reservation>): Promise<Reservation>;
 
   // reports
-  revenueReport(): Promise<RevenueReport>;
+  revenueReport(opts?: { scope?: 'today' | 'full' }): Promise<RevenueReport>;
   usageReport(): Promise<UsageReport>;
 
   // customers (for the start-session / reservation modals)

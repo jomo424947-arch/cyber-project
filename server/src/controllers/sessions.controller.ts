@@ -19,9 +19,9 @@ import { recordFirstMilestone } from '../lib/activity-log';
  */
 const MIN_BILLING_MINUTES = 0;
 
-/** GET /api/sessions — list all sessions (filter: active, ended). */
+/** GET /api/sessions — list all sessions (filter: active, ended; optional ?limit=N). */
 export async function listSessions(req: Request, res: Response) {
-  const { status } = req.query as { status?: 'active' | 'ended' };
+  const { status, limit } = req.query as { status?: 'active' | 'ended'; limit?: string };
 
   let query = supabase
     .from('sessions')
@@ -33,6 +33,11 @@ export async function listSessions(req: Request, res: Response) {
 
   if (status === 'active' || status === 'ended') {
     query = query.eq('status', status);
+  }
+
+  const parsedLimit = limit ? parseInt(limit, 10) : NaN;
+  if (!Number.isNaN(parsedLimit) && parsedLimit > 0 && parsedLimit <= 2000) {
+    query = query.limit(parsedLimit);
   }
 
   const { data, error } = await query;
@@ -870,8 +875,13 @@ export async function endSession(req: Request, res: Response) {
     }
   }
 
-  if (discount_type !== 'none' && Number(discount_value || 0) > 0 && req.user?.role !== 'admin') {
-    throw forbidden('Only admins can apply discounts');
+  if (
+    discount_type !== 'none' &&
+    Number(discount_value || 0) > 0 &&
+    req.user?.role !== 'admin' &&
+    req.user?.role !== 'staff'
+  ) {
+    throw forbidden('Only admins and staff can apply discounts');
   }
 
   await assertPeriodNotClosed(req.user!.tenant_id, effectiveSessionEnd);

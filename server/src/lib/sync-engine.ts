@@ -8,6 +8,7 @@ import {
   updateActiveTenantStatus,
   updateLocalSignedLicense,
   setCachedSetting,
+  pruneSyncedQueue,
 } from './database';
 import { emitTenantEvent } from './realtime';
 import { issueSignedLicenseForTenant } from './license-service';
@@ -1833,6 +1834,9 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
           setSuppressSave(false);
         }
         console.log(`[sync] Proxy pushed ${okCount}/${pushPayload.length} item(s) to ${cloudApiUrl}.`);
+        if (okCount > 0) {
+          pruneSyncedQueue(db, 100);
+        }
       } else {
         console.warn(`[sync] Proxy push failed with HTTP ${pushResp.status} from ${cloudApiUrl}`);
       }
@@ -2387,6 +2391,7 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
     }
 
     if (rawItems.length > 0) {
+      pruneSyncedQueue(db, 100);
       saveDatabase();
     }
   } catch (err: any) {

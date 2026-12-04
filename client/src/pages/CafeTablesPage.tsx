@@ -21,9 +21,13 @@ import { apiErrorMessage } from '../services/http';
 import { formatElapsed, formatCurrency } from '../utils/format';
 import type { CafeTable, Session, PaymentMethod } from '../types';
 
+function TableElapsedTimer({ startedAt }: { startedAt: string }) {
+  const now = useNow(1000);
+  return <>{formatElapsed(startedAt, now)}</>;
+}
+
 export default function CafeTablesPage() {
   const isMobile = useIsMobile();
-  const now = useNow(1000);
   const { toast } = useToast();
   const { t, language, isRtl } = useLanguage();
   const { isAdmin } = useAuth();
@@ -102,9 +106,13 @@ export default function CafeTablesPage() {
     return tables;
   }, []);
 
-  // Auto-poll every 15 seconds + instant SSE refresh across all LAN devices
+  // Auto-poll every 15 seconds + instant SSE refresh across all LAN devices (no duplicate fallback timer/visibility listeners)
   usePolling(refetch, 15000);
-  useKitchenEvents({ onRefresh: refetch });
+  useKitchenEvents({
+    onRefresh: refetch,
+    enableFallbackPolling: false,
+    enableVisibilityRefresh: false,
+  });
 
   const tables = data ?? [];
 
@@ -634,7 +642,7 @@ export default function CafeTablesPage() {
                       </span>
                       <span style={{ color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '4px' }}>
                         <span className="material-symbols-outlined" style={{ fontSize: '16px', color: 'var(--accent-yellow)' }}>schedule</span>
-                        {formatElapsed(session.started_at, now)}
+                        <TableElapsedTimer startedAt={session.started_at} />
                       </span>
                     </div>
 
@@ -926,7 +934,7 @@ export default function CafeTablesPage() {
         const startedTime = checkoutTable.active_session?.started_at
           ? new Date(checkoutTable.active_session.started_at).getTime()
           : Date.now();
-        const elapsedSec = Math.max(0, Math.floor((now - startedTime) / 1000));
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - startedTime) / 1000));
         const seatedMinutes = Math.max(1, Math.round(elapsedSec / 60));
 
         // 1. Discount calculation
@@ -1247,6 +1255,7 @@ export default function CafeTablesPage() {
                             type="number"
                             min="0"
                             max="100"
+                            step="any"
                             placeholder="0"
                             value={checkoutDiscountPercentVal}
                             onChange={(e) => {
@@ -1286,6 +1295,7 @@ export default function CafeTablesPage() {
                           <input
                             type="number"
                             min="0"
+                            step="any"
                             placeholder="0.00"
                             value={checkoutDiscountFixedVal}
                             onChange={(e) => {
@@ -1343,6 +1353,7 @@ export default function CafeTablesPage() {
                             type="number"
                             min="0"
                             max="100"
+                            step="any"
                             placeholder="0"
                             value={checkoutServicePercentVal}
                             onChange={(e) => {
@@ -1382,6 +1393,7 @@ export default function CafeTablesPage() {
                           <input
                             type="number"
                             min="0"
+                            step="any"
                             placeholder="0.00"
                             value={checkoutServiceFixedVal}
                             onChange={(e) => {

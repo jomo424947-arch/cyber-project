@@ -84,8 +84,8 @@ export default function DashboardPage() {
     const [devices, sessions, reservations, revReport, activeShift, cafeTables, openKitchenOrders] = await Promise.all([
       dataService.listDevices(),
       dataService.listSessions('active'),
-      dataService.listReservations(),
-      isAdmin ? dataService.revenueReport().catch(() => null) : Promise.resolve(null),
+      dataService.listReservations('pending'),
+      isAdmin ? dataService.revenueReport({ scope: 'today' }).catch(() => null) : Promise.resolve(null),
       dataService.getActiveShift().catch(() => null),
       dataService.listCafeTables().catch(() => []),
       dataService.listKitchenOrders({ status: 'active' }).catch(() => []),

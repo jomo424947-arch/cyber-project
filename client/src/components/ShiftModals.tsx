@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Modal } from './ui/Modal';
 import { Button } from './ui/Button';
@@ -78,7 +78,7 @@ export function StartShiftModal({
           <input
             type="number"
             min="0"
-            step="0.5"
+            step="any"
             required
             value={openingCash}
             onChange={(e) => setOpeningCash(Number(e.target.value))}
@@ -158,12 +158,23 @@ export function CloseShiftModal({
   const rawNetCash = Math.round((activeOpening + activeRev - activeExp) * 100) / 100;
   const activeExpectedCash = Math.max(0, rawNetCash);
 
+  const wasOpenRef = useRef(false);
+  const initializedShiftIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (open) {
-      setNotes('');
-      setClosingCashInput(String(activeExpectedCash));
+      const currentShiftId = shift?.id ?? null;
+      if (!wasOpenRef.current || initializedShiftIdRef.current !== currentShiftId) {
+        wasOpenRef.current = true;
+        initializedShiftIdRef.current = currentShiftId;
+        setNotes('');
+        setClosingCashInput(String(activeExpectedCash));
+      }
+    } else {
+      wasOpenRef.current = false;
+      initializedShiftIdRef.current = null;
     }
-  }, [open, activeExpectedCash]);
+  }, [open, shift?.id, activeExpectedCash]);
 
   const isOwnShift = shift?.user_id === user?.id;
   const enteredCash = closingCashInput.trim() === '' ? activeExpectedCash : Number(closingCashInput);
@@ -285,7 +296,8 @@ export function CloseShiftModal({
           <input
             type="number"
             min="0"
-            step="0.5"
+            step="any"
+            inputMode="decimal"
             value={closingCashInput}
             onChange={(e) => setClosingCashInput(e.target.value)}
             style={{
@@ -448,8 +460,9 @@ export function ExpenseModal({
           </label>
           <input
             type="number"
-            min="0.5"
-            step="0.5"
+            min="0.01"
+            step="any"
+            inputMode="decimal"
             required
             placeholder="0.00"
             value={expenseAmount}

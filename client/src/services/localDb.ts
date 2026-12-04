@@ -90,6 +90,27 @@ class LocalDb {
     });
   }
 
+  /**
+   * Batch-writes multiple items in a single IndexedDB transaction (optionally clearing first).
+   * Avoids opening N sequential readwrite transactions that stall the UI thread.
+   */
+  async putMany<T>(storeName: string, items: T[], replace = false): Promise<void> {
+    const db = await this.initDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      if (replace) {
+        store.clear();
+      }
+      for (const item of items) {
+        store.put(item);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
   async deleteItem(storeName: string, id: string): Promise<void> {
     const db = await this.initDb();
     return new Promise((resolve, reject) => {

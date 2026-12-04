@@ -502,8 +502,9 @@ export default function ExpensesPage() {
             </label>
             <input
               type="number"
-              min="0.5"
-              step="0.5"
+              min="0.01"
+              step="any"
+              inputMode="decimal"
               required
               placeholder="0.00"
               value={amount}

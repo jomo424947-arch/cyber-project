@@ -63,10 +63,11 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
       .catch(() => setActiveShift(null));
   };
 
+  const shouldManageShift = currentShift === undefined;
+
   useEffect(() => {
     let mounted = true;
     let lastShiftFetchAt = 0;
-    const shouldManageShift = currentShift === undefined;
     const fetchShift = (force = false) => {
       if (!shouldManageShift) return;
       const now = Date.now();
@@ -102,7 +103,7 @@ export function Layout({ title, subtitle, actions, children, currentShift }: Lay
       window.removeEventListener('focus', handleFocus);
       clearInterval(interval);
     };
-  }, [refreshActivationStatus, currentShift]);
+  }, [refreshActivationStatus, shouldManageShift]);
 
   const handleLogout = async () => {
     setShowMoreMenu(false);

@@ -15,6 +15,8 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
 
   const isMountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const pendingRefetchRef = useRef(false);
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
@@ -24,6 +26,12 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
 
   const run = useCallback(async () => {
     if (!isMountedRef.current) return;
+    // Coalesce overlapping background polls/SSE refreshes instead of piling up stacked API calls
+    if (inFlightRef.current) {
+      pendingRefetchRef.current = true;
+      return;
+    }
+    inFlightRef.current = true;
     const reqId = ++requestIdRef.current;
     // Only show full loading state if we don't have data yet
     if (dataRef.current === null) {
@@ -47,9 +55,14 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
             : 'Failed to load data';
       setError(msg);
     } finally {
+      inFlightRef.current = false;
       if (isMountedRef.current && reqId === requestIdRef.current) {
         setLoading(false);
         setIsRefetching(false);
+      }
+      if (isMountedRef.current && pendingRefetchRef.current) {
+        pendingRefetchRef.current = false;
+        void run();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps

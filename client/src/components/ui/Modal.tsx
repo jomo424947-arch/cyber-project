@@ -35,8 +35,7 @@ export function Modal({ open, title, onClose, children, footer, width = 480, bod
       style={{
         position: 'fixed',
         inset: 0,
-        background: 'rgba(5, 8, 16, 0.7)',
-        backdropFilter: 'blur(4px)',
+        background: 'rgba(5, 8, 16, 0.82)',
         display: 'flex',
         alignItems: isMobile ? 'flex-end' : 'center',
         justifyContent: 'center',

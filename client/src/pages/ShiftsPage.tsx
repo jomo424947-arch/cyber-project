@@ -924,7 +924,8 @@ export default function ShiftsPage() {
             <input
               type="number"
               min="0"
-              step="0.5"
+              step="any"
+              inputMode="decimal"
               required
               value={openingCash}
               onChange={(e) => setOpeningCash(Number(e.target.value))}
@@ -1063,7 +1064,8 @@ export default function ShiftsPage() {
                 <input
                   type="number"
                   min="0"
-                  step="0.5"
+                  step="any"
+                  inputMode="decimal"
                   value={closingCashInput}
                   onChange={(e) => setClosingCashInput(e.target.value)}
                   style={{
@@ -1160,8 +1162,9 @@ export default function ShiftsPage() {
             </label>
             <input
               type="number"
-              min="0.5"
-              step="0.5"
+              min="0.01"
+              step="any"
+              inputMode="decimal"
               required
               placeholder="0.00"
               value={expenseAmount}

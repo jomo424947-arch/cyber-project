@@ -42,18 +42,26 @@ export default function SessionsPage() {
   const [receiptTarget, setReceiptTarget] = useState<Session | null>(null);
 
   const { data, loading, refetch } = useAsync(
-    () => dataService.listSessions(),
-    []
+    async () => {
+      const [active, ended] = await Promise.all([
+        dataService.listSessions('active'),
+        tab === 'history' ? dataService.listSessions('ended', { limit: 300 }) : Promise.resolve<Session[]>([]),
+      ]);
+      return { active, ended };
+    },
+    [tab]
   );
 
   // Auto-poll every 15 seconds + instant SSE refresh across all LAN devices
   usePolling(refetch, 15000);
-  useKitchenEvents({ onRefresh: refetch });
+  useKitchenEvents({
+    onRefresh: refetch,
+    enableFallbackPolling: false,
+    enableVisibilityRefresh: false,
+  });
 
-  const sessions = data ?? [];
-
-  const activeSessions = sessions.filter((s) => s.status === 'active');
-  const historySessions = sessions.filter((s) => s.status === 'ended');
+  const activeSessions = data?.active ?? [];
+  const historySessions = data?.ended ?? [];
   const visible = tab === 'active' ? activeSessions : historySessions;
 
   const handleExtend = async (session: Session) => {
@@ -107,7 +115,9 @@ export default function SessionsPage() {
           {language === 'ar' ? `نشطة (${activeSessions.length})` : `Active (${activeSessions.length})`}
         </TabButton>
         <TabButton active={tab === 'history'} onClick={() => setTab('history')} isRtl={isRtl}>
-          {language === 'ar' ? `السجل (${historySessions.length})` : `History (${historySessions.length})`}
+          {language === 'ar'
+            ? (tab === 'history' ? `السجل (${historySessions.length})` : 'السجل')
+            : (tab === 'history' ? `History (${historySessions.length})` : 'History')}
         </TabButton>
       </div>
 

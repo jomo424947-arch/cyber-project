@@ -336,8 +336,12 @@ export const realService: DataService = {
 
   // ─── Sessions ─────────────────────────────────────────────────────────────
 
-  async listSessions(filter) {
-    const url = filter ? `/api/sessions?status=${filter}` : '/api/sessions';
+  async listSessions(filter, opts) {
+    const params = new URLSearchParams();
+    if (filter) params.set('status', filter);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    const url = qs ? `/api/sessions?${qs}` : '/api/sessions';
     const { data } = await http.get<ListWrap<Session>>(url);
     return data.data;
   },
@@ -408,8 +412,9 @@ export const realService: DataService = {
 
   // ─── Reservations ─────────────────────────────────────────────────────────
 
-  async listReservations() {
-    const { data } = await http.get<ListWrap<Reservation>>('/api/reservations');
+  async listReservations(status) {
+    const url = status ? `/api/reservations?status=${encodeURIComponent(status)}` : '/api/reservations';
+    const { data } = await http.get<ListWrap<Reservation>>(url);
     return data.data;
   },
   async createReservation(payload: CreateReservationPayload) {
@@ -426,8 +431,9 @@ export const realService: DataService = {
 
   // ─── Reports ─────────────────────────────────────────────────────────────
 
-  async revenueReport() {
-    const { data } = await http.get<{ data: RevenueReport }>('/api/reports/revenue');
+  async revenueReport(opts) {
+    const url = opts?.scope === 'today' ? '/api/reports/revenue?scope=today' : '/api/reports/revenue';
+    const { data } = await http.get<{ data: RevenueReport }>(url);
     return data.data;
   },
   async usageReport() {
