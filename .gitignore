@@ -25,6 +25,7 @@ build-dist/
 *.apk
 !client/public/downloads/CCMS.apk
 *.aab
+*.ipa
 *.keystore
 *.jks
 keystore.properties

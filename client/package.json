@@ -14,7 +14,9 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "electron:dev": "concurrently \"vite\" \"electron .\"",
     "dist": "npm run build && node scripts/package-server.cjs && electron-builder --config electron-builder.config.cjs && node scripts/copy-dist.cjs",
-    "dist:offline": "node scripts/build-offline.cjs"
+    "dist:offline": "node scripts/build-offline.cjs",
+    "cap:sync:ios": "npm run build && npx cap sync ios",
+    "cap:open:ios": "npx cap open ios"
   },
   "dependencies": {
     "@capacitor/core": "^8.5.0",
@@ -35,6 +37,7 @@
   "devDependencies": {
     "@capacitor/android": "^8.5.0",
     "@capacitor/cli": "^8.5.0",
+    "@capacitor/ios": "^8.5.0",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
