@@ -1,7 +1,7 @@
 -- ============================================================================
 -- CCMS — 022_tenant_settings.sql
 -- 1. Adds per-tenant staff invoice permission settings (public.tenant_settings):
---      - staff_can_adjust_invoice (default false): allow staff discount / service fee
+--      - staff_can_adjust_invoice (default true):  allow staff discount / service fee
 --      - staff_can_round_invoice  (default true):  allow staff rounding to nearest 5
 -- 2. Snapshots final segment play_mode & hourly_rate on public.invoices so
 --    historical invoice breakdowns remain 100% accurate even after device rate changes.
@@ -15,12 +15,15 @@ BEGIN;
 CREATE TABLE IF NOT EXISTS public.tenant_settings (
   id                       uuid PRIMARY KEY,
   tenant_id                uuid NOT NULL UNIQUE REFERENCES public.tenants(id) ON DELETE CASCADE,
-  staff_can_adjust_invoice boolean NOT NULL DEFAULT false,
+  staff_can_adjust_invoice boolean NOT NULL DEFAULT true,
   staff_can_round_invoice  boolean NOT NULL DEFAULT true,
   updated_by               uuid REFERENCES public.users(id) ON DELETE SET NULL,
   created_at               timestamptz NOT NULL DEFAULT now(),
   updated_at               timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.tenant_settings
+  ALTER COLUMN staff_can_adjust_invoice SET DEFAULT true;
 
 CREATE INDEX IF NOT EXISTS idx_tenant_settings_tenant
   ON public.tenant_settings(tenant_id);

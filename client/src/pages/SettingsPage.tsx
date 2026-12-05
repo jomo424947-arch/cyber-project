@@ -1305,8 +1305,8 @@ function StaffPermissionsSection() {
         {renderToggleRow({
           title: isAr ? 'السماح للموظف بإضافة خصم أو رسوم خدمة' : 'Allow Staff to Apply Discounts & Service Fees',
           description: isAr
-            ? 'الافتراضي (مغلق): لا يستطيع الموظف عمل خصم أو إضافة رسوم خدمة أو تعديل مبلغ الفاتورة إلا إذا قمت بتفعيل هذا الزر. المدير دائماً مسموح له.'
-            : 'Default (Locked): Staff cannot apply discounts or add service fees unless enabled here. Admins always retain full access.',
+            ? 'الافتراضي (مفتوح): يتيح للموظف إضافة خصم أو رسوم خدمة على الفاتورة. يمكنك إغلاقه في أي وقت ليصبح للمدير فقط.'
+            : 'Default (Enabled): Lets staff apply discounts or service fees on invoices. You can disable it anytime to restrict access to admins only.',
           checked: settings.staff_can_adjust_invoice,
           activeBadge: isAr ? 'مفتوح للموظفين' : 'Allowed for Staff',
           inactiveBadge: isAr ? 'مغلق (للمدير فقط)' : 'Locked (Admin Only)',

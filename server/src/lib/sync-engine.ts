@@ -1757,8 +1757,8 @@ function applyCloudSnapshotToSqlite(
         execPreparedSafe(stmt, [
           rowId,
           tenantId,
-          ts.staff_can_adjust_invoice ? 1 : 0,
-          ts.staff_can_round_invoice === false ? 0 : 1,
+          ts.staff_can_adjust_invoice === false || ts.staff_can_adjust_invoice === 0 ? 0 : 1,
+          ts.staff_can_round_invoice === false || ts.staff_can_round_invoice === 0 ? 0 : 1,
           ts.updated_by || null,
           ts.created_at || nowIso,
           ts.updated_at || nowIso,

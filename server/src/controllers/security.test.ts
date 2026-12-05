@@ -429,17 +429,16 @@ describe('Phase 5 — Accounting Timezone, Closed Period Lock & Shift Ownership'
         user: { id: `${role}-1`, email: `${role}@cafe.com`, role, tenant_id: 'tenant-1' },
       }) as unknown as Request;
 
-    // 1. Default (no row => staff_can_adjust_invoice=false, staff_can_round_invoice=true):
-    //    - Staff discount is REJECTED
+    // 1. Default (no row => staff_can_adjust_invoice=true, staff_can_round_invoice=true):
+    //    - Staff discount & service fee are ALLOWED by default (advance to assertPeriodNotClosed)
     await expect(endSession(makeReq('staff', { discount_type: 'fixed', discount_value: 2 }), res)).rejects.toThrow(
-      /غير مسموح للموظف بإضافة خصم أو رسوم خدمة/
+      /Financial period .* is closed/
     );
-    //    - Staff service fee is REJECTED
     await expect(endSession(makeReq('staff', { service_fee: 10 }), res)).rejects.toThrow(
-      /غير مسموح للموظف بإضافة خصم أو رسوم خدمة/
+      /Financial period .* is closed/
     );
     await expect(endSession(makeReq('staff', { service_rate: 12 }), res)).rejects.toThrow(
-      /غير مسموح للموظف بإضافة خصم أو رسوم خدمة/
+      /Financial period .* is closed/
     );
     //    - Staff manual rounding_delta without rounding_mode is REJECTED
     await expect(endSession(makeReq('staff', { rounding_delta: -3 }), res)).rejects.toThrow(
@@ -452,28 +451,33 @@ describe('Phase 5 — Accounting Timezone, Closed Period Lock & Shift Ownership'
     await expect(endSession(makeReq('staff', { rounding_mode: 'up' }), res)).rejects.toThrow(
       /Financial period .* is closed/
     );
-    //    - Admin is ALWAYS allowed to discount & add service fee even when staff setting is off
-    await expect(
-      endSession(makeReq('admin', { discount_type: 'fixed', discount_value: 5, service_fee: 10 }), res)
-    ).rejects.toThrow(/Financial period .* is closed/);
+    //    - Waiter role is ALWAYS rejected even when staff permissions are enabled by default
+    await expect(endSession(makeReq('waiter', { discount_type: 'fixed', discount_value: 2 }), res)).rejects.toThrow(
+      'Only admins and authorized staff can apply discounts or service fees'
+    );
 
-    // 2. When admin enables staff_can_adjust_invoice=true and disables staff_can_round_invoice=false:
-    mockTenantSettingsRow = { staff_can_adjust_invoice: true, staff_can_round_invoice: false };
-    //    - Staff discount & service fee now PASS permission gate (advance to assertPeriodNotClosed)
-    await expect(
-      endSession(makeReq('staff', { discount_type: 'fixed', discount_value: 2, service_fee: 5 }), res)
-    ).rejects.toThrow(/Financial period .* is closed/);
+    // 2. When admin disables staff_can_adjust_invoice=false and disables staff_can_round_invoice=false:
+    mockTenantSettingsRow = { staff_can_adjust_invoice: false, staff_can_round_invoice: false };
+    //    - Staff discount & service fee are now REJECTED
+    await expect(endSession(makeReq('staff', { discount_type: 'fixed', discount_value: 2 }), res)).rejects.toThrow(
+      /غير مسموح للموظف بإضافة خصم أو رسوم خدمة/
+    );
+    await expect(endSession(makeReq('staff', { service_fee: 10 }), res)).rejects.toThrow(
+      /غير مسموح للموظف بإضافة خصم أو رسوم خدمة/
+    );
+    await expect(endSession(makeReq('staff', { service_rate: 12 }), res)).rejects.toThrow(
+      /غير مسموح للموظف بإضافة خصم أو رسوم خدمة/
+    );
     //    - Staff rounding_mode is now REJECTED
     await expect(endSession(makeReq('staff', { rounding_mode: 'down' }), res)).rejects.toThrow(
       /غير مسموح للموظف بتقريب الفاتورة/
     );
-    //    - Admin rounding is STILL allowed
+    //    - Admin is ALWAYS allowed to discount, add service fee, and round even when staff settings are off
+    await expect(
+      endSession(makeReq('admin', { discount_type: 'fixed', discount_value: 5, service_fee: 10 }), res)
+    ).rejects.toThrow(/Financial period .* is closed/);
     await expect(endSession(makeReq('admin', { rounding_mode: 'up' }), res)).rejects.toThrow(
       /Financial period .* is closed/
-    );
-    //    - Waiter role is ALWAYS rejected even when staff permissions are enabled
-    await expect(endSession(makeReq('waiter', { discount_type: 'fixed', discount_value: 2 }), res)).rejects.toThrow(
-      'Only admins and authorized staff can apply discounts or service fees'
     );
 
     // 3. Non-admin cannot update tenant_settings

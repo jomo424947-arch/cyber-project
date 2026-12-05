@@ -7,7 +7,7 @@ export interface TenantSettings {
 }
 
 export const DEFAULT_TENANT_SETTINGS: TenantSettings = {
-  staff_can_adjust_invoice: false,
+  staff_can_adjust_invoice: true,
   staff_can_round_invoice: true,
   updated_at: null,
 };
@@ -16,8 +16,8 @@ export const DEFAULT_TENANT_SETTINGS: TenantSettings = {
  * Loads per-tenant operational settings directly from the active DB (Supabase or SQLite).
  * Always falls back cleanly to DEFAULT_TENANT_SETTINGS if no row exists yet or the table
  * has not been migrated yet:
- *   - staff_can_adjust_invoice: false (fail-closed: staff cannot apply discounts/service fees unless enabled)
- *   - staff_can_round_invoice:  true  (enabled by default: staff can round to nearest 5 unless admin disables it)
+ *   - staff_can_adjust_invoice: true (enabled by default: staff can apply discounts/service fees unless admin disables it)
+ *   - staff_can_round_invoice:  true (enabled by default: staff can round to nearest 5 unless admin disables it)
  */
 export async function getTenantSettingsForTenant(tenantId: string | null | undefined): Promise<TenantSettings> {
   if (!tenantId) {
@@ -51,7 +51,9 @@ export async function getTenantSettingsForTenant(tenantId: string | null | undef
     }
 
     return {
-      staff_can_adjust_invoice: Boolean(row.staff_can_adjust_invoice),
+      staff_can_adjust_invoice: row.staff_can_adjust_invoice === undefined || row.staff_can_adjust_invoice === null
+        ? DEFAULT_TENANT_SETTINGS.staff_can_adjust_invoice
+        : Boolean(row.staff_can_adjust_invoice),
       staff_can_round_invoice: row.staff_can_round_invoice === undefined || row.staff_can_round_invoice === null
         ? DEFAULT_TENANT_SETTINGS.staff_can_round_invoice
         : Boolean(row.staff_can_round_invoice),

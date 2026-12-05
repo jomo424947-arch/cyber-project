@@ -3,7 +3,7 @@ import { dataService } from '../services';
 import type { TenantSettings } from '../types';
 
 export const DEFAULT_TENANT_SETTINGS: TenantSettings = {
-  staff_can_adjust_invoice: false,
+  staff_can_adjust_invoice: true,
   staff_can_round_invoice: true,
   updated_at: null,
 };

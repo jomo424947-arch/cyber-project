@@ -108,10 +108,13 @@ export async function updateTenantSettings(req: Request, res: Response) {
 
   res.json({
     data: {
-      staff_can_adjust_invoice: Boolean(savedRow?.staff_can_adjust_invoice ?? nextAdjust),
+      staff_can_adjust_invoice:
+        savedRow?.staff_can_adjust_invoice === undefined || savedRow?.staff_can_adjust_invoice === null
+          ? nextAdjust
+          : Boolean(savedRow.staff_can_adjust_invoice),
       staff_can_round_invoice:
         savedRow?.staff_can_round_invoice === undefined || savedRow?.staff_can_round_invoice === null
-          ? DEFAULT_TENANT_SETTINGS.staff_can_round_invoice
+          ? nextRound
           : Boolean(savedRow.staff_can_round_invoice),
       updated_at: savedRow?.updated_at ?? nowIso,
     },

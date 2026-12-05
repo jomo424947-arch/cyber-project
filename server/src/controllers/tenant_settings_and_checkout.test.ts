@@ -53,7 +53,7 @@ describe('End-to-End SQLite Suite — Tenant Settings, Nearest-5 Rounding & Sing
     );
   });
 
-  it('returns default tenant settings (adjust=false, round=true), persists admin updates in SQLite, and queues sync', async () => {
+  it('returns default tenant settings (adjust=true, round=true), persists admin updates in SQLite, and queues sync', async () => {
     const staffReq = {
       user: { id: staffId, email: 'staff@test.local', role: 'staff', tenant_id: tenantId },
     } as unknown as Request;
@@ -62,19 +62,19 @@ describe('End-to-End SQLite Suite — Tenant Settings, Nearest-5 Rounding & Sing
     const r1 = createRes();
     await getTenantSettings(staffReq, r1.res);
     expect(r1.getPayload().data).toMatchObject({
-      staff_can_adjust_invoice: false,
+      staff_can_adjust_invoice: true,
       staff_can_round_invoice: true,
     });
 
-    // 2. Admin enables adjustments and disables rounding (INSERT path)
+    // 2. Admin disables adjustments and rounding (INSERT path)
     const adminPut1 = {
       user: { id: adminId, email: 'admin@test.local', role: 'admin', tenant_id: tenantId },
-      body: { staff_can_adjust_invoice: true, staff_can_round_invoice: false },
+      body: { staff_can_adjust_invoice: false, staff_can_round_invoice: false },
     } as unknown as Request;
     const r2 = createRes();
     await updateTenantSettings(adminPut1, r2.res);
     expect(r2.getPayload().data).toMatchObject({
-      staff_can_adjust_invoice: true,
+      staff_can_adjust_invoice: false,
       staff_can_round_invoice: false,
     });
 
@@ -82,7 +82,7 @@ describe('End-to-End SQLite Suite — Tenant Settings, Nearest-5 Rounding & Sing
     const r3 = createRes();
     await getTenantSettings(staffReq, r3.res);
     expect(r3.getPayload().data).toMatchObject({
-      staff_can_adjust_invoice: true,
+      staff_can_adjust_invoice: false,
       staff_can_round_invoice: false,
     });
 
@@ -94,7 +94,7 @@ describe('End-to-End SQLite Suite — Tenant Settings, Nearest-5 Rounding & Sing
     const r4 = createRes();
     await updateTenantSettings(adminPut2, r4.res);
     expect(r4.getPayload().data).toMatchObject({
-      staff_can_adjust_invoice: true,
+      staff_can_adjust_invoice: false,
       staff_can_round_invoice: true,
     });
 
@@ -137,7 +137,16 @@ describe('End-to-End SQLite Suite — Tenant Settings, Nearest-5 Rounding & Sing
     const multiStart24MinAgo = new Date(Date.now() - 24 * 60_000).toISOString();
     db.run(`UPDATE sessions SET started_at = ? WHERE id = ?`, [multiStart24MinAgo, sessionId]);
 
-    // Staff tries to add a discount (must fail with default settings)
+    // Admin disables staff invoice adjustments; staff trying to add a discount must then fail
+    const disableRes = createRes();
+    await updateTenantSettings(
+      {
+        user: { id: adminId, email: 'admin@test.local', role: 'admin', tenant_id: tenantId },
+        body: { staff_can_adjust_invoice: false },
+      } as unknown as Request,
+      disableRes.res
+    );
+
     const blockedRes = createRes();
     await expect(
       endSession(

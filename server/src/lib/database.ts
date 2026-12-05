@@ -570,7 +570,7 @@ CREATE TABLE IF NOT EXISTS app_settings_cache (
 CREATE TABLE IF NOT EXISTS tenant_settings (
   id                       TEXT PRIMARY KEY,
   tenant_id                TEXT NOT NULL UNIQUE,
-  staff_can_adjust_invoice INTEGER NOT NULL DEFAULT 0,
+  staff_can_adjust_invoice INTEGER NOT NULL DEFAULT 1,
   staff_can_round_invoice  INTEGER NOT NULL DEFAULT 1,
   updated_by               TEXT REFERENCES users(id),
   created_at               TEXT NOT NULL DEFAULT (datetime('now')),
@@ -1701,7 +1701,7 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
       CREATE TABLE IF NOT EXISTS tenant_settings (
         id                       TEXT PRIMARY KEY,
         tenant_id                TEXT NOT NULL UNIQUE,
-        staff_can_adjust_invoice INTEGER NOT NULL DEFAULT 0,
+        staff_can_adjust_invoice INTEGER NOT NULL DEFAULT 1,
         staff_can_round_invoice  INTEGER NOT NULL DEFAULT 1,
         updated_by               TEXT REFERENCES users(id),
         created_at               TEXT NOT NULL DEFAULT (datetime('now')),
