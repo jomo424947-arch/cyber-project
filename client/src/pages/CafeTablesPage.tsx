@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { LoadingSpinner } from '../components/ui/LoadingSpinner';
 import { EmptyState } from '../components/ui/EmptyState';
@@ -68,6 +68,7 @@ export default function CafeTablesPage() {
   const [checkoutShowQrZoom, setCheckoutShowQrZoom] = useState(false);
   const [checkoutNotes, setCheckoutNotes] = useState('');
   const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const checkoutSubmittingRef = useRef(false);
 
   // Discount state (percentage & fixed amount inputs)
   const [checkoutDiscountType, setCheckoutDiscountType] = useState<'none' | 'percentage' | 'fixed'>('none');
@@ -253,7 +254,11 @@ export default function CafeTablesPage() {
 
   // Checkout and close table session
   const handleCheckoutTable = async () => {
+    if (checkoutSubmittingRef.current) return;
     if (!checkoutTable?.active_session?.id) return;
+    const sessionId = checkoutTable.active_session.id;
+    const tableNum = checkoutTable.table_number;
+    checkoutSubmittingRef.current = true;
     setCheckoutLoading(true);
     try {
       const activeOrders = checkoutOrders ?? ((checkoutTable.active_session as any)?.orders || []);
@@ -301,7 +306,7 @@ export default function CafeTablesPage() {
         finalNotes = finalNotes ? `${finalNotes} | [${refLabel}: ${checkoutPaymentRef.trim()}]` : `[${refLabel}: ${checkoutPaymentRef.trim()}]`;
       }
 
-      await dataService.endSession(checkoutTable.active_session.id, {
+      await dataService.endSession(sessionId, {
         ended_at: new Date().toISOString(),
         mark_paid: checkoutMarkPaid,
         payment_method: checkoutPaymentMethod,
@@ -314,12 +319,21 @@ export default function CafeTablesPage() {
         notes: finalNotes || undefined,
       });
 
-      toast(language === 'ar' ? `تم تحصيل فاتورة طاولة #${checkoutTable.table_number} وإخلاؤها بنجاح` : `Table #${checkoutTable.table_number} settled & released`, 'success');
+      toast(language === 'ar' ? `تم تحصيل فاتورة طاولة #${tableNum} وإخلاؤها بنجاح` : `Table #${tableNum} settled & released`, 'success');
       resetCheckoutState();
       refetch();
-    } catch (err) {
-      toast(apiErrorMessage(err, 'Failed to settle table order'), 'error');
+    } catch (err: any) {
+      const errCode = err?.response?.data?.error?.code;
+      const errMessage = apiErrorMessage(err, 'Failed to settle table order');
+      if (errCode === 'SESSION_ENDED' || /session already ended/i.test(errMessage)) {
+        toast(language === 'ar' ? `تم تحصيل فاتورة طاولة #${tableNum} وإخلاؤها بنجاح` : `Table #${tableNum} settled & released`, 'success');
+        resetCheckoutState();
+        refetch();
+        return;
+      }
+      toast(errMessage, 'error');
     } finally {
+      checkoutSubmittingRef.current = false;
       setCheckoutLoading(false);
     }
   };

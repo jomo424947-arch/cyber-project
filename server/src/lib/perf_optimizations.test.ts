@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type { Request, Response } from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -8,6 +9,7 @@ import {
   getDbPath,
   pruneSyncedQueue,
 } from './database';
+import { listDevices } from '../controllers/devices.controller';
 import {
   generateEd25519KeyPair,
   signLicensePayload,
@@ -176,6 +178,53 @@ describe('Performance Optimizations & Regression Safeguards', () => {
       expect(remainingDone).toBe(100);
       expect(remainingPending).toBe(5);
     } finally {
+      resetDatabaseForTest();
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { }
+    }
+  });
+
+  it('listDevices computes has_session_history via fast DISTINCT SQL query with strict tenant isolation', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccms-listdev-'));
+    const prevOffline = process.env.OFFLINE_MODE;
+    try {
+      process.env.OFFLINE_MODE = 'true';
+      process.env.CCMS_DB_DIR = tmpDir;
+      resetDatabaseForTest();
+      const db = await initDatabase();
+
+      const tenantA = 'tenant-listdev-a';
+      const tenantB = 'tenant-listdev-b';
+
+      db.run(`INSERT INTO devices (id, name, type, status, archived, tenant_id) VALUES ('dev-a-1', 'PC 1', 'pc', 'available', 0, '${tenantA}')`);
+      db.run(`INSERT INTO devices (id, name, type, status, archived, tenant_id) VALUES ('dev-a-2', 'PC 2', 'pc', 'available', 0, '${tenantA}')`);
+      db.run(`INSERT INTO devices (id, name, type, status, archived, tenant_id) VALUES ('dev-a-10', 'PC 10', 'pc', 'available', 0, '${tenantA}')`);
+
+      // Multiple historical sessions on dev-a-1 for tenantA
+      for (let i = 0; i < 15; i++) {
+        db.run(`INSERT INTO sessions (id, device_id, started_at, status, tenant_id) VALUES ('s-a-${i}', 'dev-a-1', datetime('now', '-${i + 1} hours'), 'ended', '${tenantA}')`);
+      }
+      // Session referencing dev-a-2 under a DIFFERENT tenant must NOT leak into tenantA
+      db.run(`INSERT INTO sessions (id, device_id, started_at, status, tenant_id) VALUES ('s-b-foreign', 'dev-a-2', datetime('now', '-1 hours'), 'ended', '${tenantB}')`);
+
+      let payload: any = null;
+      const req = {
+        user: { id: 'u1', email: 'a@b.c', role: 'admin', tenant_id: tenantA },
+        query: {},
+      } as unknown as Request;
+      const res = {
+        json: vi.fn().mockImplementation((d) => { payload = d; return res; }),
+      } as unknown as Response;
+
+      await listDevices(req, res);
+
+      expect(payload?.data?.map((d: any) => d.name)).toEqual(['PC 1', 'PC 2', 'PC 10']);
+      const byId = Object.fromEntries(payload.data.map((d: any) => [d.id, d]));
+      expect(byId['dev-a-1'].has_session_history).toBe(true);
+      expect(byId['dev-a-2'].has_session_history).toBe(false);
+      expect(byId['dev-a-10'].has_session_history).toBe(false);
+    } finally {
+      if (prevOffline === undefined) delete process.env.OFFLINE_MODE;
+      else process.env.OFFLINE_MODE = prevOffline;
       resetDatabaseForTest();
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { }
     }

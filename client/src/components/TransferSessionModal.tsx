@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Modal } from './ui/Modal';
 import { Button } from './ui/Button';
 import { LoadingSpinner } from './ui/LoadingSpinner';
@@ -29,6 +29,7 @@ export function TransferSessionModal({
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   // Session Type State for Transfer
@@ -114,6 +115,7 @@ export function TransferSessionModal({
   const canSubmit = isChangingPlayModeOnly || isTransferringDevice || isChangingSessionType || isChangingDuration;
 
   const handleTransfer = async () => {
+    if (submittingRef.current) return;
     if (!canSubmit) {
       setErrorMsg(language === 'ar' ? 'يرجى اختيار جهاز هدف أو تعديل نوع الجلسة أو نمط اللعب' : 'Please select target device or adjust session settings');
       return;
@@ -124,19 +126,49 @@ export function TransferSessionModal({
       return;
     }
 
+    const desiredDeviceId = selectedDeviceId || session.device_id;
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorMsg('');
     try {
       await dataService.transferSession(session.id, {
-        target_device_id: selectedDeviceId || session.device_id,
+        target_device_id: desiredDeviceId,
         play_mode: playMode,
         session_type: sessionType,
         duration_minutes: sessionType === 'fixed' ? (parseInt(durationMinutes, 10) || 60) : undefined,
       });
       onDone();
     } catch (err: any) {
-      setErrorMsg(apiErrorMessage(err, language === 'ar' ? 'فشل تحويل الجلسة' : 'Could not transfer session'));
+      const errCode = err?.response?.data?.error?.code;
+      const errMessage = apiErrorMessage(err, language === 'ar' ? 'فشل تحويل الجلسة' : 'Could not transfer session');
+
+      // Self-heal if server already applied the transfer / ended the session on an earlier attempt
+      if (errCode === 'SESSION_ENDED' || errCode === 'SESSION_CONFLICT') {
+        onDone();
+        return;
+      }
+
+      if (!err?.response || errMessage.includes('لم يتم تغيير الجهاز أو نمط اللعب')) {
+        try {
+          const activeList = await dataService.listSessions('active');
+          const live = activeList.find((s) => s.id === session.id);
+          const alreadyApplied =
+            !live ||
+            (live.device_id === desiredDeviceId &&
+              live.play_mode === playMode &&
+              live.session_type === sessionType);
+          if (alreadyApplied) {
+            onDone();
+            return;
+          }
+        } catch {
+          // Ignore verification error and show original error message
+        }
+      }
+
+      setErrorMsg(errMessage);
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

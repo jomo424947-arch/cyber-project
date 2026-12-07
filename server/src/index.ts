@@ -174,6 +174,13 @@ app.use(licenseCheck);
 // Health check.
 app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'ccms-api' }));
 
+// Prevent Chromium/Electron HTTP disk caching of live operational API responses
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
+
 // API route groups.
 app.use('/api/auth', authRoutes);
 app.use('/api/devices', deviceRoutes);

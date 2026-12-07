@@ -1,13 +1,30 @@
 import type { DataService } from './api';
 import { realService } from './real/realService';
 import { localDb } from './localDb';
+import { getApiBaseUrl, isLocalNetworkHost } from './http';
 import type { Device, Session } from '../types';
 
-function isNetworkFailure(err: any): boolean {
+function isLocalApiHost(): boolean {
+  const base = getApiBaseUrl();
+  if (!base) {
+    return typeof window !== 'undefined' && isLocalNetworkHost(window.location.hostname);
+  }
+  try {
+    return isLocalNetworkHost(new URL(base).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function shouldFallbackToIndexedDb(err: any): boolean {
   if (!err) return false;
-  // HTTP responses (401, 402, 403, 404, 500, etc.) are server errors, NOT offline network failures
+  // HTTP responses (401, 402, 403, 404, 409, 500, etc.) are server errors, NOT offline disconnects
   if (err.response) return false;
-  return err.code === 'ERR_NETWORK' || err.code === 'ECONNABORTED' || !err.response;
+  // NEVER silently serve stale IndexedDB data on request timeout (ECONNABORTED) or against
+  // the local embedded Desktop/LAN Express server (SQLite IS already the offline source of truth).
+  if (err.code === 'ECONNABORTED') return false;
+  if (isLocalApiHost()) return false;
+  return err.code === 'ERR_NETWORK' || (typeof navigator !== 'undefined' && navigator.onLine === false);
 }
 
 export const offlineFirstService: DataService = {
@@ -20,7 +37,7 @@ export const offlineFirstService: DataService = {
       void localDb.putMany('devices', devices, true).catch(() => {});
       return devices;
     } catch (err) {
-      if (!isNetworkFailure(err)) throw err;
+      if (!shouldFallbackToIndexedDb(err)) throw err;
       return localDb.getAll<Device>('devices');
     }
   },
@@ -28,12 +45,17 @@ export const offlineFirstService: DataService = {
   async listSessions(filter, opts) {
     try {
       const sessions = await realService.listSessions(filter, opts);
-      // Persist to IndexedDB in a single non-blocking background transaction (cap cached history to 200 rows)
-      const toCache = sessions.length > 200 ? sessions.slice(0, 200) : sessions;
-      void localDb.putMany('sessions', toCache, !filter && !opts?.limit).catch(() => {});
+      // Persist to IndexedDB in a single non-blocking background transaction.
+      // When listing 'active' sessions, prune any stale cached 'active' rows so ghost sessions never linger.
+      if (filter === 'active') {
+        void localDb.reconcileActiveSessions(sessions).catch(() => {});
+      } else {
+        const toCache = sessions.length > 200 ? sessions.slice(0, 200) : sessions;
+        void localDb.putMany('sessions', toCache, !filter && !opts?.limit).catch(() => {});
+      }
       return sessions;
     } catch (err) {
-      if (!isNetworkFailure(err)) throw err;
+      if (!shouldFallbackToIndexedDb(err)) throw err;
       const all = await localDb.getAll<Session>('sessions');
       if (!filter) return all;
       return all.filter((s) => s.status === filter);
@@ -47,12 +69,19 @@ export const offlineFirstService: DataService = {
   },
 
   async endSession(id, payload) {
-    const res = await realService.endSession(id, payload);
-    void Promise.all([
-      localDb.setItem('sessions', res.session),
-      localDb.setItem('invoices', res.invoice),
-    ]).catch(() => {});
-    return res;
+    try {
+      const res = await realService.endSession(id, payload);
+      void Promise.all([
+        localDb.setItem('sessions', res.session),
+        localDb.setItem('invoices', res.invoice),
+      ]).catch(() => {});
+      return res;
+    } catch (err: any) {
+      if (err?.response?.data?.error?.code === 'SESSION_ENDED') {
+        void localDb.markSessionEnded(id).catch(() => {});
+      }
+      throw err;
+    }
   },
 
   async transferSession(id, payload) {

@@ -321,6 +321,19 @@ http.interceptors.response.use(
     ) {
       originalRequest._retry = true;
 
+      const replayOriginalWithFreshToken = () => {
+        const freshToken = getStoredAuthToken();
+        if (freshToken) {
+          if (originalRequest.headers && typeof (originalRequest.headers as any).set === 'function') {
+            (originalRequest.headers as any).set('Authorization', `Bearer ${freshToken}`);
+          } else {
+            originalRequest.headers = originalRequest.headers || ({} as any);
+            originalRequest.headers['Authorization'] = `Bearer ${freshToken}`;
+          }
+        }
+        return http(originalRequest);
+      };
+
       if (!isRefreshing) {
         isRefreshing = true;
         try {
@@ -338,6 +351,7 @@ http.interceptors.response.use(
 
           isRefreshing = false;
           onRefreshComplete(true);
+          return replayOriginalWithFreshToken();
         } catch {
           isRefreshing = false;
           clearStoredTokens();
@@ -350,11 +364,7 @@ http.interceptors.response.use(
       return new Promise((resolve, reject) => {
         refreshSubscribers.push((ok: boolean) => {
           if (ok) {
-            const freshToken = getStoredAuthToken();
-            if (freshToken) {
-              originalRequest.headers['Authorization'] = `Bearer ${freshToken}`;
-            }
-            resolve(http(originalRequest));
+            resolve(replayOriginalWithFreshToken());
           } else {
             reject(error);
           }

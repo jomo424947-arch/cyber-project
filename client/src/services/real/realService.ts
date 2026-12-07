@@ -354,7 +354,7 @@ export const realService: DataService = {
     const { data } = await http.post<{
       data: Session;
       invoice: Invoice;
-    }>(`/api/sessions/${id}/end`, payload);
+    }>(`/api/sessions/${id}/end`, payload, { timeout: 30000 });
     return { session: data.data, invoice: data.invoice };
   },
   async updateSession(id, patch) {
@@ -362,7 +362,9 @@ export const realService: DataService = {
     return data.data;
   },
   async transferSession(id, payload) {
-    const { data } = await http.post<{ data: Session; transfer: any }>(`/api/sessions/${id}/transfer`, payload);
+    const { data } = await http.post<{ data: Session; transfer: any }>(`/api/sessions/${id}/transfer`, payload, {
+      timeout: 30000,
+    });
     return { session: data.data, transfer: data.transfer };
   },
   async listSessionTransfers(id) {

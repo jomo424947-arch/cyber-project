@@ -111,6 +111,57 @@ class LocalDb {
     });
   }
 
+  /**
+   * Reconciles cached 'active' sessions against the authoritative active list from the server.
+   * Removes any stale cached sessions still marked 'active' that are no longer active on the server,
+   * while preserving cached ended history and upserting all current active sessions in one transaction.
+   */
+  async reconcileActiveSessions<T extends { id: string; status?: string }>(activeSessions: T[]): Promise<void> {
+    const db = await this.initDb();
+    const activeIds = new Set(activeSessions.map((s) => s.id));
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('sessions', 'readwrite');
+      const store = tx.objectStore('sessions');
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const val = cursor.value as { id?: string; status?: string };
+          if (val?.status === 'active' && val.id && !activeIds.has(val.id)) {
+            cursor.delete();
+          }
+          cursor.continue();
+        } else {
+          for (const item of activeSessions) {
+            store.put(item);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  /** Marks a cached session as ended so offline fallback never resurrects a closed session. */
+  async markSessionEnded(id: string): Promise<void> {
+    const db = await this.initDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('sessions', 'readwrite');
+      const store = tx.objectStore('sessions');
+      const getReq = store.get(id);
+      getReq.onsuccess = () => {
+        const existing = getReq.result;
+        if (existing) {
+          store.put({ ...existing, status: 'ended' });
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
   async deleteItem(storeName: string, id: string): Promise<void> {
     const db = await this.initDb();
     return new Promise((resolve, reject) => {

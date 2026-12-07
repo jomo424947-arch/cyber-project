@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
-import { initDatabase, getDb } from './database';
+import { initDatabase, getDb, setSuppressSave, isSaveSuppressed, withSqliteTransaction } from './database';
 import { 
   localDb, 
   incrementShiftRevenueAtomic, 
@@ -279,6 +279,136 @@ describe('Data Integrity & Concurrency Operations', () => {
         .select('*')
         .or('name"; DROP TABLE devices;--.eq.foo');
       expect(badOrErr).toBeTruthy();
+    });
+  });
+
+  describe('6. Synced Flag Guard & Serialized SQLite Transactions', () => {
+    it('automatically resets synced = 0 on localDb.update so cloud pulls cannot overwrite unpushed mutations', async () => {
+      const db = getDb();
+      db.run(`DELETE FROM sessions;`);
+      db.run(`DELETE FROM sync_queue;`);
+
+      const sessionId = 'sess-synced-guard-1';
+      db.run(
+        `INSERT INTO sessions (id, device_id, started_at, status, play_mode, session_type, tenant_id, synced)
+         VALUES (?, 'dev-guard-1', datetime('now', '-10 minutes'), 'active', 'single', 'open', ?, 1)`,
+        [sessionId, testTenantId]
+      );
+
+      expect(isLocalRecordPendingSync('sessions', sessionId)).toBe(false);
+
+      const { error } = await localDb
+        .from('sessions')
+        .update({ play_mode: 'multiplayer' })
+        .eq('id', sessionId)
+        .eq('tenant_id', testTenantId);
+      expect(error).toBeNull();
+
+      // Verify synced column flipped to 0
+      const res = db.exec(`SELECT play_mode, synced FROM sessions WHERE id = '${sessionId}'`);
+      expect(res[0]?.values[0]?.[0]).toBe('multiplayer');
+      expect(res[0]?.values[0]?.[1]).toBe(0);
+
+      // Even if sync_queue loses or quarantines the entry, synced=0 still protects local state
+      db.run(`DELETE FROM sync_queue`);
+      expect(isLocalRecordPendingSync('sessions', sessionId)).toBe(true);
+    });
+
+    it('reference-counts setSuppressSave so nested suppressors never release prematurely', () => {
+      expect(isSaveSuppressed()).toBe(false);
+      setSuppressSave(true);
+      setSuppressSave(true);
+      expect(isSaveSuppressed()).toBe(true);
+
+      setSuppressSave(false);
+      expect(isSaveSuppressed()).toBe(true);
+
+      setSuppressSave(false);
+      expect(isSaveSuppressed()).toBe(false);
+
+      // Extra release clamps cleanly at 0
+      setSuppressSave(false);
+      expect(isSaveSuppressed()).toBe(false);
+    });
+
+    it('serializes concurrent withSqliteTransaction calls and recovers cleanly after a rollback', async () => {
+      const db = getDb();
+      const trace: string[] = [];
+
+      const tx1 = withSqliteTransaction(async () => {
+        trace.push('tx1:start');
+        db.run(`INSERT INTO devices (id, name, type, status, tenant_id) VALUES ('tx-dev-rollback', 'Will Rollback', 'pc', 'available', '${testTenantId}')`);
+        await new Promise((r) => setTimeout(r, 25));
+        trace.push('tx1:throw');
+        throw new Error('forced rollback');
+      });
+
+      const tx2 = withSqliteTransaction(async () => {
+        trace.push('tx2:start');
+        db.run(`INSERT INTO devices (id, name, type, status, tenant_id) VALUES ('tx-dev-commit', 'Will Commit', 'pc', 'available', '${testTenantId}')`);
+        await new Promise((r) => setTimeout(r, 10));
+        trace.push('tx2:end');
+        return 'ok';
+      });
+
+      const [r1, r2] = await Promise.allSettled([tx1, tx2]);
+
+      expect(r1.status).toBe('rejected');
+      expect(r2.status).toBe('fulfilled');
+      expect(trace).toEqual(['tx1:start', 'tx1:throw', 'tx2:start', 'tx2:end']);
+      expect(isSaveSuppressed()).toBe(false);
+
+      const rolledBack = db.exec(`SELECT count(*) FROM devices WHERE id = 'tx-dev-rollback'`);
+      expect(rolledBack[0].values[0][0]).toBe(0);
+
+      const committed = db.exec(`SELECT count(*) FROM devices WHERE id = 'tx-dev-commit'`);
+      expect(committed[0].values[0][0]).toBe(1);
+    });
+
+    it('serializes kitchen order RPC alongside an active withSqliteTransaction without nested-BEGIN errors', async () => {
+      const db = getDb();
+      db.run(`DELETE FROM kitchen_order_items;`);
+      db.run(`DELETE FROM kitchen_orders;`);
+      db.run(`DELETE FROM sessions;`);
+      db.run(`DELETE FROM products;`);
+      db.run(`DELETE FROM devices;`);
+
+      db.run(`INSERT INTO devices (id, name, type, status, tenant_id) VALUES ('dev-ko-tx', 'PC KO', 'pc', 'in_use', ?)`, [testTenantId]);
+      db.run(
+        `INSERT INTO sessions (id, device_id, started_at, status, play_mode, session_type, tenant_id)
+         VALUES ('sess-ko-tx', 'dev-ko-tx', datetime('now', '-5 minutes'), 'active', 'single', 'open', ?)`,
+        [testTenantId]
+      );
+      db.run(
+        `INSERT INTO products (id, name, price, stock, is_available, tenant_id)
+         VALUES ('prod-ko-tx', 'Tea', 10, 5, 1, ?)`,
+        [testTenantId]
+      );
+
+      // Run a slow async SQLite transaction concurrently with create_kitchen_order RPC
+      const slowTx = withSqliteTransaction(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        db.run(`UPDATE devices SET name = 'PC KO Updated' WHERE id = 'dev-ko-tx'`);
+        return 'tx-done';
+      });
+
+      const kitchenRpc = localDb.rpc('create_kitchen_order', {
+        p_tenant_id: testTenantId,
+        p_session_id: 'sess-ko-tx',
+        p_user_id: testUserId,
+        p_business_date: '2026-12-07',
+        p_location_label: 'PC KO',
+        p_items: [{ product_id: 'prod-ko-tx', quantity: 2 }],
+      });
+
+      const [txRes, rpcRes] = await Promise.all([slowTx, kitchenRpc]);
+      expect(txRes).toBe('tx-done');
+      expect(rpcRes.error).toBeNull();
+      expect(rpcRes.data?.order?.id).toBeTruthy();
+      expect(isSaveSuppressed()).toBe(false);
+
+      const stockRes = db.exec(`SELECT stock FROM products WHERE id = 'prod-ko-tx'`);
+      expect(stockRes[0].values[0][0]).toBe(3);
     });
   });
 });

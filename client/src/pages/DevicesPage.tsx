@@ -86,10 +86,23 @@ export default function DevicesPage() {
     );
   }, [data?.devices, excludedDeviceIds]);
 
-  const handleAction = (device: Device) => {
+  const handleAction = async (device: Device) => {
     if (device.status === 'in_use') {
       const session = activeByDevice.get(device.id);
-      if (session) setEndTarget(session);
+      if (session) {
+        setEndTarget(session);
+      } else {
+        await refetch();
+        if (confirm(`Device ${device.name} is marked "In Use" but has no active session. Reset status to "Available"?`)) {
+          try {
+            await dataService.updateDevice(device.id, { status: 'available' });
+            toast(`Reset ${device.name} to available`, 'success');
+            refetch();
+          } catch {
+            toast('Failed to reset device status', 'error');
+          }
+        }
+      }
     } else if (device.status === 'available') {
       setStartTarget(device);
     } else {

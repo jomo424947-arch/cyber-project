@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
+import { cloudSupabase } from '../lib/cloud-supabase';
+import { getDb } from '../lib/database';
 import { badRequest, forbidden, notFound } from '../lib/errors';
 import { naturalCompare } from '../lib/natural-sort';
 import { triggerImmediateSync } from '../lib/sync-engine';
@@ -26,17 +28,41 @@ export async function listDevices(req: Request, res: Response) {
   const devices = data ?? [];
   if (devices.length > 0) {
     const deviceIds = devices.map((d: any) => d.id);
-    const { data: sessionData, error: scError } = await supabase
-      .from('sessions')
-      .select('device_id')
-      .in('device_id', deviceIds)
-      .eq('tenant_id', req.user!.tenant_id);
-
     const historyMap = new Set<string>();
-    if (!scError && sessionData) {
-      sessionData.forEach((s: any) => {
-        historyMap.add(s.device_id);
-      });
+    const isOfflineMode = process.env.OFFLINE_MODE === 'true' || !cloudSupabase;
+    let usedFastDistinct = false;
+
+    if (isOfflineMode) {
+      try {
+        const db = getDb();
+        // O(distinct devices) indexed scan instead of loading tens of thousands of historical session rows into JS
+        const stmt = db.prepare(
+          'SELECT DISTINCT device_id FROM sessions WHERE tenant_id = ? AND device_id IS NOT NULL'
+        );
+        stmt.bind([req.user!.tenant_id]);
+        while (stmt.step()) {
+          const row = stmt.getAsObject();
+          if (row.device_id) historyMap.add(String(row.device_id));
+        }
+        stmt.free();
+        usedFastDistinct = true;
+      } catch {
+        // Fallback below if DB not initialized (e.g. mocked unit tests)
+      }
+    }
+
+    if (!usedFastDistinct) {
+      const { data: sessionData, error: scError } = await supabase
+        .from('sessions')
+        .select('device_id')
+        .in('device_id', deviceIds)
+        .eq('tenant_id', req.user!.tenant_id);
+
+      if (!scError && sessionData) {
+        sessionData.forEach((s: any) => {
+          historyMap.add(s.device_id);
+        });
+      }
     }
 
     const result = devices

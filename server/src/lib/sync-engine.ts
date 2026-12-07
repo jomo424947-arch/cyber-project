@@ -3,6 +3,7 @@ import {
   getDb,
   saveDatabase,
   setSuppressSave,
+  withSqliteTransaction,
   getActiveTenantId,
   getActiveTenantConfig,
   updateActiveTenantStatus,
@@ -461,7 +462,7 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       }).catch(() => ({ data: [], error: null })),
     ]);
 
-    const didMutate = applyCloudSnapshotToSqlite(db, tenantId, {
+    const didMutate = await applyCloudSnapshotToSqlite(db, tenantId, {
       users: usersRes.data,
       devices: devicesRes.data,
       customers: customersRes.data,
@@ -536,13 +537,13 @@ function sortSyncQueueItems<T extends { table_name: string; operation?: string }
   });
 }
 
-function applyCloudSnapshotToSqlite(
+async function applyCloudSnapshotToSqlite(
   db: ReturnType<typeof getDb>,
   tenantId: string,
   snap: PulledCloudSnapshot,
   wm: Record<string, string | null> = {},
   opts: { pruneCatalogTables?: boolean } = {}
-): boolean {
+): Promise<boolean> {
   const hasAnyRows =
     opts.pruneCatalogTables === true ||
     (snap.users?.length ?? 0) > 0 ||
@@ -571,7 +572,9 @@ function applyCloudSnapshotToSqlite(
     return false;
   }
 
-  // Preload all unsynced sync_queue keys once (O(1) lookup replaces 2 SQL queries per row)
+  return withSqliteTransaction(() => {
+  // Preload all unsynced sync_queue keys once inside the serialized transaction
+  // (guarantees any concurrent endSession/transferSession commit is visible before deciding skips)
   const pendingQueueKeys = new Set<string>();
   try {
     const qStmt = db.prepare('SELECT table_name, record_id FROM sync_queue WHERE synced = 0');
@@ -671,12 +674,6 @@ function applyCloudSnapshotToSqlite(
   };
 
   const nowIso = new Date().toISOString();
-
-  setSuppressSave(true);
-  let inTx = false;
-  try {
-    db.run('BEGIN IMMEDIATE;');
-    inTx = true;
 
   // 0. Process users
   const users = usersRes.data;
@@ -1174,14 +1171,14 @@ function applyCloudSnapshotToSqlite(
     try {
       db.run(
         `UPDATE devices SET status = 'in_use'
-           WHERE tenant_id = ? AND status != 'in_use'
+           WHERE tenant_id = ? AND status != 'in_use' AND synced != 0
              AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'devices' AND synced = 0)
              AND id IN (SELECT device_id FROM sessions WHERE tenant_id = ? AND status = 'active' AND device_id IS NOT NULL)`,
         [tenantId, tenantId]
       );
       db.run(
         `UPDATE devices SET status = 'available'
-           WHERE tenant_id = ? AND status = 'in_use'
+           WHERE tenant_id = ? AND status = 'in_use' AND synced != 0
              AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'devices' AND synced = 0)
              AND id NOT IN (SELECT device_id FROM sessions WHERE tenant_id = ? AND status = 'active' AND device_id IS NOT NULL)`,
         [tenantId, tenantId]
@@ -1771,18 +1768,8 @@ function applyCloudSnapshotToSqlite(
     if (maxUpdated) setLastSyncedAt('tenant_settings', tenantId, maxUpdated);
   }
 
-    db.run('COMMIT;');
-    inTx = false;
-  } catch (txErr) {
-    if (inTx) {
-      try { db.run('ROLLBACK;'); } catch { }
-    }
-    throw txErr;
-  } finally {
-    setSuppressSave(false);
-  }
-
   return appliedCount > 0;
+  }, { autoSave: false });
 }
 
 export interface RunSyncOptions {
@@ -1856,9 +1843,7 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
         _consecutiveCloudFailures = 0;
         const pushJson: any = await pushResp.json();
         let okCount = 0;
-        setSuppressSave(true);
-        db.run('BEGIN IMMEDIATE;');
-        try {
+        await withSqliteTransaction(() => {
           for (const r of pushJson.results || []) {
             const orig = itemByQueueId.get(r.queueId);
             if (r.success) {
@@ -1866,7 +1851,15 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
               db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [r.queueId]);
               if (orig && orig.operation !== 'DELETE') {
                 try {
-                  db.run(`UPDATE "${orig.table_name}" SET synced = 1, synced_at = datetime('now') WHERE "id" = ?`, [orig.record_id]);
+                  // Only mark row synced = 1 if no newer local mutation for this record was queued while push was in flight
+                  db.run(
+                    `UPDATE "${orig.table_name}" SET synced = 1, synced_at = datetime('now')
+                     WHERE "id" = ?
+                       AND NOT EXISTS (
+                         SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND synced = 0
+                       )`,
+                    [orig.record_id, orig.table_name, orig.record_id]
+                  );
                 } catch { }
               }
             } else {
@@ -1882,14 +1875,8 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
               }
             }
           }
-          db.run('COMMIT;');
           didWriteLocal = true;
-        } catch (err) {
-          try { db.run('ROLLBACK;'); } catch { }
-          throw err;
-        } finally {
-          setSuppressSave(false);
-        }
+        }, { autoSave: false });
         console.log(`[sync] Proxy pushed ${okCount}/${pushPayload.length} item(s) to ${cloudApiUrl}.`);
         if (okCount > 0) {
           pruneSyncedQueue(db, 100);
@@ -1952,7 +1939,7 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
     }
 
     if (pullJson?.data && typeof pullJson.data === 'object') {
-      const applied = applyCloudSnapshotToSqlite(db, tenantId, pullJson.data, {}, { pruneCatalogTables: true });
+      const applied = await applyCloudSnapshotToSqlite(db, tenantId, pullJson.data, {}, { pruneCatalogTables: true });
       if (applied) didWriteLocal = true;
     }
 
@@ -2024,7 +2011,7 @@ export async function syncKitchenScopeNow(timeoutMs = 2500, opts: KitchenSyncOpt
     const json: any = await resp.json();
     _lastKitchenSyncAt = Date.now();
     if (json?.data && typeof json.data === 'object') {
-      const applied = applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data, {}, { pruneCatalogTables: true });
+      const applied = await applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data, {}, { pruneCatalogTables: true });
       if (applied) {
         saveDatabase();
       }
@@ -2405,9 +2392,14 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
                 }
               } else {
                 success = true;
+                // Only mark row synced = 1 if no newer local mutation for this record was queued while push was in flight
                 db.run(
-                  `UPDATE "${tableName}" SET synced = 1, synced_at = datetime('now') WHERE "id" = ?`,
-                  [recordId]
+                  `UPDATE "${tableName}" SET synced = 1, synced_at = datetime('now')
+                   WHERE "id" = ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND synced = 0 AND id != ?
+                     )`,
+                  [recordId, tableName, recordId, queueId]
                 );
               }
             } else {

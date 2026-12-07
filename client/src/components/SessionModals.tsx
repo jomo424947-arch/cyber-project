@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Modal } from './ui/Modal';
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
@@ -61,6 +61,7 @@ export function StartSessionModal({
   const [gracePeriod, setGracePeriod] = useState('0');
   
   const [loading, setLoading] = useState(false);
+  const submittingRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [hasActiveShift, setHasActiveShift] = useState<boolean | null>(null);
 
@@ -88,6 +89,8 @@ export function StartSessionModal({
   }, [sessionType, startedAt, durationMinutes, hasCustomStart]);
 
   const submit = async () => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setLoading(true);
     setErrorMsg('');
     try {
@@ -127,6 +130,7 @@ export function StartSessionModal({
         setHasActiveShift(false);
       }
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };
@@ -367,6 +371,7 @@ export function EndSessionModal({
   const [paymentRef, setPaymentRef] = useState('');
   const [showQrZoom, setShowQrZoom] = useState(false);
   const [loading, setLoading] = useState(false);
+  const submittingRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [orders, setOrders] = useState<SessionOrder[] | null>(null);
   const [transfers, setTransfers] = useState<any[] | null>(null);
@@ -565,6 +570,8 @@ export function EndSessionModal({
   const finalTotalCost = roundingPreview.roundedAmount;
 
   const submit = async () => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setLoading(true);
     setErrorMsg('');
     try {
@@ -591,11 +598,34 @@ export function EndSessionModal({
 
       onDone();
     } catch (err: any) {
-      if (err?.response?.data?.error?.code === 'KITCHEN_ORDERS_PENDING') {
+      const errCode = err?.response?.data?.error?.code;
+      const errMessage = apiErrorMessage(err, err?.message || 'Could not end session');
+
+      // Self-heal if the session was already ended on the server (e.g. stale UI or previous commit succeeded)
+      if (errCode === 'SESSION_ENDED' || /session already ended/i.test(errMessage)) {
+        onDone();
+        return;
+      }
+
+      // On request timeout / transient network drop, verify whether the server actually committed the end
+      if (!err?.response) {
+        try {
+          const activeList = await dataService.listSessions('active');
+          if (!activeList.some((s) => s.id === session.id)) {
+            onDone();
+            return;
+          }
+        } catch {
+          // Ignore verification error and show original error message
+        }
+      }
+
+      if (errCode === 'KITCHEN_ORDERS_PENDING') {
         loadSessionOrderData();
       }
-      setErrorMsg(apiErrorMessage(err, err?.message || 'Could not end session'));
+      setErrorMsg(errMessage);
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };

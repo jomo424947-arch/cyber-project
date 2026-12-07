@@ -7,7 +7,7 @@ import { triggerImmediateSync, syncKitchenScopeNow } from '../lib/sync-engine';
 import type { DbSession } from '../lib/types';
 import { calculateSessionCost, calculateInvoiceAdjustments, type RoundingMode } from '../lib/billing';
 import { getTenantSettingsForTenant } from '../lib/tenant-settings';
-import { getDb, saveDatabase, setSuppressSave } from '../lib/database';
+import { withSqliteTransaction } from '../lib/database';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
 import { assertPeriodNotClosed } from './monthly-closings.controller';
 import { emitTenantEvent } from '../lib/realtime';
@@ -584,23 +584,33 @@ export async function transferSession(req: Request, res: Response) {
 
   const destinationDeviceId = isSameDevice ? session.device_id : target_device_id;
 
-  // Use SQLite transaction (offline mode) to keep all writes atomic and suppress intermediate disk writes
+  // Use serialized SQLite transaction (offline mode) to keep all writes atomic and avoid nested-BEGIN races
   const isOfflineMode = process.env.OFFLINE_MODE === 'true' || !cloudSupabase;
-  let rawDb: any = null;
-  if (isOfflineMode) {
-    try {
-      rawDb = getDb();
-      setSuppressSave(true);
-      rawDb.run('BEGIN');
-    } catch {
-      rawDb = null;
-    }
-  }
 
   let updatedSession: any = null;
   let transferRecord: any = null;
 
-  try {
+  const executeTransferWrites = async () => {
+    // Concurrency guard: verify session was not ended or already switched by a simultaneous duplicate request
+    const { data: latestSess } = await supabase
+      .from('sessions')
+      .select('id, status, device_id, play_mode, session_type, started_at')
+      .eq('id', id)
+      .eq('tenant_id', req.user!.tenant_id)
+      .maybeSingle();
+
+    if (!latestSess) throw notFound('Session not found');
+    if (latestSess.status === 'ended') {
+      throw conflict('Cannot transfer an ended session', 'SESSION_ENDED');
+    }
+    if (
+      latestSess.started_at !== session.started_at ||
+      latestSess.device_id !== session.device_id ||
+      latestSess.play_mode !== session.play_mode
+    ) {
+      throw conflict('تم تحديث أو تحويل هذه الجلسة بالفعل، يرجى تحديث الشاشة.', 'SESSION_CONFLICT');
+    }
+
     // 4. Free old device FIRST (if changing device) to satisfy uniqueness and clean state
     if (!isSameDevice) {
       const { error: freeOldErr } = await supabase
@@ -712,30 +722,18 @@ export async function transferSession(req: Request, res: Response) {
     if (auditErr) {
       console.warn('[transferSession] Failed to insert audit log:', auditErr.message);
     }
+  };
 
-    // Commit & persist
-    if (rawDb) {
-      rawDb.run('COMMIT');
-      setSuppressSave(false);
-      saveDatabase();
-    }
-    triggerImmediateSync();
-  } catch (err) {
-    // Rollback on any failure — device, session, and transfer records stay consistent
-    if (rawDb) {
-      try {
-        rawDb.run('ROLLBACK');
-      } catch (rbErr: any) {
-        console.error('[sessions:transfer] SQLite rollback failed:', rbErr?.message || rbErr);
-      }
-      setSuppressSave(false);
-    }
-    throw err;
+  if (isOfflineMode) {
+    await withSqliteTransaction(executeTransferWrites);
+  } else {
+    await executeTransferWrites();
   }
+  triggerImmediateSync();
 
   // Update location_label on any open kitchen orders so kitchen & waiter see the new room/device
   try {
-    const newLoc = await resolveDeviceLocation(req.user!.tenant_id, target_device_id);
+    const newLoc = await resolveDeviceLocation(req.user!.tenant_id, destinationDeviceId);
     await supabase
       .from('kitchen_orders')
       .update({ location_label: newLoc.label, updated_at: new Date().toISOString() })
@@ -749,7 +747,7 @@ export async function transferSession(req: Request, res: Response) {
   emitTenantEvent(req.user!.tenant_id, 'session.updated', {
     action: 'transferred',
     session_id: id,
-    to_device_id: target_device_id,
+    to_device_id: destinationDeviceId,
   });
 
   res.json({
@@ -1003,25 +1001,15 @@ export async function endSession(req: Request, res: Response) {
 
   const finalTotalCost = adj.finalAmount;
 
-  // FIX: Use SQLite transaction (offline mode) to keep all writes atomic.
+  // Use serialized SQLite transaction (offline mode) to keep all writes atomic and prevent nested-BEGIN races.
   const isOfflineMode = process.env.OFFLINE_MODE === 'true' || !cloudSupabase;
-  let rawDb: any = null;
-  if (isOfflineMode) {
-    try {
-      rawDb = getDb();
-      setSuppressSave(true); // suppress intermediate disk saves during transaction
-      rawDb.run('BEGIN');
-    } catch {
-      rawDb = null;
-    }
-  }
 
   let ended: any = null;
   let invoice: any = null;
   let activeShiftId: string | null = null;
   let shiftRevenueIncremented = false;
 
-  try {
+  const executeEndWrites = async () => {
     // 3. End the session atomically.
     const { data: endedData, error: endErr } = await supabase
       .from('sessions')
@@ -1165,23 +1153,14 @@ export async function endSession(req: Request, res: Response) {
       .eq('id', session.device_id)
       .eq('tenant_id', req.user!.tenant_id);
     if (devErr) throw devErr;
+  };
 
-    // Commit & persist
-    if (rawDb) {
-      rawDb.run('COMMIT');
-      setSuppressSave(false);
-      saveDatabase();
-    }
-  } catch (err) {
-    // Rollback on any failure — device, shift, invoice and session stay consistent
-    if (rawDb) {
-      try {
-        rawDb.run('ROLLBACK');
-      } catch (rbErr: any) {
-        console.error('[sessions] SQLite rollback failed:', rbErr?.message || rbErr);
-      }
-      setSuppressSave(false);
-    } else {
+  if (isOfflineMode) {
+    await withSqliteTransaction(executeEndWrites);
+  } else {
+    try {
+      await executeEndWrites();
+    } catch (err) {
       // Cloud Mode Compensating Rollback:
       // Revert shift revenue increment if applied
       if (shiftRevenueIncremented && activeShiftId) {
@@ -1214,8 +1193,8 @@ export async function endSession(req: Request, res: Response) {
           console.error('[sessions] Failed to rollback session status to active in cloud mode:', sessionRollbackErr?.message || sessionRollbackErr);
         }
       }
+      throw err;
     }
-    throw err;
   }
 
   res.json({

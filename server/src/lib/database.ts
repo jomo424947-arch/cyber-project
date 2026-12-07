@@ -16,14 +16,94 @@ let _db: SqlJsDatabase | null = null;
 // ─── Transaction support ──────────────────────────────────────────────────────
 
 /**
- * When true, saveDatabase() becomes a no-op.
- * Used during SQLite transactions to avoid writing partial state to disk.
- * Call saveDatabase() manually after COMMIT.
+ * When > 0, saveDatabase() becomes a no-op.
+ * Ref-counted so nested or concurrent callers never prematurely un-suppress saves
+ * or leak suppression across exceptions.
  */
-let _suppressSave = false;
+let _suppressSaveDepth = 0;
 
 export function setSuppressSave(value: boolean): void {
-  _suppressSave = value;
+  if (value) {
+    _suppressSaveDepth++;
+  } else {
+    _suppressSaveDepth = Math.max(0, _suppressSaveDepth - 1);
+  }
+}
+
+export function isSaveSuppressed(): boolean {
+  return _suppressSaveDepth > 0;
+}
+
+/**
+ * Serializes async SQLite transactions on the single shared sql.js instance so
+ * concurrent requests (e.g. double-clicks, LAN terminals, or background sync)
+ * never collide with "cannot start a transaction within a transaction" and
+ * never leak save suppression.
+ */
+let _txChain: Promise<void> = Promise.resolve();
+
+export async function withSqliteTransaction<T>(
+  fn: (db: SqlJsDatabase | null) => Promise<T> | T,
+  opts: { autoSave?: boolean } = {}
+): Promise<T> {
+  const autoSave = opts.autoSave !== false;
+  let releaseGate!: () => void;
+  const nextGate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  const prevGate = _txChain;
+  _txChain = prevGate.then(() => nextGate, () => nextGate);
+
+  await prevGate;
+
+  let db: SqlJsDatabase | null = null;
+  try {
+    db = getDb();
+  } catch {
+    db = null;
+  }
+
+  let startedTx = false;
+  try {
+    if (db) {
+      try {
+        db.run('BEGIN');
+        startedTx = true;
+        setSuppressSave(true);
+      } catch (beginErr: any) {
+        const msg = String(beginErr?.message || beginErr || '');
+        if (!/within a transaction/i.test(msg)) {
+          throw beginErr;
+        }
+        // Already inside an outer transaction (e.g. unit test harness); run inline without nested BEGIN
+        startedTx = false;
+      }
+    }
+
+    const result = await fn(db);
+
+    if (startedTx && db) {
+      db.run('COMMIT');
+      setSuppressSave(false);
+      startedTx = false;
+      if (autoSave) {
+        saveDatabase();
+      }
+    }
+    return result;
+  } catch (err) {
+    if (startedTx && db) {
+      try {
+        db.run('ROLLBACK');
+      } catch (rbErr: any) {
+        console.error('[database] SQLite rollback failed:', rbErr?.message || rbErr);
+      }
+      setSuppressSave(false);
+    }
+    throw err;
+  } finally {
+    releaseGate();
+  }
 }
 
 /** Resolve the data directory.  On Windows → %APPDATA%/ccms (isolated temp dir during tests). */
@@ -927,6 +1007,9 @@ export function resetDatabaseForTest(): void {
     _db = null;
   }
   _isDirty = false;
+  _dirtyVersion = 0;
+  _suppressSaveDepth = 0;
+  _consecutiveSaveFailures = 0;
 }
 
 export async function initDatabase(): Promise<SqlJsDatabase> {
@@ -1766,9 +1849,40 @@ export function getDb(): SqlJsDatabase {
 // ─── Persistence & Auto-Save ──────────────────────────────────────────────────
 
 let _isDirty = false;
+let _dirtyVersion = 0;
 let _isSaving = false;
+let _consecutiveSaveFailures = 0;
 let _saveDebounceTimer: NodeJS.Timeout | null = null;
 let _lifecycleRegistered = false;
+
+function isWindowsLockError(err: any): boolean {
+  const code = String(err?.code || '');
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+async function replaceFileAtomicallyAsync(tmpPath: string, targetPath: string): Promise<void> {
+  const delays = [50, 150, 350];
+  let lastErr: any = null;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      await fs.promises.rename(tmpPath, targetPath);
+      return;
+    } catch (err: any) {
+      lastErr = err;
+      if (!isWindowsLockError(err) || attempt === delays.length) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, delays[attempt]));
+    }
+  }
+  // Fallback when Windows Defender / indexer temporarily blocks rename over targetPath
+  if (isWindowsLockError(lastErr)) {
+    await fs.promises.copyFile(tmpPath, targetPath);
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    return;
+  }
+  throw lastErr;
+}
 
 function registerLifecycleHandlers(): void {
   if (_lifecycleRegistered) return;
@@ -1776,7 +1890,7 @@ function registerLifecycleHandlers(): void {
 
   const onExit = () => {
     try {
-      if (_isDirty && _db && !_suppressSave) {
+      if (_isDirty && _db && !isSaveSuppressed()) {
         saveDatabaseSync();
       }
       const lp = getLockPath(getDbPath());
@@ -1802,20 +1916,33 @@ function registerLifecycleHandlers(): void {
 
 /** Synchronously persist the in-memory database to disk with atomic rename. */
 export function saveDatabaseSync(): void {
-  if (_suppressSave || !_db) return;
+  if (isSaveSuppressed() || !_db) return;
   if (_saveDebounceTimer) {
     clearTimeout(_saveDebounceTimer);
     _saveDebounceTimer = null;
   }
+  const dbPath = getDbPath();
+  const tmpPath = `${dbPath}.tmp`;
   try {
     const data = _db.export();
     const buffer = Buffer.from(data);
-    const dbPath = getDbPath();
-    const tmpPath = `${dbPath}.tmp`;
     fs.writeFileSync(tmpPath, buffer);
-    fs.renameSync(tmpPath, dbPath);
+    try {
+      fs.renameSync(tmpPath, dbPath);
+    } catch (renameErr: any) {
+      if (isWindowsLockError(renameErr)) {
+        fs.copyFileSync(tmpPath, dbPath);
+        try { fs.unlinkSync(tmpPath); } catch { }
+      } else {
+        throw renameErr;
+      }
+    }
     _isDirty = false;
+    _consecutiveSaveFailures = 0;
   } catch (err: any) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch { }
     console.error('[database] Synchronous save failed:', err?.message || err);
   }
 }
@@ -1830,11 +1957,13 @@ export function flushDatabaseSync(): void {
 /**
  * Persist the in-memory database to disk.
  * Non-blocking: debounces writes by default to prevent freezing the Node.js event loop.
+ * Uses bounded exponential backoff if Windows AV/indexer temporarily locks ccms.db.
  * If immediate is true, performs a synchronous write.
  */
 export function saveDatabase(immediate = false): void {
-  if (_suppressSave || !_db) return;
+  if (isSaveSuppressed() || !_db) return;
   _isDirty = true;
+  _dirtyVersion++;
 
   if (immediate) {
     saveDatabaseSync();
@@ -1843,28 +1972,40 @@ export function saveDatabase(immediate = false): void {
 
   if (_saveDebounceTimer) return;
 
+  const delayMs = _consecutiveSaveFailures > 0
+    ? Math.min(30_000, 600 * Math.pow(2, _consecutiveSaveFailures))
+    : 600;
+
   _saveDebounceTimer = setTimeout(async () => {
     _saveDebounceTimer = null;
-    if (!_isDirty || _suppressSave || !_db || _isSaving) return;
+    if (!_isDirty || isSaveSuppressed() || !_db || _isSaving) return;
 
     _isSaving = true;
+    const versionAtStart = _dirtyVersion;
+    const dbPath = getDbPath();
+    const tmpPath = `${dbPath}.tmp.${Date.now()}`;
+    let savedOk = false;
     try {
       const data = _db.export();
       const buffer = Buffer.from(data);
-      const dbPath = getDbPath();
-      const tmpPath = `${dbPath}.tmp.${Date.now()}`;
       await fs.promises.writeFile(tmpPath, buffer);
-      await fs.promises.rename(tmpPath, dbPath);
-      _isDirty = false;
+      await replaceFileAtomicallyAsync(tmpPath, dbPath);
+      if (_dirtyVersion === versionAtStart) {
+        _isDirty = false;
+      }
+      _consecutiveSaveFailures = 0;
+      savedOk = true;
     } catch (err: any) {
+      _consecutiveSaveFailures = Math.min(_consecutiveSaveFailures + 1, 6);
+      await fs.promises.unlink(tmpPath).catch(() => {});
       console.error('[database] Asynchronous debounced save failed:', err?.message || err);
     } finally {
       _isSaving = false;
-      if (_isDirty) {
+      if (_isDirty && (savedOk || _consecutiveSaveFailures < 6)) {
         saveDatabase();
       }
     }
-  }, 600);
+  }, delayMs);
 }
 
 /**

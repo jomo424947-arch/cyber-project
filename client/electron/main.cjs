@@ -580,7 +580,7 @@ app.whenReady().then(() => {
   });
 });
 
-function stopServerProcessGracefully(timeoutMs = 1500) {
+function stopServerProcessGracefully(timeoutMs = 2000) {
   return new Promise((resolve) => {
     const child = serverProcess;
     if (!child) {
@@ -588,14 +588,22 @@ function stopServerProcessGracefully(timeoutMs = 1500) {
       return;
     }
     let done = false;
+    let killFallbackTimer = null;
     const finish = () => {
       if (done) return;
       done = true;
+      if (killFallbackTimer) {
+        clearTimeout(killFallbackTimer);
+        killFallbackTimer = null;
+      }
+      if (serverProcess === child) serverProcess = null;
+      serverReady = false;
       resolve();
     };
     const timer = setTimeout(() => {
       try { child.kill(); } catch { }
-      finish();
+      // Give the OS a brief window to reap the child process and release port 5000 before relaunch/install
+      killFallbackTimer = setTimeout(finish, 400);
     }, timeoutMs);
     child.once('exit', () => {
       clearTimeout(timer);
@@ -606,7 +614,7 @@ function stopServerProcessGracefully(timeoutMs = 1500) {
     } catch {
       clearTimeout(timer);
       try { child.kill(); } catch { }
-      finish();
+      killFallbackTimer = setTimeout(finish, 400);
     }
   });
 }
@@ -788,7 +796,7 @@ function setupAutoUpdater() {
           isQuitting = true;
           flushEmbeddedDbIfLoaded();
           flushLogsSync();
-          stopServerProcessGracefully(1200).finally(() => {
+          stopServerProcessGracefully(2000).finally(() => {
             autoUpdater.quitAndInstall();
           });
         }
@@ -838,7 +846,8 @@ ipcMain.handle('check-for-updates', async () => {
 
 ipcMain.handle('quit-and-install', async () => {
   isQuitting = true;
+  flushEmbeddedDbIfLoaded();
   flushLogsSync();
-  await stopServerProcessGracefully(1200);
+  await stopServerProcessGracefully(2000);
   autoUpdater.quitAndInstall();
 });

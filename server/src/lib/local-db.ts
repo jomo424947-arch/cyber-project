@@ -8,7 +8,7 @@
  */
 
 import crypto from 'crypto';
-import { getDb, saveDatabase, getActiveTenantId, setSuppressSave } from './database';
+import { getDb, saveDatabase, getActiveTenantId, setSuppressSave, withSqliteTransaction } from './database';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -125,6 +125,35 @@ const NESTED_FK_MAP: Record<string, Record<string, string>> = {
 };
 
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
+// Tables that track local-vs-cloud sync state via a `synced` integer column.
+// Every local UPDATE marks affected rows `synced = 0` so incoming cloud pulls
+// never overwrite unpushed local mutations (e.g. session play_mode / device transfers).
+const SYNCED_TRACKED_TABLES = new Set([
+  'users',
+  'devices',
+  'customers',
+  'sessions',
+  'invoices',
+  'session_transfers',
+  'reservations',
+  'product_categories',
+  'products',
+  'kitchen_orders',
+  'kitchen_order_items',
+  'session_orders',
+  'product_stock_logs',
+  'standalone_orders',
+  'session_pauses',
+  'session_audit_log',
+  'rooms',
+  'cafe_tables',
+  'shifts',
+  'shift_expenses',
+  'monthly_closings',
+  'activity_logs',
+  'tenant_settings',
+]);
 
 function assertSafeIdentifier(ident: string, kind = 'identifier'): string {
   const clean = ident.trim();
@@ -856,6 +885,9 @@ class QueryBuilder {
     }
 
     const prepared = this._prepareForSqlite(data);
+    if (SYNCED_TRACKED_TABLES.has(this._table) && prepared.synced === undefined) {
+      prepared.synced = 0;
+    }
 
     const cols = Object.keys(prepared);
     const placeholders = cols.map(() => '?').join(', ');
@@ -898,6 +930,9 @@ class QueryBuilder {
       data.updated_at = new Date().toISOString();
     }
     const prepared = this._prepareForSqlite(data);
+    if (SYNCED_TRACKED_TABLES.has(this._table) && prepared.synced === undefined) {
+      prepared.synced = 0;
+    }
 
     const setClauses = Object.keys(prepared).map(c => `"${c}" = ?`);
     const setValues = Object.values(prepared);
@@ -934,6 +969,23 @@ class QueryBuilder {
     try {
       db.run(sql, params);
 
+      const rowsModified = typeof db.getRowsModified === 'function' ? db.getRowsModified() : 1;
+      if (rowsModified === 0) {
+        if (this._singleRow) {
+          return {
+            data: null,
+            error: { message: 'JSON object requested, multiple (or no) rows returned', code: 'PGRST116' },
+          };
+        }
+        if (this._maybeSingle) {
+          return { data: null, error: null };
+        }
+        if (this._returning) {
+          return { data: [], error: null };
+        }
+        return { data: null, error: null };
+      }
+
       // Queue all affected IDs for sync
       for (const recordId of affectedIds) {
         this._queueSync('UPDATE', recordId, data);
@@ -945,10 +997,14 @@ class QueryBuilder {
         fetchBuilder._selectCols = this._returnCols || this._selectCols || '*';
         fetchBuilder._joins = this._returnJoins.length ? this._returnJoins : this._joins;
         fetchBuilder._nestedJoins = this._returnNestedJoins.size ? this._returnNestedJoins : this._nestedJoins;
-        // Exclude WHERE conditions on columns that were just updated,
-        // otherwise the re-fetch won't find the row (e.g. status changed from 'active' to 'ended')
-        const updatedCols = new Set(Object.keys(data));
-        fetchBuilder._where = this._where.filter(w => !updatedCols.has(w.col));
+        if (!idWhere && affectedIds.length > 0) {
+          fetchBuilder._where = [{ col: 'id', op: 'IN', val: affectedIds }];
+        } else {
+          // Exclude WHERE conditions on columns that were just updated,
+          // otherwise the re-fetch won't find the row (e.g. status changed from 'active' to 'ended')
+          const updatedCols = new Set(Object.keys(data));
+          fetchBuilder._where = this._where.filter(w => !updatedCols.has(w.col));
+        }
         fetchBuilder._singleRow = this._singleRow;
         fetchBuilder._maybeSingle = this._maybeSingle;
         return fetchBuilder._execSelect();
@@ -1006,12 +1062,14 @@ class QueryBuilder {
     try {
       db.run(sql, params);
 
-      // Queue all affected IDs for sync
-      for (const recordId of affectedIds) {
-        this._queueSync('DELETE', recordId, null);
+      const rowsModified = typeof db.getRowsModified === 'function' ? db.getRowsModified() : 1;
+      if (rowsModified > 0) {
+        // Queue all affected IDs for sync
+        for (const recordId of affectedIds) {
+          this._queueSync('DELETE', recordId, null);
+        }
+        saveDatabase();
       }
-
-      saveDatabase();
       return { data: null, error: null, count: count || undefined };
     } catch (e: any) {
       return { data: null, error: { message: e.message, code: e.code } };
@@ -1154,12 +1212,12 @@ export function incrementShiftRevenueAtomic(
   const db = getDb();
   if (tenantId) {
     db.run(
-      `UPDATE shifts SET total_revenue = ROUND(MAX(0, COALESCE(total_revenue, 0) + ?), 2) WHERE id = ? AND tenant_id = ?`,
+      `UPDATE shifts SET total_revenue = ROUND(MAX(0, COALESCE(total_revenue, 0) + ?), 2), synced = 0 WHERE id = ? AND tenant_id = ?`,
       [amount, shiftId, tenantId]
     );
   } else {
     db.run(
-      `UPDATE shifts SET total_revenue = ROUND(MAX(0, COALESCE(total_revenue, 0) + ?), 2) WHERE id = ?`,
+      `UPDATE shifts SET total_revenue = ROUND(MAX(0, COALESCE(total_revenue, 0) + ?), 2), synced = 0 WHERE id = ?`,
       [amount, shiftId]
     );
   }
@@ -1208,12 +1266,12 @@ export function incrementShiftExpensesAtomic(
   const db = getDb();
   if (tenantId) {
     db.run(
-      `UPDATE shifts SET total_expenses = ROUND(MAX(0, COALESCE(total_expenses, 0) + ?), 2) WHERE id = ? AND tenant_id = ?`,
+      `UPDATE shifts SET total_expenses = ROUND(MAX(0, COALESCE(total_expenses, 0) + ?), 2), synced = 0 WHERE id = ? AND tenant_id = ?`,
       [amount, shiftId, tenantId]
     );
   } else {
     db.run(
-      `UPDATE shifts SET total_expenses = ROUND(MAX(0, COALESCE(total_expenses, 0) + ?), 2) WHERE id = ?`,
+      `UPDATE shifts SET total_expenses = ROUND(MAX(0, COALESCE(total_expenses, 0) + ?), 2), synced = 0 WHERE id = ?`,
       [amount, shiftId]
     );
   }
@@ -1280,6 +1338,42 @@ function enqueueSyncInTx(
   );
 }
 
+function runInLocalTx<T>(db: ReturnType<typeof getDb>, spName: string, fn: () => T): T {
+  let usedOuterBegin = false;
+  let usedSavepoint = false;
+  try {
+    db.run('BEGIN;');
+    usedOuterBegin = true;
+    setSuppressSave(true);
+  } catch (beginErr: any) {
+    const msg = String(beginErr?.message || beginErr || '');
+    if (!/within a transaction/i.test(msg)) throw beginErr;
+    db.run(`SAVEPOINT ${spName};`);
+    usedSavepoint = true;
+  }
+
+  try {
+    const res = fn();
+    if (usedOuterBegin) {
+      db.run('COMMIT;');
+      setSuppressSave(false);
+      saveDatabase();
+    } else if (usedSavepoint) {
+      db.run(`RELEASE SAVEPOINT ${spName};`);
+    }
+    return res;
+  } catch (err) {
+    if (usedOuterBegin) {
+      try { db.run('ROLLBACK;'); } catch { }
+      setSuppressSave(false);
+    } else if (usedSavepoint) {
+      try { db.run(`ROLLBACK TO SAVEPOINT ${spName};`); } catch { }
+      try { db.run(`RELEASE SAVEPOINT ${spName};`); } catch { }
+    }
+    throw err;
+  }
+}
+
 export function createKitchenOrderAtomic(args: {
   p_tenant_id: string;
   p_session_id: string;
@@ -1324,9 +1418,7 @@ export function createKitchenOrderAtomic(args: {
   }
 
   const nowIso = new Date().toISOString();
-  setSuppressSave(true);
-  db.run('BEGIN;');
-  try {
+  return runInLocalTx(db, 'sp_create_ko', () => {
     const session = queryOneSql(
       db,
       `SELECT id, status FROM sessions WHERE id = ? AND tenant_id = ?`,
@@ -1422,15 +1514,8 @@ export function createKitchenOrderAtomic(args: {
     enqueueSyncInTx(db, 'kitchen_orders', orderId, 'INSERT', { tenant_id: tenantId, status: 'pending' });
 
     const order = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ?`, [orderId])!;
-    db.run('COMMIT;');
-    setSuppressSave(false);
-    saveDatabase();
     return { order, items: insertedItems, duplicate: false };
-  } catch (err) {
-    try { db.run('ROLLBACK;'); } catch { }
-    setSuppressSave(false);
-    throw err;
-  }
+  });
 }
 
 export function transitionKitchenOrderAtomic(args: {
@@ -1489,9 +1574,7 @@ export function deliverKitchenOrderAtomic(args: {
   const { p_order_id: orderId, p_tenant_id: tenantId, p_user_id: userId, p_allow_from_any_active: allowAny = false } = args;
   const nowIso = new Date().toISOString();
 
-  setSuppressSave(true);
-  db.run('BEGIN;');
-  try {
+  return runInLocalTx(db, 'sp_deliver_ko', () => {
     const order = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ? AND tenant_id = ?`, [orderId, tenantId]);
     if (!order) throw new Error('ORDER_NOT_FOUND');
 
@@ -1525,15 +1608,8 @@ export function deliverKitchenOrderAtomic(args: {
     enqueueSyncInTx(db, 'kitchen_orders', orderId, 'UPDATE', { status: 'delivered' });
 
     const updatedOrder = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ?`, [orderId])!;
-    db.run('COMMIT;');
-    setSuppressSave(false);
-    saveDatabase();
     return { order: updatedOrder, items };
-  } catch (err) {
-    try { db.run('ROLLBACK;'); } catch { }
-    setSuppressSave(false);
-    throw err;
-  }
+  });
 }
 
 export function cancelKitchenOrderAtomic(args: {
@@ -1547,9 +1623,7 @@ export function cancelKitchenOrderAtomic(args: {
   const nowIso = new Date().toISOString();
   const cleanReason = reason && reason.trim() ? reason.trim() : null;
 
-  setSuppressSave(true);
-  db.run('BEGIN;');
-  try {
+  return runInLocalTx(db, 'sp_cancel_ko', () => {
     const order = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ? AND tenant_id = ?`, [orderId, tenantId]);
     if (!order) throw new Error('ORDER_NOT_FOUND');
     if (!['pending', 'preparing', 'ready'].includes(String(order.status))) {
@@ -1602,15 +1676,8 @@ export function cancelKitchenOrderAtomic(args: {
 
     const updatedOrder = queryOneSql(db, `SELECT * FROM kitchen_orders WHERE id = ?`, [orderId])!;
     const itemsOrdered = queryAllSql(db, `SELECT * FROM kitchen_order_items WHERE order_id = ? ORDER BY created_at ASC`, [orderId]);
-    db.run('COMMIT;');
-    setSuppressSave(false);
-    saveDatabase();
     return { order: updatedOrder, items: itemsOrdered };
-  } catch (err) {
-    try { db.run('ROLLBACK;'); } catch { }
-    setSuppressSave(false);
-    throw err;
-  }
+  });
 }
 
 // ─── Supabase-compatible wrapper ─────────────────────────────────────────────
@@ -1646,7 +1713,7 @@ class LocalSupabase {
         return { data: updated ? [updated] : [], error: null };
       }
       if (fnName === 'create_kitchen_order') {
-        const res = createKitchenOrderAtomic(args as any);
+        const res = await withSqliteTransaction(() => createKitchenOrderAtomic(args as any));
         return { data: res, error: null };
       }
       if (fnName === 'transition_kitchen_order') {
@@ -1654,11 +1721,11 @@ class LocalSupabase {
         return { data: res, error: null };
       }
       if (fnName === 'deliver_kitchen_order') {
-        const res = deliverKitchenOrderAtomic(args as any);
+        const res = await withSqliteTransaction(() => deliverKitchenOrderAtomic(args as any));
         return { data: res, error: null };
       }
       if (fnName === 'cancel_kitchen_order') {
-        const res = cancelKitchenOrderAtomic(args as any);
+        const res = await withSqliteTransaction(() => cancelKitchenOrderAtomic(args as any));
         return { data: res, error: null };
       }
       return { data: null, error: { message: `Unknown RPC function: ${fnName}` } };
