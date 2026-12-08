@@ -7,6 +7,8 @@ import {
 } from 'date-fns';
 import { ApiError, badRequest, notFound } from '../lib/errors';
 import { fetchAllPages, fetchSessionOrdersChunked } from './reports.controller';
+import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import crypto from 'crypto';
 
 function parseDateUtc(val: any): Date {
@@ -625,6 +627,8 @@ export async function closeMonth(req: Request, res: Response) {
     message: 'Month successfully closed and finalized',
     data: result.data,
   });
+  emitTenantEvent(tenantId, 'session.updated', { action: 'month_closed', year, month });
+  triggerImmediateSync();
 }
 
 /**
@@ -670,5 +674,7 @@ export async function reopenMonth(req: Request, res: Response) {
     message: 'Month reopened successfully',
     data,
   });
+  emitTenantEvent(tenantId, 'session.updated', { action: 'month_reopened', year, month });
+  triggerImmediateSync();
 }
 

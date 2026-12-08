@@ -3,7 +3,9 @@ import { supabase, localDb } from '../lib/supabase';
 import { badRequest, unauthorized, conflict, notFound } from '../lib/errors';
 import { hashPassword } from '../lib/local-auth';
 import { cloudSupabase } from '../lib/cloud-supabase';
-import { getDb, saveDatabase, getActiveTenantId } from '../lib/database';
+import { getDb, saveDatabase, getActiveTenantId, getActiveTenantConfig } from '../lib/database';
+import { triggerImmediateSync, isCloudSyncDisabled } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import crypto from 'crypto';
 
 /**
@@ -159,17 +161,70 @@ export async function createEmployee(req: Request, res: Response) {
       if (!isOffline) throw cloudErr;
       console.warn('[employees] Cloud sync failed during creation, caching locally:', cloudErr.message);
     }
+  } else if (isOffline && !isCloudSyncDisabled()) {
+    // Packaged Desktop path (no bundled service-role key): proxy employee creation to Cloud API
+    // so Cloud auth.users + public.users share the exact same UUID and all shifts/sessions sync cleanly.
+    const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+    const cfg = getActiveTenantConfig(getDb());
+    if (cloudApiUrl && cfg?.sync_token && !process.env.VITEST) {
+      try {
+        const resp = await fetch(`${cloudApiUrl}/api/employees`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cfg.sync_token}`,
+          },
+          body: JSON.stringify({ email: cleanEmail, password, full_name: resolvedFullName, role }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const body: any = await resp.json().catch(() => ({}));
+        if (resp.ok && body?.id) {
+          userId = body.id;
+          cloudSynced = true;
+          console.log(`[employees] Employee ${cleanEmail} (${userId}) created on Cloud via proxy.`);
+        } else if (resp.status === 409) {
+          throw conflict(body?.error?.message || 'An account with this email already exists');
+        } else if (resp.status === 400) {
+          throw badRequest(body?.error?.message || 'Invalid employee data');
+        } else {
+          console.warn(`[employees] Proxy cloud create returned HTTP ${resp.status}, caching locally.`);
+        }
+      } catch (proxyErr: any) {
+        if (proxyErr?.status === 409 || proxyErr?.status === 400) throw proxyErr;
+        console.warn('[employees] Proxy cloud create unavailable (offline), caching locally:', proxyErr?.message || proxyErr);
+      }
+    }
   }
 
   // Save/cache locally in SQLite when running in offline mode
   if (isOffline) {
     const db = getDb();
     db.run(
-      `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         email = excluded.email,
+         full_name = excluded.full_name,
+         role = excluded.role,
+         password_hash = excluded.password_hash,
+         tenant_id = excluded.tenant_id,
+         synced = excluded.synced,
+         synced_at = excluded.synced_at`,
       [userId, cleanEmail, resolvedFullName, role, passwordHash, tenantId, cloudSynced ? 1 : 0, cloudSynced ? new Date().toISOString() : null]
     );
+    if (!cloudSynced) {
+      try {
+        db.run(
+          `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES ('users', ?, 'INSERT', ?)`,
+          [userId, JSON.stringify({ email: cleanEmail, full_name: resolvedFullName, role, tenant_id: tenantId })]
+        );
+      } catch { }
+    }
     saveDatabase();
   }
+
+  emitTenantEvent(tenantId, 'session.updated', { action: 'employee_created', employeeId: userId });
+  if (!cloudSynced) triggerImmediateSync();
 
   res.status(201).json({ id: userId, email: cleanEmail, full_name: resolvedFullName, role });
 }
@@ -230,6 +285,24 @@ export async function updateEmployee(req: Request, res: Response) {
       if (!isOffline) throw badRequest(err.message || 'Cloud update failed');
       console.warn('[employees] Cloud update failed:', err.message);
     }
+  } else if (isOffline && !isCloudSyncDisabled()) {
+    const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+    const cfg = getActiveTenantConfig(getDb());
+    if (cloudApiUrl && cfg?.sync_token && !process.env.VITEST) {
+      try {
+        await fetch(`${cloudApiUrl}/api/employees/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cfg.sync_token}`,
+          },
+          body: JSON.stringify({ ...(full_name !== undefined ? { full_name } : {}), ...(role !== undefined ? { role } : {}), ...(password ? { password } : {}) }),
+          signal: AbortSignal.timeout(10000),
+        });
+      } catch (proxyErr: any) {
+        console.warn('[employees] Proxy cloud update skipped (offline):', proxyErr?.message || proxyErr);
+      }
+    }
   }
 
   if (!isOffline && cloudSupabase) {
@@ -241,6 +314,7 @@ export async function updateEmployee(req: Request, res: Response) {
       .maybeSingle();
     if (fetchErr) throw badRequest(fetchErr.message);
     if (!updatedCloud) throw notFound('Employee not found or access denied');
+    emitTenantEvent(tenantId, 'session.updated', { action: 'employee_updated', employeeId: id });
     res.json(updatedCloud);
     return;
   }
@@ -262,6 +336,8 @@ export async function updateEmployee(req: Request, res: Response) {
   if (error) throw badRequest(error.message);
   if (!data) throw notFound('Employee not found or access denied');
   saveDatabase();
+  emitTenantEvent(tenantId, 'session.updated', { action: 'employee_updated', employeeId: id });
+  triggerImmediateSync();
   res.json(data);
 }
 
@@ -313,6 +389,20 @@ export async function deleteEmployee(req: Request, res: Response) {
       if (!isOffline) throw badRequest(err.message || 'Cloud delete failed');
       console.warn('[employees] Cloud delete warning:', err.message);
     }
+  } else if (isOffline && !isCloudSyncDisabled()) {
+    const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
+    const cfg = getActiveTenantConfig(getDb());
+    if (cloudApiUrl && cfg?.sync_token && !process.env.VITEST) {
+      try {
+        await fetch(`${cloudApiUrl}/api/employees/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${cfg.sync_token}` },
+          signal: AbortSignal.timeout(10000),
+        });
+      } catch (proxyErr: any) {
+        console.warn('[employees] Proxy cloud delete skipped (offline):', proxyErr?.message || proxyErr);
+      }
+    }
   }
 
   // Delete locally from SQLite when in offline mode
@@ -322,6 +412,8 @@ export async function deleteEmployee(req: Request, res: Response) {
     saveDatabase();
   }
 
+  emitTenantEvent(tenantId, 'session.updated', { action: 'employee_deleted', employeeId: id });
+  triggerImmediateSync();
   res.json({ message: 'Employee deleted successfully' });
 }
 
@@ -414,7 +506,16 @@ async function syncEmployeesFromCloud(db: ReturnType<typeof getDb>, tenantId: st
       stmtCheck.free();
 
       db.run(
-        `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           email = excluded.email,
+           full_name = excluded.full_name,
+           role = excluded.role,
+           password_hash = COALESCE(excluded.password_hash, users.password_hash),
+           tenant_id = excluded.tenant_id,
+           synced = 1,
+           synced_at = datetime('now')`,
         [cu.id, cu.email, cu.full_name || cu.email.split('@')[0], cu.role, existingHash || null, cu.tenant_id]
       );
     }

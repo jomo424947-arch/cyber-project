@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { supabase } from '../lib/supabase';
 import { badRequest, conflict, notFound } from '../lib/errors';
+import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import type { DbReservation } from '../lib/types';
 
 /** GET /api/reservations — list all reservations. */
@@ -122,6 +124,8 @@ export async function createReservation(req: Request, res: Response) {
   }
 
   res.status(201).json({ data: reservation as unknown as DbReservation });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'reservation_created', reservationId: reservation.id });
+  triggerImmediateSync();
 }
 
 /** PATCH /api/reservations/:id — update or cancel a reservation. */
@@ -180,4 +184,6 @@ export async function updateReservation(req: Request, res: Response) {
   }
 
   res.json({ data: updated as unknown as DbReservation });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'reservation_updated', reservationId: id });
+  triggerImmediateSync();
 }

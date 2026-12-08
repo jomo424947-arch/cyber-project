@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { forbidden, badRequest } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import { DEFAULT_TENANT_SETTINGS, getTenantSettingsForTenant } from '../lib/tenant-settings';
 
 /** GET /api/tenant-settings — returns the authenticated tenant's operational settings. */
@@ -104,6 +105,7 @@ export async function updateTenantSettings(req: Request, res: Response) {
     }
   }
 
+  emitTenantEvent(tenantId, 'session.updated', { action: 'tenant_settings_updated' });
   triggerImmediateSync();
 
   res.json({

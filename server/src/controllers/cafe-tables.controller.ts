@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import { naturalCompare } from '../lib/natural-sort';
 import type { DbCafeTable, DbSession } from '../lib/types';
 
@@ -160,6 +161,7 @@ export async function createCafeTable(req: Request, res: Response) {
 
   if (tErr) throw tErr;
 
+  emitTenantEvent(tenantId, 'session.updated', { action: 'cafe_table_created', tableId: table.id });
   triggerImmediateSync();
   res.status(201).json({ data: table });
 }
@@ -229,6 +231,7 @@ export async function updateCafeTable(req: Request, res: Response) {
 
   if (updErr) throw updErr;
 
+  emitTenantEvent(tenantId, 'session.updated', { action: 'cafe_table_updated', tableId: id });
   triggerImmediateSync();
   res.json({ data: updated });
 }
@@ -304,6 +307,7 @@ export async function deleteCafeTable(req: Request, res: Response) {
     }
   }
 
+  emitTenantEvent(tenantId, 'session.updated', { action: 'cafe_table_deleted', tableId: id });
   triggerImmediateSync();
   res.status(204).send();
 }

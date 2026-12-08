@@ -431,6 +431,11 @@ export async function editSession(req: Request, res: Response) {
     }
 
     res.json({ data: updated as unknown as DbSession });
+    emitTenantEvent(req.user!.tenant_id, 'session.updated', {
+      action: 'edited',
+      session_id: id,
+    });
+    triggerImmediateSync();
   } else {
     const { data: current, error: fetchErr } = await supabase
       .from('sessions')
@@ -492,6 +497,11 @@ export async function extendSession(req: Request, res: Response) {
   }
 
   res.json({ data: updated as unknown as DbSession });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', {
+    action: 'extended',
+    session_id: id,
+  });
+  triggerImmediateSync();
 }
 
 /** POST /api/sessions/:id/transfer — transfer an active session from one device/room to another, or switch play mode. */
@@ -1294,6 +1304,11 @@ export async function pauseSession(req: Request, res: Response) {
   });
 
   res.json({ data: updated as unknown as DbSession, pause: pauseRow });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', {
+    action: 'paused',
+    session_id: id,
+  });
+  triggerImmediateSync();
 }
 
 /** POST /api/sessions/:id/resume — resume a paused session. */
@@ -1354,6 +1369,11 @@ export async function resumeSession(req: Request, res: Response) {
   });
 
   res.json({ data: updated as unknown as DbSession });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', {
+    action: 'resumed',
+    session_id: id,
+  });
+  triggerImmediateSync();
 }
 
 /** GET /api/sessions/:id/pauses — list pause periods for a session (for the invoice breakdown). */

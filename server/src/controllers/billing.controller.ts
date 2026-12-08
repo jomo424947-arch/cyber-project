@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { notFound } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import type { DbInvoice } from '../lib/types';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
 import { assertPeriodNotClosed } from './monthly-closings.controller';
@@ -114,6 +115,7 @@ export async function payInvoice(req: Request, res: Response) {
   }
 
   res.json({ data: data as unknown as DbInvoice });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'invoice_paid', invoiceId: id });
   triggerImmediateSync();
 }
 

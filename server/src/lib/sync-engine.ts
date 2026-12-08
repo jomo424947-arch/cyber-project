@@ -17,8 +17,12 @@ import { getCommercialConfig, getLicensingConfig } from './settings-service';
 
 let _syncInterval: ReturnType<typeof setInterval> | null = null;
 let _isSyncing = false;
+let _inFlightSyncPromise: Promise<SyncRunResult> | null = null;
 let _pendingImmediatePush = false;
+let _pendingFullPull = false;
+let _pendingForceFullPull = false;
 let _immediateSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let _incrementalPullTimer: ReturnType<typeof setTimeout> | null = null;
 let _cloudSseController: AbortController | null = null;
 let _cloudSseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let _cloudSseConnected = false;
@@ -30,6 +34,35 @@ let _lastFullSyncAt = 0;
 let _lastKitchenSyncAt = 0;
 let _consecutiveCloudFailures = 0;
 let _lastCloudFailureAt = 0;
+let _syncAuthExpired = false;
+
+export interface SyncRunResult {
+  ok: boolean;
+  pushed: number;
+  failedPush: number;
+  pulled: boolean;
+  authExpired?: boolean;
+  skipped?: boolean;
+  error?: string;
+}
+
+export function getSyncEngineStatus() {
+  return {
+    isSyncing: _isSyncing,
+    sseConnected: _cloudSseConnected,
+    lastFullSyncAt: _lastFullSyncAt ? new Date(_lastFullSyncAt).toISOString() : null,
+    consecutiveCloudFailures: _consecutiveCloudFailures,
+    authExpired: _syncAuthExpired,
+  };
+}
+
+/** Subtracts a small overlap window from incremental watermarks to avoid MVCC/sub-ms skips. */
+function subtractSafetyOverlap(iso: string | null, overlapMs = 10_000): string | null {
+  if (!iso) return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return new Date(parsed.getTime() - overlapMs).toISOString();
+}
 
 /**
  * Returns true when cloud sync is explicitly disabled (dedicated Offline Edition
@@ -333,19 +366,41 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
     const lastCatSynced = getLastSyncedAt('product_categories', tenantId);
     const lastKitchenOrderSynced = getLastSyncedAt('kitchen_orders', tenantId);
     const lastKitchenItemSynced = getLastSyncedAt('kitchen_order_items', tenantId);
+
+    const safeUsersSince = subtractSafetyOverlap(lastUsersSynced);
+    const safeDevicesSince = subtractSafetyOverlap(lastDevicesSynced);
+    const safeCustSince = subtractSafetyOverlap(lastCustSynced);
+    const safeSessSince = subtractSafetyOverlap(lastSessSynced);
+    const safeInvSince = subtractSafetyOverlap(lastInvSynced);
+    const safeResSince = subtractSafetyOverlap(lastResSynced);
+    const safeRoomSince = subtractSafetyOverlap(lastRoomSynced);
+    const safeTableSince = subtractSafetyOverlap(lastTableSynced);
+    const safeShiftSince = subtractSafetyOverlap(lastShiftSynced);
+    const safeExpSince = subtractSafetyOverlap(lastExpSynced);
+    const safeOrderSince = subtractSafetyOverlap(lastOrderSynced);
+    const safeStSince = subtractSafetyOverlap(lastStSynced);
+    const safeTrSince = subtractSafetyOverlap(lastTrSynced);
+    const safePauseSince = subtractSafetyOverlap(lastPauseSynced);
+    const safeStockSince = subtractSafetyOverlap(lastStockSynced);
+    const safeKitchenOrderSince = subtractSafetyOverlap(lastKitchenOrderSynced);
+    const safeKitchenItemSince = subtractSafetyOverlap(lastKitchenItemSynced);
+    const twoDaysAgoIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+
     const buildStockQuery = () => {
       let q = cloudSupabase!.from('product_stock_logs').select('*').eq('tenant_id', tenantId);
-      if (lastStockSynced) q = q.gt('created_at', lastStockSynced);
+      if (safeStockSince) q = q.gt('created_at', safeStockSince);
       return q;
     };
 
     const lastClosingSynced = getLastSyncedAt('monthly_closings', tenantId);
+    const safeClosingSince = subtractSafetyOverlap(lastClosingSynced);
     const buildClosingQuery = () => {
       let q = cloudSupabase!.from('monthly_closings').select('*').eq('tenant_id', tenantId);
-      if (lastClosingSynced) q = q.gt('updated_at', lastClosingSynced);
+      if (safeClosingSince) q = q.gt('updated_at', safeClosingSince);
       return q;
     };
     const lastTenantSettingsSynced = getLastSyncedAt('tenant_settings', tenantId);
+    const safeTenantSettingsSince = subtractSafetyOverlap(lastTenantSettingsSynced);
 
     // Execute all queries concurrently with 1000+ row pagination support
     const [
@@ -373,73 +428,73 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
     ] = await Promise.all([
       fetchAllPages(() => {
         let q = cloudSupabase!.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId);
-        if (lastUsersSynced) q = q.gt('updated_at', lastUsersSynced);
+        if (safeUsersSince) q = q.gt('updated_at', safeUsersSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('devices').select('*').eq('tenant_id', tenantId);
-        if (lastDevicesSynced) q = q.gt('updated_at', lastDevicesSynced);
+        if (safeDevicesSince) q = q.gt('updated_at', safeDevicesSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('customers').select('*').eq('tenant_id', tenantId);
-        if (lastCustSynced) q = q.gt('created_at', lastCustSynced);
+        if (safeCustSince) q = q.gt('created_at', safeCustSince);
         return q;
       }),
       fetchAllPages(() => cloudSupabase!.from('products').select('*').eq('tenant_id', tenantId)),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('sessions').select('*').eq('tenant_id', tenantId);
-        if (lastSessSynced) q = q.or(`status.eq.active,created_at.gt.${lastSessSynced},ended_at.gt.${lastSessSynced}`);
+        if (safeSessSince) q = q.or(`status.eq.active,created_at.gt.${safeSessSince},ended_at.gt.${safeSessSince}`);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('invoices').select('*').eq('tenant_id', tenantId);
-        if (lastInvSynced) q = q.or(`issued_at.gt.${lastInvSynced},paid_at.gt.${lastInvSynced}`);
+        if (safeInvSince) q = q.or(`paid.eq.false,issued_at.gt.${safeInvSince},paid_at.gt.${safeInvSince}`);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('reservations').select('*').eq('tenant_id', tenantId);
-        if (lastResSynced) q = q.or(`status.in.(pending,active),created_at.gt.${lastResSynced}`);
+        if (safeResSince) q = q.or(`status.in.(pending,active),created_at.gt.${safeResSince},reserved_until.gt.${twoDaysAgoIso}`);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('rooms').select('*').eq('tenant_id', tenantId);
-        if (lastRoomSynced) q = q.gt('updated_at', lastRoomSynced);
+        if (safeRoomSince) q = q.gt('updated_at', safeRoomSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('cafe_tables').select('*').eq('tenant_id', tenantId);
-        if (lastTableSynced) q = q.gt('updated_at', lastTableSynced);
+        if (safeTableSince) q = q.gt('updated_at', safeTableSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('shifts').select('*').eq('tenant_id', tenantId);
-        if (lastShiftSynced) q = q.or(`status.eq.active,created_at.gt.${lastShiftSynced},ended_at.gt.${lastShiftSynced}`);
+        if (safeShiftSince) q = q.or(`status.eq.active,created_at.gt.${safeShiftSince},ended_at.gt.${safeShiftSince}`);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('shift_expenses').select('*').eq('tenant_id', tenantId);
-        if (lastExpSynced) q = q.gt('created_at', lastExpSynced);
+        if (safeExpSince) q = q.gt('created_at', safeExpSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('session_orders').select('*, session:sessions!inner(tenant_id)').eq('session.tenant_id', tenantId);
-        if (lastOrderSynced) q = q.gt('created_at', lastOrderSynced);
+        if (safeOrderSince) q = q.gt('created_at', safeOrderSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('standalone_orders').select('*').eq('tenant_id', tenantId);
-        if (lastStSynced) q = q.gt('created_at', lastStSynced);
+        if (safeStSince) q = q.gt('created_at', safeStSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('session_transfers').select('*').eq('tenant_id', tenantId);
-        if (lastTrSynced) q = q.gt('created_at', lastTrSynced);
+        if (safeTrSince) q = q.gt('created_at', safeTrSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('session_pauses').select('*').eq('tenant_id', tenantId);
-        if (lastPauseSynced) q = q.or(`paused_at.gt.${lastPauseSynced},resumed_at.gt.${lastPauseSynced}`);
+        if (safePauseSince) q = q.or(`resumed_at.is.null,paused_at.gt.${safePauseSince},resumed_at.gt.${safePauseSince}`);
         return q;
       }),
       fetchAllPages(buildStockQuery),
@@ -447,17 +502,17 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
       fetchAllPages(() => cloudSupabase!.from('product_categories').select('*').eq('tenant_id', tenantId)),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('kitchen_orders').select('*').eq('tenant_id', tenantId);
-        if (lastKitchenOrderSynced) q = q.or(`status.in.(pending,preparing,ready),updated_at.gt.${lastKitchenOrderSynced}`);
+        if (safeKitchenOrderSince) q = q.or(`status.in.(pending,preparing,ready),updated_at.gt.${safeKitchenOrderSince}`);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('kitchen_order_items').select('*').eq('tenant_id', tenantId);
-        if (lastKitchenItemSynced) q = q.gt('created_at', lastKitchenItemSynced);
+        if (safeKitchenItemSince) q = q.gt('created_at', safeKitchenItemSince);
         return q;
       }),
       fetchAllPages(() => {
         let q = cloudSupabase!.from('tenant_settings').select('*').eq('tenant_id', tenantId);
-        if (lastTenantSettingsSynced) q = q.gt('updated_at', lastTenantSettingsSynced);
+        if (safeTenantSettingsSince) q = q.gt('updated_at', safeTenantSettingsSince);
         return q;
       }).catch(() => ({ data: [], error: null })),
     ]);
@@ -522,10 +577,19 @@ export async function pullFromCloud(tenantId: string): Promise<void> {
  * statements so thousands of rows commit in milliseconds without freezing the event loop.
  * Returns true if any rows were applied.
  */
-function sortSyncQueueItems<T extends { table_name: string; operation?: string }>(
+function sortSyncQueueItems<T extends { table_name: string; operation?: string; record?: Record<string, any> }>(
   items: T[],
   rankMap: Record<string, number>
 ): T[] {
+  const getStatePriority = (item: T): number => {
+    const rec = item.record;
+    if (!rec) return 0;
+    if (item.table_name === 'shifts') return rec.status === 'active' ? 1 : 0;
+    if (item.table_name === 'sessions') return rec.status === 'active' ? 1 : 0;
+    if (item.table_name === 'session_pauses') return rec.resumed_at ? 0 : 1;
+    return 0;
+  };
+
   return [...items].sort((a, b) => {
     const aDel = a.operation === 'DELETE' ? 1 : 0;
     const bDel = b.operation === 'DELETE' ? 1 : 0;
@@ -533,19 +597,80 @@ function sortSyncQueueItems<T extends { table_name: string; operation?: string }
     const rankA = rankMap[a.table_name] ?? 99;
     const rankB = rankMap[b.table_name] ?? 99;
     // Upserts: parents before children (ASC). Deletes: children before parents (DESC).
-    return aDel ? rankB - rankA : rankA - rankB;
+    if (rankA !== rankB) return aDel ? rankB - rankA : rankA - rankB;
+    // Within the same table, always close/end old active rows before activating replacements
+    if (!aDel) {
+      const stateDiff = getStatePriority(a) - getStatePriority(b);
+      if (stateDiff !== 0) return stateDiff;
+    }
+    return 0;
   });
 }
 
-async function applyCloudSnapshotToSqlite(
+/**
+ * Rescues any quarantined (synced = 2) child sync_queue rows (invoices, shift_expenses,
+ * standalone_orders) linked to a shift once that shift's conflict is resolved.
+ */
+function rescueQuarantinedShiftChildren(db: ReturnType<typeof getDb>, shiftId: string): number {
+  let rescued = 0;
+  const childTables = ['invoices', 'shift_expenses', 'standalone_orders'] as const;
+  for (const tbl of childTables) {
+    try {
+      const idStmt = db.prepare(`SELECT id, synced FROM "${tbl}" WHERE shift_id = ?`);
+      idStmt.bind([shiftId]);
+      const ids: Array<{ id: string; synced: number }> = [];
+      while (idStmt.step()) {
+        const r = idStmt.getAsObject();
+        if (r.id) ids.push({ id: String(r.id), synced: Number(r.synced || 0) });
+      }
+      idStmt.free();
+      for (const row of ids) {
+        db.run(
+          `UPDATE sync_queue SET synced = 0, error = NULL
+           WHERE table_name = ? AND record_id = ? AND synced = 2
+             AND (error IS NULL OR error NOT LIKE '[quarantine:tenant_mismatch]%')`,
+          [tbl, row.id]
+        );
+        const mod = typeof (db as any).getRowsModified === 'function' ? (db as any).getRowsModified() : 0;
+        if (mod > 0) {
+          rescued += mod;
+        } else if (row.synced === 0) {
+          // Ensure unsynced child row has a pending queue item
+          const qCheck = db.prepare(
+            `SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND synced = 0 LIMIT 1`
+          );
+          qCheck.bind([tbl, row.id]);
+          const hasPending = qCheck.step();
+          qCheck.free();
+          if (!hasPending) {
+            db.run(
+              `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES (?, ?, 'INSERT', ?)`,
+              [tbl, row.id, JSON.stringify({ shift_id: shiftId, rescued: true })]
+            );
+            rescued++;
+          }
+        }
+      }
+    } catch { }
+  }
+  return rescued;
+}
+
+export async function applyCloudSnapshotToSqlite(
   db: ReturnType<typeof getDb>,
   tenantId: string,
   snap: PulledCloudSnapshot,
   wm: Record<string, string | null> = {},
-  opts: { pruneCatalogTables?: boolean } = {}
+  opts: {
+    pruneCatalogTables?: boolean;
+    pruneActiveSessionOrders?: boolean;
+    pruneActiveShiftExpenses?: boolean;
+  } = {}
 ): Promise<boolean> {
   const hasAnyRows =
     opts.pruneCatalogTables === true ||
+    opts.pruneActiveSessionOrders === true ||
+    opts.pruneActiveShiftExpenses === true ||
     (snap.users?.length ?? 0) > 0 ||
     (snap.devices?.length ?? 0) > 0 ||
     (snap.customers?.length ?? 0) > 0 ||
@@ -653,6 +778,7 @@ async function applyCloudSnapshotToSqlite(
   const tenantSettingsRes = { data: snap.tenant_settings };
 
   let appliedCount = 0;
+  let needsFollowUpPush = false;
 
   const execPreparedSafe = (
     stmt: ReturnType<typeof db.prepare>,
@@ -694,7 +820,25 @@ async function applyCloudSnapshotToSqlite(
     try {
       for (const u of users) {
         if (isPendingFast('users', u.id)) continue;
-        execPreparedSafe(stmt, [
+        // Reconcile any local duplicate user sharing the same email under a different UUID
+        let preservedHash: string | null = null;
+        if (u.email) {
+          try {
+            const dupStmt = db.prepare(`SELECT id, password_hash FROM users WHERE lower(email) = lower(?) AND id != ?`);
+            dupStmt.bind([u.email, u.id]);
+            const dupRows: Array<{ id: string; password_hash: string | null }> = [];
+            while (dupStmt.step()) {
+              const r = dupStmt.getAsObject();
+              if (r.id) dupRows.push({ id: String(r.id), password_hash: r.password_hash ? String(r.password_hash) : null });
+            }
+            dupStmt.free();
+            for (const dup of dupRows) {
+              if (!preservedHash && dup.password_hash) preservedHash = dup.password_hash;
+              db.run(`UPDATE users SET email = ? WHERE id = ?`, [`__merge_tmp_${dup.id}@local.invalid`, dup.id]);
+            }
+          } catch { }
+        }
+        const ok = execPreparedSafe(stmt, [
           u.id,
           u.email,
           u.full_name || null,
@@ -703,6 +847,11 @@ async function applyCloudSnapshotToSqlite(
           u.created_at || nowIso,
           u.updated_at || nowIso,
         ], 'users', u.id);
+        if (ok && preservedHash) {
+          try {
+            db.run(`UPDATE users SET password_hash = COALESCE(password_hash, ?) WHERE id = ?`, [preservedHash, u.id]);
+          } catch { }
+        }
         if (u.updated_at && u.updated_at > maxUpdated) maxUpdated = u.updated_at;
       }
     } finally {
@@ -778,9 +927,35 @@ async function applyCloudSnapshotToSqlite(
     try {
       for (const c of customers) {
         if (isPendingFast('customers', c.id)) continue;
-        execPreparedSafe(stmt, [
+        // Reconcile any local duplicate customer sharing the same username under a different UUID
+        let dupCustomerIds: string[] = [];
+        if (c.username) {
+          try {
+            const dupStmt = db.prepare(`SELECT id FROM customers WHERE username = ? AND id != ?`);
+            dupStmt.bind([c.username, c.id]);
+            while (dupStmt.step()) {
+              const r = dupStmt.getAsObject();
+              if (r.id) dupCustomerIds.push(String(r.id));
+            }
+            dupStmt.free();
+            for (const dupId of dupCustomerIds) {
+              db.run(`UPDATE customers SET username = ? WHERE id = ?`, [`__merge_tmp_${dupId}`, dupId]);
+            }
+          } catch { }
+        }
+        const ok = execPreparedSafe(stmt, [
           c.id, c.username || null, c.name, c.phone || null, c.email || null, tenantId, c.created_at || nowIso,
         ], 'customers', c.id);
+        if (ok && dupCustomerIds.length > 0) {
+          for (const dupId of dupCustomerIds) {
+            try {
+              db.run(`UPDATE sessions SET customer_id = ? WHERE customer_id = ?`, [c.id, dupId]);
+              db.run(`UPDATE reservations SET customer_id = ? WHERE customer_id = ?`, [c.id, dupId]);
+              db.run(`DELETE FROM sync_queue WHERE table_name = 'customers' AND record_id = ? AND synced != 1`, [dupId]);
+              db.run(`DELETE FROM customers WHERE id = ?`, [dupId]);
+            } catch { }
+          }
+        }
         if (c.created_at && c.created_at > maxCreated) maxCreated = c.created_at;
       }
     } finally {
@@ -800,6 +975,28 @@ async function applyCloudSnapshotToSqlite(
       if (cat.updated_at && cat.updated_at > maxUpdated) maxUpdated = cat.updated_at;
     }
     if (maxUpdated) setLastSyncedAt('product_categories', tenantId, maxUpdated);
+  }
+  if (opts.pruneCatalogTables && Array.isArray(categories)) {
+    const cloudCatIds = new Set<string>(categories.map((c: any) => String(c.id)));
+    try {
+      const localStmt = db.prepare('SELECT id FROM product_categories WHERE tenant_id = ? AND synced = 1');
+      localStmt.bind([tenantId]);
+      const toDelete: string[] = [];
+      while (localStmt.step()) {
+        const cid = String(localStmt.getAsObject().id || '');
+        if (cid && !cloudCatIds.has(cid) && !isPendingFast('product_categories', cid)) {
+          toDelete.push(cid);
+        }
+      }
+      localStmt.free();
+      for (const cid of toDelete) {
+        try {
+          db.run('UPDATE products SET category_id = NULL WHERE category_id = ? AND tenant_id = ?', [cid, tenantId]);
+          db.run('DELETE FROM product_categories WHERE id = ? AND tenant_id = ?', [cid, tenantId]);
+          appliedCount++;
+        } catch { }
+      }
+    } catch { }
   }
 
   // 3. Process products
@@ -823,7 +1020,23 @@ async function applyCloudSnapshotToSqlite(
     try {
       for (const p of products) {
         if (isPendingFast('products', p.id)) continue;
-        execPreparedSafe(stmt, [
+        // Reconcile any local duplicate product sharing (tenant_id, name) under a different UUID
+        let dupProductIds: string[] = [];
+        if (p.name) {
+          try {
+            const dupStmt = db.prepare(`SELECT id FROM products WHERE tenant_id = ? AND name = ? AND id != ?`);
+            dupStmt.bind([tenantId, p.name, p.id]);
+            while (dupStmt.step()) {
+              const r = dupStmt.getAsObject();
+              if (r.id) dupProductIds.push(String(r.id));
+            }
+            dupStmt.free();
+            for (const dupId of dupProductIds) {
+              db.run(`UPDATE products SET name = ? WHERE id = ?`, [`__merge_tmp_${dupId}`, dupId]);
+            }
+          } catch { }
+        }
+        const ok = execPreparedSafe(stmt, [
           p.id,
           p.name,
           Number(p.price) || 0,
@@ -834,11 +1047,54 @@ async function applyCloudSnapshotToSqlite(
           tenantId,
           p.created_at || nowIso,
         ], 'products', p.id);
+        if (ok && dupProductIds.length > 0) {
+          for (const dupId of dupProductIds) {
+            try {
+              db.run(`UPDATE session_orders SET product_id = ? WHERE product_id = ?`, [p.id, dupId]);
+              db.run(`UPDATE standalone_orders SET product_id = ? WHERE product_id = ?`, [p.id, dupId]);
+              db.run(`UPDATE kitchen_order_items SET product_id = ? WHERE product_id = ?`, [p.id, dupId]);
+              db.run(`UPDATE product_stock_logs SET product_id = ? WHERE product_id = ?`, [p.id, dupId]);
+              db.run(`DELETE FROM sync_queue WHERE table_name = 'products' AND record_id = ? AND synced != 1`, [dupId]);
+              db.run(`DELETE FROM products WHERE id = ?`, [dupId]);
+            } catch { }
+          }
+        }
       }
     } finally {
       stmt.free();
     }
     setLastSyncedAt('products', tenantId, nowIso);
+  }
+  if (opts.pruneCatalogTables && Array.isArray(products)) {
+    const cloudProductIds = new Set<string>(products.map((p: any) => String(p.id)));
+    try {
+      const localStmt = db.prepare('SELECT id FROM products WHERE tenant_id = ? AND synced = 1');
+      localStmt.bind([tenantId]);
+      const orphanProductIds: string[] = [];
+      while (localStmt.step()) {
+        const pid = String(localStmt.getAsObject().id || '');
+        if (pid && !cloudProductIds.has(pid) && !isPendingFast('products', pid)) {
+          orphanProductIds.push(pid);
+        }
+      }
+      localStmt.free();
+      for (const pid of orphanProductIds) {
+        try {
+          const refSo = db.exec(`SELECT 1 FROM session_orders WHERE product_id = ? LIMIT 1`, [pid]);
+          const refSt = db.exec(`SELECT 1 FROM standalone_orders WHERE product_id = ? LIMIT 1`, [pid]);
+          const refKi = db.exec(`SELECT 1 FROM kitchen_order_items WHERE product_id = ? LIMIT 1`, [pid]);
+          const hasRefs = Boolean(
+            refSo[0]?.values?.length || refSt[0]?.values?.length || refKi[0]?.values?.length
+          );
+          if (hasRefs) {
+            db.run(`UPDATE products SET is_available = 0, stock = 0 WHERE id = ? AND tenant_id = ?`, [pid, tenantId]);
+          } else {
+            db.run(`DELETE FROM products WHERE id = ? AND tenant_id = ?`, [pid, tenantId]);
+          }
+          appliedCount++;
+        } catch { }
+      }
+    } catch { }
   }
 
   // 4. Process rooms
@@ -861,6 +1117,16 @@ async function applyCloudSnapshotToSqlite(
     try {
       for (const rm of rooms) {
         if (isPendingFast('rooms', rm.id)) continue;
+        if (rm.device_id) {
+          try {
+            db.run(
+              `UPDATE rooms SET device_id = NULL
+               WHERE tenant_id = ? AND device_id = ? AND id != ?
+                 AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'rooms' AND synced = 0)`,
+              [tenantId, rm.device_id, rm.id]
+            );
+          } catch { }
+        }
         execPreparedSafe(stmt, [
           rm.id,
           rm.name,
@@ -918,6 +1184,26 @@ async function applyCloudSnapshotToSqlite(
     try {
       for (const ct of cafeTables) {
         if (isPendingFast('cafe_tables', ct.id)) continue;
+        if (ct.device_id) {
+          try {
+            db.run(
+              `UPDATE cafe_tables SET device_id = NULL
+               WHERE tenant_id = ? AND device_id = ? AND id != ?
+                 AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'cafe_tables' AND synced = 0)`,
+              [tenantId, ct.device_id, ct.id]
+            );
+          } catch { }
+        }
+        if (ct.table_number) {
+          try {
+            db.run(
+              `DELETE FROM cafe_tables
+               WHERE tenant_id = ? AND table_number = ? AND id != ?
+                 AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'cafe_tables' AND synced = 0)`,
+              [tenantId, ct.table_number, ct.id]
+            );
+          } catch { }
+        }
         execPreparedSafe(stmt, [
           ct.id,
           ct.table_number,
@@ -985,22 +1271,29 @@ async function applyCloudSnapshotToSqlite(
     } catch { }
   }
 
-  // 5. Process shifts
+  // 5. Process shifts (closed shifts MUST be applied before active shifts to satisfy idx_shifts_one_active_per_user)
   const shifts = shiftsRes.data;
   if (shifts && shifts.length > 0) {
     let maxTime = lastShiftSynced || '';
+    const orderedShifts = [...shifts].sort((a: any, b: any) => {
+      const aActive = a.status === 'active' ? 1 : 0;
+      const bActive = b.status === 'active' ? 1 : 0;
+      return aActive - bActive;
+    });
+
     // Batch-load existing local shift states in chunks of 500 instead of 1 SELECT per row
-    const localShiftsMap = new Map<string, { status: string; synced: number; total_revenue: number; total_expenses: number }>();
-    const shiftIdList = shifts.map((sh: any) => sh.id).filter(Boolean);
+    const localShiftsMap = new Map<string, { status: string; synced: number; synced_at: string | null; total_revenue: number; total_expenses: number }>();
+    const shiftIdList = orderedShifts.map((sh: any) => sh.id).filter(Boolean);
     for (let i = 0; i < shiftIdList.length; i += 500) {
       const chunk = shiftIdList.slice(i, i + 500);
-      const q = db.prepare(`SELECT id, status, synced, total_revenue, total_expenses FROM shifts WHERE id IN (${chunk.map(() => '?').join(',')})`);
+      const q = db.prepare(`SELECT id, status, synced, synced_at, total_revenue, total_expenses FROM shifts WHERE id IN (${chunk.map(() => '?').join(',')})`);
       q.bind(chunk);
       while (q.step()) {
         const r = q.getAsObject();
         localShiftsMap.set(String(r.id), {
           status: String(r.status || ''),
           synced: Number(r.synced || 0),
+          synced_at: r.synced_at ? String(r.synced_at) : null,
           total_revenue: Number(r.total_revenue || 0),
           total_expenses: Number(r.total_expenses || 0),
         });
@@ -1027,17 +1320,152 @@ async function applyCloudSnapshotToSqlite(
            synced_at = datetime('now')`
     );
     try {
-      for (const sh of shifts) {
-        if (isPendingFast('shifts', sh.id)) continue;
-
+      for (const sh of orderedShifts) {
         const local = localShiftsMap.get(sh.id);
         const localStatus = local?.status ?? null;
         const localSynced = local?.synced ?? null;
         const localRev = local?.total_revenue ?? 0;
         const localExp = local?.total_expenses ?? 0;
+        const isPending = isPendingFast('shifts', sh.id);
+
+        // If Cloud already closed this shift while Desktop still had it active (even with pending revenue updates),
+        // accept Cloud's 'closed' status immediately so Desktop never deadlocks against a newer Cloud active shift.
+        if (sh.status === 'closed' && localStatus === 'active') {
+          const cloudRev = Number(sh.total_revenue) || 0;
+          const cloudExp = Number(sh.total_expenses) || 0;
+          const finalRev = Math.max(localRev, cloudRev);
+          const finalExp = Math.max(localExp, cloudExp);
+          const hasHigherLocalMetrics = finalRev > cloudRev || finalExp > cloudExp;
+
+          try {
+            db.run(`UPDATE sync_queue SET synced = 1, error = NULL WHERE table_name = 'shifts' AND record_id = ? AND synced != 1`, [sh.id]);
+            pendingQueueKeys.delete(`shifts:${sh.id}`);
+            unsyncedIdsCache.get('shifts')?.delete(sh.id);
+          } catch { }
+
+          const ok = execPreparedSafe(stmt, [
+            sh.id,
+            sh.user_id,
+            tenantId,
+            sh.started_at || nowIso,
+            sh.ended_at || nowIso,
+            Number(sh.opening_cash) || 0,
+            sh.closing_cash !== null && sh.closing_cash !== undefined ? Number(sh.closing_cash) : null,
+            finalRev,
+            finalExp,
+            sh.notes || null,
+            'closed',
+            sh.created_at || nowIso,
+          ], 'shifts', sh.id);
+
+          if (ok && hasHigherLocalMetrics) {
+            try {
+              db.run(`UPDATE shifts SET synced = 0 WHERE id = ?`, [sh.id]);
+              db.run(
+                `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES ('shifts', ?, 'UPDATE', ?)`,
+                [sh.id, JSON.stringify({ status: 'closed', total_revenue: finalRev, total_expenses: finalExp })]
+              );
+              needsFollowUpPush = true;
+            } catch { }
+          }
+          if (rescueQuarantinedShiftChildren(db, sh.id) > 0) {
+            needsFollowUpPush = true;
+          }
+          const candidateTime = sh.ended_at || sh.created_at || sh.started_at;
+          if (candidateTime && candidateTime > maxTime) maxTime = candidateTime;
+          continue;
+        }
+
+        if (isPending) continue;
 
         if (localStatus === 'closed' && sh.status === 'active' && localSynced === 0) {
           continue;
+        }
+
+        // Self-heal split-brain active shifts: if Cloud has an active shift for this user_id
+        // and SQLite STILL has a different local active shift for the same user_id, resolve
+        // the conflict cleanly so idx_shifts_one_active_per_user never blocks sync forever.
+        if ((sh.status || 'active') === 'active' && sh.user_id) {
+          try {
+            const confStmt = db.prepare(
+              `SELECT id, started_at, opening_cash, total_revenue, total_expenses, notes, synced, synced_at
+               FROM shifts
+               WHERE user_id = ? AND status = 'active' AND id != ?`
+            );
+            confStmt.bind([sh.user_id, sh.id]);
+            const conflicts: Array<Record<string, any>> = [];
+            while (confStmt.step()) {
+              conflicts.push(confStmt.getAsObject());
+            }
+            confStmt.free();
+
+            for (const c of conflicts) {
+              const conflictId = String(c.id);
+              let childCount = 0;
+              for (const childTbl of ['invoices', 'shift_expenses', 'standalone_orders']) {
+                try {
+                  const cntRes = db.exec(`SELECT COUNT(*) FROM "${childTbl}" WHERE shift_id = ?`, [conflictId]);
+                  childCount += Number(cntRes[0]?.values[0]?.[0] || 0);
+                } catch { }
+              }
+
+              if (c.synced_at) {
+                // Previously synced to Cloud — Cloud already closed it prior to the incremental watermark
+                db.run(
+                  `UPDATE shifts
+                   SET status = 'closed', ended_at = COALESCE(ended_at, ?), synced = 1, synced_at = datetime('now')
+                   WHERE id = ?`,
+                  [sh.started_at || nowIso, conflictId]
+                );
+                db.run(
+                  `UPDATE sync_queue SET synced = 1, error = NULL WHERE table_name = 'shifts' AND record_id = ? AND synced != 1`,
+                  [conflictId]
+                );
+                pendingQueueKeys.delete(`shifts:${conflictId}`);
+                unsyncedIdsCache.get('shifts')?.delete(conflictId);
+                if (rescueQuarantinedShiftChildren(db, conflictId) > 0) {
+                  needsFollowUpPush = true;
+                }
+                console.warn(`[sync] Auto-reconciled stale local active shift ${conflictId} → closed in favor of Cloud active shift ${sh.id}.`);
+              } else if (childCount === 0 && (Number(c.total_revenue) || 0) === 0 && (Number(c.total_expenses) || 0) === 0) {
+                // Empty offline duplicate shift — drop cleanly
+                db.run(`DELETE FROM sync_queue WHERE table_name = 'shifts' AND record_id = ?`, [conflictId]);
+                db.run(`DELETE FROM shifts WHERE id = ?`, [conflictId]);
+                pendingQueueKeys.delete(`shifts:${conflictId}`);
+                unsyncedIdsCache.get('shifts')?.delete(conflictId);
+                console.warn(`[sync] Auto-removed empty offline duplicate shift ${conflictId} in favor of Cloud active shift ${sh.id}.`);
+              } else {
+                // Offline shift with real transactions — auto-close & re-queue as 'closed' so Cloud accepts it + all children cleanly
+                const closingCash = Math.max(
+                  0,
+                  Math.round(((Number(c.opening_cash) || 0) + (Number(c.total_revenue) || 0) - (Number(c.total_expenses) || 0)) * 100) / 100
+                );
+                const conflictNote = c.notes
+                  ? `${c.notes}\n[تم الإغلاق تلقائياً لحل تعارض وردية متزامنة]`
+                  : '[تم الإغلاق تلقائياً لحل تعارض وردية متزامنة]';
+                db.run(
+                  `UPDATE shifts
+                   SET status = 'closed', ended_at = COALESCE(ended_at, ?), closing_cash = COALESCE(closing_cash, ?), notes = ?, synced = 0
+                   WHERE id = ?`,
+                  [nowIso, closingCash, conflictNote, conflictId]
+                );
+                db.run(
+                  `DELETE FROM sync_queue WHERE table_name = 'shifts' AND record_id = ? AND synced != 1`,
+                  [conflictId]
+                );
+                db.run(
+                  `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES ('shifts', ?, 'INSERT', ?)`,
+                  [conflictId, JSON.stringify({ status: 'closed', reconciled: true })]
+                );
+                rescueQuarantinedShiftChildren(db, conflictId);
+                needsFollowUpPush = true;
+                console.warn(`[sync] Auto-closed offline conflicting shift ${conflictId} (${childCount} linked records preserved) in favor of Cloud active shift ${sh.id}.`);
+              }
+              appliedCount++;
+            }
+          } catch (confErr: any) {
+            console.warn(`[sync] Shift conflict reconciliation warning (${sh.id}):`, confErr?.message || confErr);
+          }
         }
 
         // For active shifts, never downgrade local financial metrics with older cloud values
@@ -1071,21 +1499,28 @@ async function applyCloudSnapshotToSqlite(
     if (maxTime) setLastSyncedAt('shifts', tenantId, maxTime);
   }
 
-  // 6. Process sessions
+  // 6. Process sessions (ended sessions MUST be applied before active sessions to satisfy idx_sessions_one_active_per_device)
   const sessions = sessionsRes.data;
   if (sessions && sessions.length > 0) {
     let maxTime = lastSessSynced || '';
-    const localSessionsMap = new Map<string, { status: string; synced: number }>();
-    const sessIdList = sessions.map((s: any) => s.id).filter(Boolean);
+    const orderedSessions = [...sessions].sort((a: any, b: any) => {
+      const aActive = a.status === 'active' ? 1 : 0;
+      const bActive = b.status === 'active' ? 1 : 0;
+      return aActive - bActive;
+    });
+
+    const localSessionsMap = new Map<string, { status: string; synced: number; synced_at: string | null }>();
+    const sessIdList = orderedSessions.map((s: any) => s.id).filter(Boolean);
     for (let i = 0; i < sessIdList.length; i += 500) {
       const chunk = sessIdList.slice(i, i + 500);
-      const q = db.prepare(`SELECT id, status, synced FROM sessions WHERE id IN (${chunk.map(() => '?').join(',')})`);
+      const q = db.prepare(`SELECT id, status, synced, synced_at FROM sessions WHERE id IN (${chunk.map(() => '?').join(',')})`);
       q.bind(chunk);
       while (q.step()) {
         const r = q.getAsObject();
         localSessionsMap.set(String(r.id), {
           status: String(r.status || ''),
           synced: Number(r.synced || 0),
+          synced_at: r.synced_at ? String(r.synced_at) : null,
         });
       }
       q.free();
@@ -1119,18 +1554,88 @@ async function applyCloudSnapshotToSqlite(
            synced_at = datetime('now')`
     );
     try {
-      for (const s of sessions) {
-        if (isPendingFast('sessions', s.id)) continue;
-
+      for (const s of orderedSessions) {
         const local = localSessionsMap.get(s.id);
         const localStatus = local?.status ?? null;
         const localSynced = local?.synced ?? null;
+        const isPending = isPendingFast('sessions', s.id);
+
+        // If Cloud already ended this session while Desktop still shows it active, accept Cloud's 'ended'
+        // status so a stale local edit/quarantine never leaves a ghost active session blocking the device.
+        if (s.status === 'ended' && localStatus === 'active') {
+          try {
+            db.run(`UPDATE sync_queue SET synced = 1, error = NULL WHERE table_name = 'sessions' AND record_id = ? AND synced != 1`, [s.id]);
+            pendingQueueKeys.delete(`sessions:${s.id}`);
+            unsyncedIdsCache.get('sessions')?.delete(s.id);
+          } catch { }
+        } else if (isPending) {
+          continue;
+        }
 
         if (localStatus === 'ended' && s.status === 'active') {
           continue;
         }
         if (localSynced === 0 && localStatus === 'ended') {
           continue;
+        }
+
+        // Self-heal split-brain active sessions on the same device_id before upserting Cloud's active session
+        if ((s.status || 'active') === 'active' && s.device_id) {
+          try {
+            const confStmt = db.prepare(
+              `SELECT id, started_at, synced, synced_at
+               FROM sessions
+               WHERE device_id = ? AND status = 'active' AND id != ?`
+            );
+            confStmt.bind([s.device_id, s.id]);
+            const conflicts: Array<Record<string, any>> = [];
+            while (confStmt.step()) {
+              conflicts.push(confStmt.getAsObject());
+            }
+            confStmt.free();
+
+            let blockedByNewerLocalOffline = false;
+            for (const c of conflicts) {
+              const conflictId = String(c.id);
+              if (c.synced_at) {
+                // Previously synced to Cloud — Cloud already ended/transferred it prior to the incremental watermark
+                db.run(
+                  `UPDATE sessions
+                   SET status = 'ended', ended_at = COALESCE(ended_at, ?), synced = 1, synced_at = datetime('now')
+                   WHERE id = ?`,
+                  [s.started_at || nowIso, conflictId]
+                );
+                db.run(
+                  `UPDATE sync_queue SET synced = 1, error = NULL WHERE table_name = 'sessions' AND record_id = ? AND synced != 1`,
+                  [conflictId]
+                );
+                pendingQueueKeys.delete(`sessions:${conflictId}`);
+                unsyncedIdsCache.get('sessions')?.delete(conflictId);
+                console.warn(`[sync] Auto-reconciled stale local active session ${conflictId} → ended in favor of Cloud active session ${s.id} (device ${s.device_id}).`);
+                appliedCount++;
+              } else if (!pendingQueueKeys.has(`sessions:${conflictId}`) || (c.started_at && s.started_at && String(c.started_at) <= String(s.started_at))) {
+                db.run(
+                  `UPDATE sessions
+                   SET status = 'ended', ended_at = COALESCE(ended_at, ?), synced = 0
+                   WHERE id = ?`,
+                  [nowIso, conflictId]
+                );
+                db.run(`DELETE FROM sync_queue WHERE table_name = 'sessions' AND record_id = ? AND synced != 1`, [conflictId]);
+                db.run(
+                  `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES ('sessions', ?, 'INSERT', ?)`,
+                  [conflictId, JSON.stringify({ status: 'ended', reconciled: true })]
+                );
+                needsFollowUpPush = true;
+                console.warn(`[sync] Auto-ended older offline conflicting session ${conflictId} in favor of Cloud active session ${s.id} (device ${s.device_id}).`);
+                appliedCount++;
+              } else {
+                blockedByNewerLocalOffline = true;
+              }
+            }
+            if (blockedByNewerLocalOffline) continue;
+          } catch (confErr: any) {
+            console.warn(`[sync] Session conflict reconciliation warning (${s.id}):`, confErr?.message || confErr);
+          }
         }
 
         execPreparedSafe(stmt, [
@@ -1227,6 +1732,19 @@ async function applyCloudSnapshotToSqlite(
         // Reconcile any stale local invoice sharing the same session_id under a different UUID
         if (inv.session_id) {
           try {
+            const dupInvStmt = db.prepare('SELECT id FROM invoices WHERE session_id = ? AND id != ?');
+            dupInvStmt.bind([inv.session_id, inv.id]);
+            const dupInvIds: string[] = [];
+            while (dupInvStmt.step()) {
+              const r = dupInvStmt.getAsObject();
+              if (r.id) dupInvIds.push(String(r.id));
+            }
+            dupInvStmt.free();
+            for (const dupId of dupInvIds) {
+              db.run(`UPDATE sync_queue SET synced = 1, error = NULL WHERE table_name = 'invoices' AND record_id = ? AND synced != 1`, [dupId]);
+              pendingQueueKeys.delete(`invoices:${dupId}`);
+              unsyncedIdsCache.get('invoices')?.delete(dupId);
+            }
             delDupStmt.bind([inv.session_id, inv.id]);
             delDupStmt.step();
           } catch { } finally {
@@ -1331,7 +1849,7 @@ async function applyCloudSnapshotToSqlite(
         if (isPendingFast('shift_expenses', ex.id)) continue;
         execPreparedSafe(stmt, [
           ex.id,
-          ex.shift_id,
+          ex.shift_id || null,
           tenantId,
           Number(ex.amount) || 0,
           ex.category || '',
@@ -1345,6 +1863,37 @@ async function applyCloudSnapshotToSqlite(
       stmt.free();
     }
     if (maxCreated) setLastSyncedAt('shift_expenses', tenantId, maxCreated);
+  }
+  // Prune expenses deleted on Cloud for active shifts included in this pull
+  if (opts.pruneActiveShiftExpenses && Array.isArray(shifts) && Array.isArray(shiftExpenses)) {
+    const activeShiftIds = shifts.filter((sh: any) => sh.status === 'active' && sh.id).map((sh: any) => String(sh.id));
+    if (activeShiftIds.length > 0) {
+      const cloudExpenseIdsByShift = new Map<string, Set<string>>();
+      for (const sid of activeShiftIds) cloudExpenseIdsByShift.set(sid, new Set<string>());
+      for (const ex of shiftExpenses) {
+        if (ex.shift_id && cloudExpenseIdsByShift.has(String(ex.shift_id))) {
+          cloudExpenseIdsByShift.get(String(ex.shift_id))!.add(String(ex.id));
+        }
+      }
+      for (const [sid, cloudIds] of cloudExpenseIdsByShift.entries()) {
+        try {
+          const lStmt = db.prepare('SELECT id FROM shift_expenses WHERE shift_id = ? AND tenant_id = ? AND synced = 1');
+          lStmt.bind([sid, tenantId]);
+          const toDelete: string[] = [];
+          while (lStmt.step()) {
+            const eid = String(lStmt.getAsObject().id || '');
+            if (eid && !cloudIds.has(eid) && !isPendingFast('shift_expenses', eid)) {
+              toDelete.push(eid);
+            }
+          }
+          lStmt.free();
+          for (const eid of toDelete) {
+            db.run('DELETE FROM shift_expenses WHERE id = ? AND tenant_id = ?', [eid, tenantId]);
+            appliedCount++;
+          }
+        } catch { }
+      }
+    }
   }
 
   // 9b. Process kitchen_orders and kitchen_order_items (must precede session_orders)
@@ -1380,6 +1929,49 @@ async function applyCloudSnapshotToSqlite(
     try {
       for (const ko of kitchenOrders) {
         if (isPendingFast('kitchen_orders', ko.id)) continue;
+        // Reconcile offline split-brain order_number or client_request_id collisions on (tenant_id, business_date, order_number)
+        if (ko.business_date && ko.order_number !== undefined && ko.order_number !== null) {
+          try {
+            const confStmt = db.prepare(
+              `SELECT id, synced FROM kitchen_orders WHERE tenant_id = ? AND business_date = ? AND order_number = ? AND id != ?`
+            );
+            confStmt.bind([tenantId, ko.business_date, Number(ko.order_number), ko.id]);
+            const confRows: Array<{ id: string; synced: number }> = [];
+            while (confStmt.step()) {
+              const r = confStmt.getAsObject();
+              if (r.id) confRows.push({ id: String(r.id), synced: Number(r.synced || 0) });
+            }
+            confStmt.free();
+            for (const c of confRows) {
+              const maxRes = db.exec(
+                `SELECT COALESCE(MAX(order_number), 0) FROM kitchen_orders WHERE tenant_id = ? AND business_date = ?`,
+                [tenantId, ko.business_date]
+              );
+              const nextNum = Math.max(Number(maxRes[0]?.values[0]?.[0] || 0), Number(ko.order_number) || 0) + 1;
+              db.run(`UPDATE kitchen_orders SET order_number = ? WHERE id = ?`, [nextNum, c.id]);
+              if (c.synced === 0) {
+                needsFollowUpPush = true;
+              }
+            }
+          } catch { }
+        }
+        if (ko.client_request_id) {
+          try {
+            const reqConfStmt = db.prepare(
+              `SELECT id FROM kitchen_orders WHERE tenant_id = ? AND client_request_id = ? AND id != ?`
+            );
+            reqConfStmt.bind([tenantId, ko.client_request_id, ko.id]);
+            const reqDupIds: string[] = [];
+            while (reqConfStmt.step()) {
+              const r = reqConfStmt.getAsObject();
+              if (r.id) reqDupIds.push(String(r.id));
+            }
+            reqConfStmt.free();
+            for (const dupId of reqDupIds) {
+              db.run(`UPDATE kitchen_orders SET client_request_id = NULL WHERE id = ?`, [dupId]);
+            }
+          } catch { }
+        }
         execPreparedSafe(stmt, [
           ko.id,
           tenantId,
@@ -1475,6 +2067,27 @@ async function applyCloudSnapshotToSqlite(
     try {
       for (const so of sessionOrders) {
         if (isPendingFast('session_orders', so.id)) continue;
+        // Reconcile uq_session_orders_kitchen_item if both Desktop & Web delivered the same kitchen item
+        if (so.kitchen_order_item_id) {
+          try {
+            const dupSoStmt = db.prepare(
+              `SELECT id FROM session_orders WHERE kitchen_order_item_id = ? AND id != ?`
+            );
+            dupSoStmt.bind([so.kitchen_order_item_id, so.id]);
+            const dupSoIds: string[] = [];
+            while (dupSoStmt.step()) {
+              const r = dupSoStmt.getAsObject();
+              if (r.id) dupSoIds.push(String(r.id));
+            }
+            dupSoStmt.free();
+            for (const dupId of dupSoIds) {
+              db.run(`UPDATE sync_queue SET synced = 1, error = NULL WHERE table_name = 'session_orders' AND record_id = ? AND synced != 1`, [dupId]);
+              db.run(`DELETE FROM session_orders WHERE id = ?`, [dupId]);
+              pendingQueueKeys.delete(`session_orders:${dupId}`);
+              unsyncedIdsCache.get('session_orders')?.delete(dupId);
+            }
+          } catch { }
+        }
         execPreparedSafe(stmt, [
           so.id,
           so.session_id,
@@ -1491,6 +2104,37 @@ async function applyCloudSnapshotToSqlite(
       stmt.free();
     }
     if (maxCreated) setLastSyncedAt('session_orders', tenantId, maxCreated);
+  }
+  // Prune voided/deleted session_orders for active sessions included in this pull so checkout never charges voided items
+  if (opts.pruneActiveSessionOrders && Array.isArray(sessions) && Array.isArray(sessionOrders)) {
+    const activeSessionIds = sessions.filter((s: any) => s.status === 'active' && s.id).map((s: any) => String(s.id));
+    if (activeSessionIds.length > 0) {
+      const cloudOrderIdsBySession = new Map<string, Set<string>>();
+      for (const sid of activeSessionIds) cloudOrderIdsBySession.set(sid, new Set<string>());
+      for (const so of sessionOrders) {
+        if (so.session_id && cloudOrderIdsBySession.has(String(so.session_id))) {
+          cloudOrderIdsBySession.get(String(so.session_id))!.add(String(so.id));
+        }
+      }
+      for (const [sid, cloudIds] of cloudOrderIdsBySession.entries()) {
+        try {
+          const lStmt = db.prepare('SELECT id FROM session_orders WHERE session_id = ? AND synced = 1');
+          lStmt.bind([sid]);
+          const toDelete: string[] = [];
+          while (lStmt.step()) {
+            const soId = String(lStmt.getAsObject().id || '');
+            if (soId && !cloudIds.has(soId) && !isPendingFast('session_orders', soId)) {
+              toDelete.push(soId);
+            }
+          }
+          lStmt.free();
+          for (const soId of toDelete) {
+            db.run('DELETE FROM session_orders WHERE id = ?', [soId]);
+            appliedCount++;
+          }
+        } catch { }
+      }
+    }
   }
 
   // 11. Process standalone orders
@@ -1587,10 +2231,15 @@ async function applyCloudSnapshotToSqlite(
     if (maxCreated) setLastSyncedAt('session_transfers', tenantId, maxCreated);
   }
 
-  // 13. Process pauses
+  // 13. Process pauses (resumed pauses MUST precede open pauses to satisfy idx_session_pauses_one_open_per_session)
   const pauses = pausesRes.data;
   if (pauses && pauses.length > 0) {
     let maxTime = lastPauseSynced || '';
+    const orderedPauses = [...pauses].sort((a: any, b: any) => {
+      const aOpen = a.resumed_at ? 0 : 1;
+      const bOpen = b.resumed_at ? 0 : 1;
+      return aOpen - bOpen;
+    });
     const stmt = db.prepare(
       `INSERT INTO session_pauses (id, session_id, tenant_id, paused_at, resumed_at, paused_by, resumed_by, reason, synced, synced_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
@@ -1606,8 +2255,17 @@ async function applyCloudSnapshotToSqlite(
            synced_at = datetime('now')`
     );
     try {
-      for (const p of pauses) {
+      for (const p of orderedPauses) {
         if (isPendingFast('session_pauses', p.id)) continue;
+        if (!p.resumed_at && p.session_id) {
+          try {
+            db.run(
+              `UPDATE session_pauses SET resumed_at = COALESCE(resumed_at, ?), synced = 1, synced_at = datetime('now')
+               WHERE session_id = ? AND id != ? AND resumed_at IS NULL AND synced != 0`,
+              [p.paused_at || nowIso, p.session_id, p.id]
+            );
+          } catch { }
+        }
         execPreparedSafe(stmt, [
           p.id,
           p.session_id,
@@ -1700,6 +2358,14 @@ async function applyCloudSnapshotToSqlite(
     try {
       for (const mc of closings) {
         if (isPendingFast('monthly_closings', mc.id)) continue;
+        try {
+          db.run(
+            `DELETE FROM monthly_closings
+             WHERE tenant_id = ? AND year = ? AND month = ? AND id != ?
+               AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'monthly_closings' AND synced = 0)`,
+            [tenantId, Number(mc.year), Number(mc.month), mc.id]
+          );
+        } catch { }
         execPreparedSafe(stmt, [
           mc.id,
           tenantId,
@@ -1751,6 +2417,14 @@ async function applyCloudSnapshotToSqlite(
       for (const ts of tenantSettingsRows) {
         const rowId = ts.id || tenantId;
         if (isPendingFast('tenant_settings', rowId)) continue;
+        try {
+          db.run(
+            `DELETE FROM tenant_settings
+             WHERE tenant_id = ? AND id != ?
+               AND id NOT IN (SELECT record_id FROM sync_queue WHERE table_name = 'tenant_settings' AND synced = 0)`,
+            [tenantId, rowId]
+          );
+        } catch { }
         execPreparedSafe(stmt, [
           rowId,
           tenantId,
@@ -1768,6 +2442,10 @@ async function applyCloudSnapshotToSqlite(
     if (maxUpdated) setLastSyncedAt('tenant_settings', tenantId, maxUpdated);
   }
 
+  if (needsFollowUpPush && !process.env.VITEST) {
+    setTimeout(() => triggerImmediateSync(), 250);
+  }
+
   return appliedCount > 0;
   }, { autoSave: false });
 }
@@ -1780,13 +2458,15 @@ export interface RunSyncOptions {
 }
 
 /** Proxy sync path for packaged Desktop clients using CLOUD_API_URL + tenant sync_token (no service-role key). */
-async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Promise<void> {
+async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Promise<SyncRunResult> {
   const db = getDb();
   const cfg = getActiveTenantConfig(db);
-  if (!cfg?.tenant_id) return;
+  if (!cfg?.tenant_id) {
+    return { ok: false, pushed: 0, failedPush: 0, pulled: false, skipped: true, error: 'No active tenant configured' };
+  }
   if (!cfg.sync_token) {
     console.warn('[sync] Proxy sync skipped: missing sync_token (sign in once while online to link cloud sync).');
-    return;
+    return { ok: false, pushed: 0, failedPush: 0, pulled: false, authExpired: true, error: 'Missing cloud sync token' };
   }
 
   const tenantId = cfg.tenant_id;
@@ -1796,35 +2476,93 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
   };
 
   let didWriteLocal = false;
+  let totalPushedOk = 0;
+  let totalPushFailed = 0;
+  let pushHttpError: string | undefined;
+  let authExpired = false;
 
-  // 1. Push queued local mutations to Cloud API in FK dependency order
-  const stmt = db.prepare('SELECT * FROM sync_queue WHERE synced = 0 ORDER BY id ASC LIMIT 100');
-  const rawItems: any[] = [];
-  while (stmt.step()) rawItems.push(stmt.getAsObject());
-  stmt.free();
+  // On manual full sync ("تحديث"), give previously quarantined non-tenant-mismatch items another chance
+  // (e.g. invoices/expenses that were blocked by a conflicting shift before reconciliation)
+  if (opts.forceFullPull) {
+    try {
+      db.run(
+        `UPDATE sync_queue SET synced = 0, error = NULL
+         WHERE synced = 2
+           AND (error IS NULL OR error NOT LIKE '[quarantine:tenant_mismatch]%')`
+      );
+      const rescued = typeof (db as any).getRowsModified === 'function' ? (db as any).getRowsModified() : 0;
+      if (rescued > 0) {
+        didWriteLocal = true;
+        console.log(`[sync] Manual full sync rescued ${rescued} quarantined queue item(s) for retry.`);
+      }
+    } catch { }
+  }
 
-  if (rawItems.length > 0) {
-    const sortedItems = sortSyncQueueItems(rawItems, SYNC_TABLE_RANK);
-    const pushPayload: any[] = [];
-    const itemByQueueId = new Map<number, any>();
-    for (const item of sortedItems) {
+  // 1. Push queued local mutations to Cloud API in FK dependency + safe state order
+  //    Deduplicate redundant updates for the same (table_name, record_id) and send in safe 40-item chunks
+  //    with a 30s timeout so large offline backlogs never livelock on a 15s single-request timeout.
+  const MAX_PUSH_BATCHES = 5;
+  const PUSH_CHUNK_SIZE = 40;
+
+  for (let batchNum = 0; batchNum < MAX_PUSH_BATCHES; batchNum++) {
+    const stmt = db.prepare('SELECT * FROM sync_queue WHERE synced = 0 ORDER BY id ASC LIMIT 200');
+    const rawItems: any[] = [];
+    while (stmt.step()) rawItems.push(stmt.getAsObject());
+    stmt.free();
+
+    if (rawItems.length === 0) break;
+
+    interface DedupedPushEntry {
+      queueId: number;
+      allQueueIds: number[];
+      maxPrevAttempts: number;
+      table_name: string;
+      record_id: string;
+      operation: string;
+      record?: Record<string, any>;
+    }
+
+    const dedupMap = new Map<string, DedupedPushEntry>();
+    const obsoleteQueueIds: number[] = [];
+    for (const item of rawItems) {
+      const prevAttempt = (item.error && String(item.error).match(/\[attempt (\d+)\]/))
+        ? parseInt(String(item.error).match(/\[attempt (\d+)\]/)![1], 10)
+        : 0;
+      const isDel = item.operation === 'DELETE';
+      const dedupKey = `${isDel ? 'DEL' : 'UPS'}:${item.table_name}:${item.record_id}`;
+
+      const existing = dedupMap.get(dedupKey);
+      if (existing) {
+        existing.allQueueIds.push(item.id);
+        existing.queueId = item.id;
+        if (prevAttempt > existing.maxPrevAttempts) existing.maxPrevAttempts = prevAttempt;
+        continue;
+      }
+
       let record: Record<string, any> | undefined;
-      if (item.operation !== 'DELETE') {
+      if (!isDel) {
         const rowStmt = db.prepare(`SELECT * FROM "${item.table_name}" WHERE "id" = ?`);
         rowStmt.bind([item.record_id]);
         if (rowStmt.step()) {
           record = cleanForCloud(item.table_name, rowStmt.getAsObject());
         }
         rowStmt.free();
-        if (record?.tenant_id && record.tenant_id !== tenantId) {
+        if (!record) {
+          // Row was deleted locally before syncing — retire obsolete INSERT/UPDATE queue entry locally
+          obsoleteQueueIds.push(item.id);
+          continue;
+        }
+        if (record.tenant_id && record.tenant_id !== tenantId) {
           db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', ['[quarantine:tenant_mismatch]', item.id]);
           didWriteLocal = true;
           continue;
         }
       }
-      itemByQueueId.set(item.id, item);
-      pushPayload.push({
+
+      dedupMap.set(dedupKey, {
         queueId: item.id,
+        allQueueIds: [item.id],
+        maxPrevAttempts: prevAttempt,
         table_name: item.table_name,
         record_id: item.record_id,
         operation: item.operation,
@@ -1832,65 +2570,183 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
       });
     }
 
-    if (pushPayload.length > 0) {
-      const pushResp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/push`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ items: pushPayload }),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (pushResp.ok) {
-        _consecutiveCloudFailures = 0;
-        const pushJson: any = await pushResp.json();
-        let okCount = 0;
-        await withSqliteTransaction(() => {
-          for (const r of pushJson.results || []) {
-            const orig = itemByQueueId.get(r.queueId);
-            if (r.success) {
-              okCount++;
-              db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [r.queueId]);
-              if (orig && orig.operation !== 'DELETE') {
-                try {
-                  // Only mark row synced = 1 if no newer local mutation for this record was queued while push was in flight
-                  db.run(
-                    `UPDATE "${orig.table_name}" SET synced = 1, synced_at = datetime('now')
-                     WHERE "id" = ?
-                       AND NOT EXISTS (
-                         SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND synced = 0
-                       )`,
-                    [orig.record_id, orig.table_name, orig.record_id]
-                  );
-                } catch { }
-              }
-            } else {
-              const currentAttempts = (orig?.error && String(orig.error).match(/\[attempt (\d+)\]/))
-                ? parseInt(String(orig.error).match(/\[attempt (\d+)\]/)![1], 10)
-                : 0;
-              const nextAttempt = currentAttempts + 1;
-              const errText = r.error || 'Proxy sync error';
-              if (nextAttempt >= 5) {
-                db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', [`Skipped after ${nextAttempt} attempts: ${errText}`, r.queueId]);
+    if (obsoleteQueueIds.length > 0) {
+      for (const qid of obsoleteQueueIds) {
+        db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [qid]);
+      }
+      didWriteLocal = true;
+    }
+
+    const sortedEntries = sortSyncQueueItems(Array.from(dedupMap.values()), SYNC_TABLE_RANK);
+    const chunk = sortedEntries.slice(0, PUSH_CHUNK_SIZE);
+    if (chunk.length === 0) break;
+
+    const entryByQueueId = new Map<number, DedupedPushEntry>();
+    const pushPayload = chunk.map((entry) => {
+      entryByQueueId.set(entry.queueId, entry);
+      return {
+        queueId: entry.queueId,
+        table_name: entry.table_name,
+        record_id: entry.record_id,
+        operation: entry.operation,
+        record: entry.record,
+      };
+    });
+
+    const pushResp = await fetch(`${cloudApiUrl}/api/auth/cloud-sync/push`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ items: pushPayload }),
+      signal: AbortSignal.timeout(30000),
+    });
+
+    if (!pushResp.ok) {
+      const errBody = await pushResp.text().catch(() => '');
+      pushHttpError = `HTTP ${pushResp.status}`;
+      console.warn(`[sync] Proxy push failed with HTTP ${pushResp.status} from ${cloudApiUrl}${errBody ? `: ${errBody.slice(0, 200)}` : ''}`);
+      if (pushResp.status === 401) {
+        authExpired = true;
+        _syncAuthExpired = true;
+      }
+      break;
+    }
+
+    _consecutiveCloudFailures = 0;
+    _syncAuthExpired = false;
+    const pushJson: any = await pushResp.json();
+    let okCount = 0;
+    let failCount = 0;
+
+    await withSqliteTransaction(() => {
+      for (const r of pushJson.results || []) {
+        const entry = entryByQueueId.get(r.queueId);
+        const queueIdsToUpdate = entry ? entry.allQueueIds : [r.queueId];
+        if (r.success) {
+          okCount++;
+          for (const qid of queueIdsToUpdate) {
+            db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [qid]);
+          }
+          if (entry && entry.operation !== 'DELETE') {
+            try {
+              const rec = r.reconciled;
+              if (rec?.table === 'shifts' && (rec.action === 'keep_closed' || rec.action === 'closed_due_to_conflict')) {
+                db.run(
+                  `UPDATE shifts
+                   SET status = 'closed', ended_at = COALESCE(ended_at, ?), synced = 1, synced_at = datetime('now')
+                   WHERE id = ?`,
+                  [rec.ended_at || new Date().toISOString(), entry.record_id]
+                );
+                rescueQuarantinedShiftChildren(db, entry.record_id);
+                console.warn(`[sync] Shift ${entry.record_id} reconciled (${rec.action}) with Cloud.`);
+              } else if (rec?.table === 'sessions' && rec.action === 'keep_ended') {
+                db.run(
+                  `UPDATE sessions
+                   SET status = 'ended', ended_at = COALESCE(ended_at, ?), synced = 1, synced_at = datetime('now')
+                   WHERE id = ?`,
+                  [rec.ended_at || new Date().toISOString(), entry.record_id]
+                );
+                console.warn(`[sync] Session ${entry.record_id} reconciled (keep_ended) with Cloud.`);
+              } else if (rec?.table === 'kitchen_orders' && rec.action === 'renumbered' && rec.order_number) {
+                db.run(
+                  `UPDATE kitchen_orders SET order_number = ?, synced = 1, synced_at = datetime('now') WHERE id = ?`,
+                  [Number(rec.order_number), entry.record_id]
+                );
+                console.warn(`[sync] Kitchen order ${entry.record_id} renumbered to #${rec.order_number} on Cloud.`);
+              } else if (
+                (rec?.table === 'session_orders' && rec.action === 'exists_for_kitchen_item') ||
+                (rec?.table === 'invoices' && rec.action === 'exists_for_session')
+              ) {
+                if (rec.replacedById && rec.replacedById !== entry.record_id) {
+                  db.run(`DELETE FROM "${entry.table_name}" WHERE id = ?`, [entry.record_id]);
+                } else {
+                  db.run(`UPDATE "${entry.table_name}" SET synced = 1, synced_at = datetime('now') WHERE id = ?`, [entry.record_id]);
+                }
+                console.warn(`[sync] ${entry.table_name} ${entry.record_id} reconciled (${rec.action}) with Cloud.`);
+              } else if (rec?.table === 'product_categories' && rec.action === 'matched_existing' && rec.replacedById && rec.replacedById !== entry.record_id) {
+                const targetExists = db.exec(`SELECT 1 FROM product_categories WHERE id = ? LIMIT 1`, [rec.replacedById]);
+                if (targetExists[0]?.values?.length) {
+                  db.run(`UPDATE products SET category_id = ? WHERE category_id = ?`, [rec.replacedById, entry.record_id]);
+                  db.run(`UPDATE kitchen_order_items SET category_id = ? WHERE category_id = ?`, [rec.replacedById, entry.record_id]);
+                  db.run(`DELETE FROM product_categories WHERE id = ?`, [entry.record_id]);
+                } else {
+                  db.run(`UPDATE product_categories SET synced = 1, synced_at = datetime('now') WHERE id = ?`, [entry.record_id]);
+                }
               } else {
-                db.run('UPDATE sync_queue SET error = ? WHERE id = ?', [`[attempt ${nextAttempt}] ${errText}`, r.queueId]);
+                // Only mark row synced = 1 if no newer local mutation for this record was queued while push was in flight
+                db.run(
+                  `UPDATE "${entry.table_name}" SET synced = 1, synced_at = datetime('now')
+                   WHERE "id" = ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND synced = 0
+                     )`,
+                  [entry.record_id, entry.table_name, entry.record_id]
+                );
               }
+            } catch { }
+          }
+        } else {
+          failCount++;
+          const nextAttempt = (entry?.maxPrevAttempts ?? 0) + 1;
+          const errText = r.error || 'Proxy sync error';
+          console.warn(
+            `[sync] Proxy push item failed (${entry?.table_name ?? 'unknown'}:${entry?.record_id ?? r.queueId}, attempt ${nextAttempt}): ${errText}`
+          );
+          if (nextAttempt >= 5) {
+            for (const qid of queueIdsToUpdate) {
+              db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', [`Skipped after ${nextAttempt} attempts: ${errText}`, qid]);
+            }
+            // Release stuck synced=0 lock on permanent unique-constraint conflicts so Cloud pull can converge cleanly
+            if (entry && entry.operation !== 'DELETE' && /23505|duplicate key|unique constraint/i.test(errText)) {
+              try {
+                db.run(
+                  `UPDATE "${entry.table_name}" SET synced = 1
+                   WHERE "id" = ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND synced = 0
+                     )`,
+                  [entry.record_id, entry.table_name, entry.record_id]
+                );
+              } catch { }
+            }
+          } else {
+            for (const qid of queueIdsToUpdate) {
+              db.run('UPDATE sync_queue SET error = ? WHERE id = ?', [`[attempt ${nextAttempt}] ${errText}`, qid]);
             }
           }
-          didWriteLocal = true;
-        }, { autoSave: false });
-        console.log(`[sync] Proxy pushed ${okCount}/${pushPayload.length} item(s) to ${cloudApiUrl}.`);
-        if (okCount > 0) {
-          pruneSyncedQueue(db, 100);
         }
-      } else {
-        console.warn(`[sync] Proxy push failed with HTTP ${pushResp.status} from ${cloudApiUrl}`);
       }
+      didWriteLocal = true;
+    }, { autoSave: false });
+
+    totalPushedOk += okCount;
+    totalPushFailed += failCount;
+    console.log(`[sync] Proxy pushed ${okCount}/${pushPayload.length} item(s) to ${cloudApiUrl}.`);
+
+    // Stop looping if nothing made forward progress or no more unique items remain
+    if (okCount === 0 || (sortedEntries.length <= PUSH_CHUNK_SIZE && failCount === 0)) {
+      break;
     }
+  }
+
+  if (totalPushedOk > 0) {
+    pruneSyncedQueue(db, 100);
+  }
+
+  if (authExpired) {
+    if (didWriteLocal) saveDatabase();
+    return { ok: false, pushed: totalPushedOk, failedPush: totalPushFailed, pulled: false, authExpired: true, error: pushHttpError };
   }
 
   // Fast path: immediate post-mutation sync only pushes local writes (no redundant 20-table pull)
   if (opts.pushOnly) {
     if (didWriteLocal) saveDatabase();
-    return;
+    return {
+      ok: !pushHttpError && totalPushFailed === 0,
+      pushed: totalPushedOk,
+      failedPush: totalPushFailed,
+      pulled: false,
+      error: pushHttpError,
+    };
   }
 
   // 2. Pull tenant status, signed license updates & incremental records from Cloud API
@@ -1903,8 +2759,12 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
     headers,
     signal: AbortSignal.timeout(25000),
   });
+  let pulledOk = false;
+  let pullError: string | undefined;
   if (pullResp.ok) {
     _consecutiveCloudFailures = 0;
+    _syncAuthExpired = false;
+    pulledOk = true;
     const pullJson: any = await pullResp.json();
     // Batch all metadata + snapshot updates so saveDatabase() runs at most ONCE at the end
     setSuppressSave(true);
@@ -1938,8 +2798,13 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
       setSuppressSave(false);
     }
 
+    let applied = false;
     if (pullJson?.data && typeof pullJson.data === 'object') {
-      const applied = await applyCloudSnapshotToSqlite(db, tenantId, pullJson.data, {}, { pruneCatalogTables: true });
+      applied = await applyCloudSnapshotToSqlite(db, tenantId, pullJson.data, {}, {
+        pruneCatalogTables: true,
+        pruneActiveSessionOrders: true,
+        pruneActiveShiftExpenses: true,
+      });
       if (applied) didWriteLocal = true;
     }
 
@@ -1949,12 +2814,29 @@ async function runProxySync(cloudApiUrl: string, opts: RunSyncOptions = {}): Pro
     _lastFullSyncAt = now;
     _lastKitchenSyncAt = now;
     console.log(`[sync] Proxy ${pullJson?.incremental ? 'incremental' : 'full'} sync completed for tenant: ${tenantId}.`);
+    // Wake local Electron UI immediately whenever Cloud data updated local SQLite
+    if (applied) {
+      emitTenantEvent(tenantId, 'session.updated', { source: 'cloud_pull' });
+    }
   } else {
+    pullError = `HTTP ${pullResp.status}`;
+    if (pullResp.status === 401) {
+      authExpired = true;
+      _syncAuthExpired = true;
+    }
     console.warn(`[sync] Proxy pull failed with HTTP ${pullResp.status} from ${cloudApiUrl}`);
   }
   if (didWriteLocal) {
     saveDatabase();
   }
+  return {
+    ok: !pushHttpError && pulledOk && !authExpired,
+    pushed: totalPushedOk,
+    failedPush: totalPushFailed,
+    pulled: pulledOk,
+    authExpired,
+    error: pushHttpError || pullError,
+  };
 }
 
 export interface KitchenSyncOptions {
@@ -2011,7 +2893,10 @@ export async function syncKitchenScopeNow(timeoutMs = 2500, opts: KitchenSyncOpt
     const json: any = await resp.json();
     _lastKitchenSyncAt = Date.now();
     if (json?.data && typeof json.data === 'object') {
-      const applied = await applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data, {}, { pruneCatalogTables: true });
+      const applied = await applyCloudSnapshotToSqlite(db, cfg.tenant_id, json.data, {}, {
+        pruneCatalogTables: true,
+        pruneActiveSessionOrders: true,
+      });
       if (applied) {
         saveDatabase();
       }
@@ -2038,6 +2923,19 @@ function scheduleLightKitchenPull(reason: string): void {
     syncKitchenScopeNow(10000)
       .then((ok) => {
         if (ok) console.log(`[sync] Light kitchen pull synced after cloud SSE event (${reason}).`);
+      })
+      .catch(() => { });
+  }, 1500);
+}
+
+/** Schedules a debounced incremental sync for non-kitchen Cloud SSE events (shifts, sessions, invoices, expenses, reservations). */
+function scheduleIncrementalFullPull(reason: string): void {
+  if (_incrementalPullTimer) clearTimeout(_incrementalPullTimer);
+  _incrementalPullTimer = setTimeout(() => {
+    _incrementalPullTimer = null;
+    runSync()
+      .then((res) => {
+        if (res?.ok) console.log(`[sync] Incremental pull synced after cloud SSE event (${reason}).`);
       })
       .catch(() => { });
   }, 1500);
@@ -2099,11 +2997,16 @@ export function ensureCloudSseBridge(): void {
       });
 
       if (!resp.ok || !resp.body) {
+        if (resp.status === 401) {
+          _syncAuthExpired = true;
+          backoffMs = 60000;
+        }
         throw new Error(`Cloud SSE HTTP ${resp.status}`);
       }
 
       _cloudSseConnected = true;
       _consecutiveCloudFailures = 0;
+      _syncAuthExpired = false;
       backoffMs = 3000;
       console.log(`[sync] Cloud SSE bridge connected → ${cloudApiUrl}`);
 
@@ -2131,7 +3034,14 @@ export function ensureCloudSseBridge(): void {
             const parsed = JSON.parse(dataLines.join('\n'));
             // Avoid echoing back our own desktop push
             if (parsed?.payload?.source === 'desktop_sync') continue;
-            scheduleLightKitchenPull(parsed?.type || eventType);
+            const resolvedType = String(parsed?.type || eventType);
+            if (resolvedType.startsWith('order.')) {
+              scheduleLightKitchenPull(resolvedType);
+            } else {
+              // Shifts, sessions, invoices, transfers, pauses, reservations, settings, products:
+              // run lightweight incremental pull (~1.5s) instead of waiting 3 minutes!
+              scheduleIncrementalFullPull(resolvedType);
+            }
           } catch {
             scheduleLightKitchenPull(eventType);
           }
@@ -2177,43 +3087,85 @@ function stopCloudSseBridge(): void {
     clearTimeout(_lightPullTimer);
     _lightPullTimer = null;
   }
+  if (_incrementalPullTimer) {
+    clearTimeout(_incrementalPullTimer);
+    _incrementalPullTimer = null;
+  }
 }
 
 /** Processes outstanding items in the SQLite sync queue. */
-export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
-  if (isCloudSyncDisabled()) return;
-  if (_isSyncing) {
-    if (opts.pushOnly) _pendingImmediatePush = true;
-    return;
+export async function runSync(opts: RunSyncOptions = {}): Promise<SyncRunResult> {
+  if (isCloudSyncDisabled()) {
+    return { ok: false, pushed: 0, failedPush: 0, pulled: false, skipped: true };
   }
+  if (_isSyncing) {
+    if (opts.forceFullPull) {
+      const prev = _inFlightSyncPromise;
+      if (prev) {
+        await prev.catch(() => {});
+      }
+      // Run full pull immediately on the microtask queue right after the in-flight sync releases the lock
+      return runSync({ forceFullPull: true });
+    }
+    if (!opts.pushOnly) {
+      _pendingFullPull = true;
+    } else {
+      _pendingImmediatePush = true;
+    }
+    return { ok: true, pushed: 0, failedPush: 0, pulled: false, skipped: true };
+  }
+
+  const scheduleQueuedFollowUp = () => {
+    if (_pendingForceFullPull) {
+      _pendingForceFullPull = false;
+      _pendingFullPull = false;
+      _pendingImmediatePush = false;
+      setTimeout(() => {
+        void runSync({ forceFullPull: true });
+      }, 150);
+    } else if (_pendingFullPull) {
+      _pendingFullPull = false;
+      _pendingImmediatePush = false;
+      setTimeout(() => {
+        void runSync();
+      }, 150);
+    } else if (_pendingImmediatePush) {
+      _pendingImmediatePush = false;
+      setTimeout(() => {
+        void runSync({ pushOnly: true });
+      }, 150);
+    }
+  };
 
   // Packaged Desktop mode: sync securely through Railway Cloud API if cloudSupabase is unavailable
   const cloudApiUrl = process.env.CLOUD_API_URL?.trim().replace(/\/+$/, '');
   if (!cloudSupabase) {
-    if (!cloudApiUrl) return;
-    _isSyncing = true;
-    try {
-      await runProxySync(cloudApiUrl, opts);
-    } catch (err: any) {
-      _consecutiveCloudFailures++;
-      _lastCloudFailureAt = Date.now();
-      console.warn('[sync] Proxy sync cycle skipped:', err?.message || err);
-    } finally {
-      _isSyncing = false;
-      if (_pendingImmediatePush) {
-        _pendingImmediatePush = false;
-        setTimeout(() => {
-          void runSync({ pushOnly: true });
-        }, 150);
-      }
+    if (!cloudApiUrl) {
+      return { ok: false, pushed: 0, failedPush: 0, pulled: false, skipped: true, error: 'Cloud API URL not configured' };
     }
-    return;
+    _isSyncing = true;
+    const task = (async (): Promise<SyncRunResult> => {
+      try {
+        return await runProxySync(cloudApiUrl, opts);
+      } catch (err: any) {
+        _consecutiveCloudFailures++;
+        _lastCloudFailureAt = Date.now();
+        console.warn('[sync] Proxy sync cycle skipped:', err?.message || err);
+        return { ok: false, pushed: 0, failedPush: 0, pulled: false, error: err?.message || 'Network error' };
+      } finally {
+        _isSyncing = false;
+        _inFlightSyncPromise = null;
+        scheduleQueuedFollowUp();
+      }
+    })();
+    _inFlightSyncPromise = task;
+    return task;
   }
 
   const isOnline = await checkOnline();
   if (!isOnline) {
     console.log('[sync] Cloud is offline, skipping sync cycle.');
-    return;
+    return { ok: false, pushed: 0, failedPush: 0, pulled: false, error: 'Cloud offline' };
   }
 
   // 1. Check subscription status (skip on fast pushOnly bursts)
@@ -2225,12 +3177,18 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
   console.log('[sync] Starting sync cycle...');
 
   const db = getDb();
+  let directPushedOk = 0;
+  let directFailed = 0;
+  let directPulled = false;
+  let directError: string | undefined;
+
+  const directTask = (async (): Promise<SyncRunResult> => {
   try {
     // 2. Determine local tenant ID
     const tenantId = getActiveTenantId(db);
     if (!tenantId) {
       console.log('[sync] No active tenant configured, skipping sync cycle.');
-      return;
+      return { ok: false, pushed: 0, failedPush: 0, pulled: false, skipped: true, error: 'No active tenant' };
     }
 
     const TENANT_SCOPED_TABLES = new Set([
@@ -2364,16 +3322,79 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
               }
 
               const cleanedRecord = cleanForCloud(tableName, record);
-              const { error } = await cloudSupabase
-                .from(tableName)
-                .upsert(cleanedRecord);
+              let skipUpsert = false;
+
+              // Guard against reopening closed shifts, downgrading active shift revenue, or resurrecting ended sessions
+              if (tableName === 'shifts' && cleanedRecord.status === 'active') {
+                const { data: existingShift } = await cloudSupabase
+                  .from('shifts')
+                  .select('id, status, total_revenue, total_expenses, ended_at')
+                  .eq('id', cleanedRecord.id)
+                  .eq('tenant_id', tenantId)
+                  .maybeSingle();
+                if (existingShift && existingShift.status === 'closed') {
+                  const mergedRev = Math.max(Number(existingShift.total_revenue) || 0, Number(cleanedRecord.total_revenue) || 0);
+                  const mergedExp = Math.max(Number(existingShift.total_expenses) || 0, Number(cleanedRecord.total_expenses) || 0);
+                  await cloudSupabase
+                    .from('shifts')
+                    .update({ total_revenue: mergedRev, total_expenses: mergedExp })
+                    .eq('id', existingShift.id)
+                    .eq('tenant_id', tenantId);
+                  db.run(
+                    `UPDATE shifts SET status = 'closed', ended_at = COALESCE(ended_at, ?), total_revenue = ?, total_expenses = ?, synced = 1, synced_at = datetime('now') WHERE id = ?`,
+                    [existingShift.ended_at || new Date().toISOString(), mergedRev, mergedExp, recordId]
+                  );
+                  rescueQuarantinedShiftChildren(db, recordId);
+                  success = true;
+                  skipUpsert = true;
+                } else if (existingShift && existingShift.status === 'active') {
+                  const cloudRev = Number(existingShift.total_revenue) || 0;
+                  const localRev = Number(cleanedRecord.total_revenue) || 0;
+                  if (cloudRev > localRev) cleanedRecord.total_revenue = cloudRev;
+                }
+              } else if (tableName === 'sessions' && cleanedRecord.status === 'active') {
+                const { data: existingSess } = await cloudSupabase
+                  .from('sessions')
+                  .select('id, status, ended_at')
+                  .eq('id', cleanedRecord.id)
+                  .eq('tenant_id', tenantId)
+                  .maybeSingle();
+                if (existingSess && existingSess.status === 'ended') {
+                  db.run(
+                    `UPDATE sessions SET status = 'ended', ended_at = COALESCE(ended_at, ?), synced = 1, synced_at = datetime('now') WHERE id = ?`,
+                    [existingSess.ended_at || new Date().toISOString(), recordId]
+                  );
+                  success = true;
+                  skipUpsert = true;
+                }
+              }
+
+              let error: any = null;
+              if (!skipUpsert) {
+                const upsertRes = await cloudSupabase
+                  .from(tableName)
+                  .upsert(cleanedRecord);
+                error = upsertRes.error;
+              }
+
+              // Legacy cloud schema fallback: strip migration-022 snapshot columns if cloud hasn't applied them yet
+              if (
+                error &&
+                tableName === 'invoices' &&
+                ((error as any).code === 'PGRST204' || /final_play_mode|final_hourly_rate/i.test(error.message || ''))
+              ) {
+                const { final_play_mode: _m, final_hourly_rate: _r, ...legacyInvoice } = cleanedRecord;
+                const retryRes = await cloudSupabase.from('invoices').upsert(legacyInvoice);
+                error = retryRes.error;
+              }
 
               if (error) {
+                const errCode = String((error as any).code || '');
+                const errMsg = String(error.message || '');
+                const isUniqueConflict = errCode === '23505' || /duplicate key|unique constraint/i.test(errMsg);
+
                 // Auto-reconcile offline-seeded product_categories that collide with Cloud's unique name constraint
-                if (
-                  tableName === 'product_categories' &&
-                  ((error as any).code === '23505' || /uq_product_categories_tenant_name|duplicate key/i.test(error.message || ''))
-                ) {
+                if (tableName === 'product_categories' && isUniqueConflict) {
                   const { data: cloudCats } = await cloudSupabase
                     .from('product_categories')
                     .select('*')
@@ -2383,6 +3404,67 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
                   );
                   if (matched) {
                     upsertCloudCategoryReconcilingDuplicate(db, tenantId, matched);
+                    success = true;
+                  } else {
+                    throw error;
+                  }
+                } else if (tableName === 'shifts' && isUniqueConflict) {
+                  // Reconcile idx_shifts_one_active_per_user split-brain cleanly without losing revenue or blocking children
+                  const { data: existingCloudShift } = await cloudSupabase
+                    .from('shifts')
+                    .select('id, status, total_revenue, total_expenses, ended_at')
+                    .eq('id', cleanedRecord.id)
+                    .eq('tenant_id', tenantId)
+                    .maybeSingle();
+
+                  if (existingCloudShift && existingCloudShift.status === 'closed') {
+                    const mergedRev = Math.max(Number(existingCloudShift.total_revenue) || 0, Number(cleanedRecord.total_revenue) || 0);
+                    const mergedExp = Math.max(Number(existingCloudShift.total_expenses) || 0, Number(cleanedRecord.total_expenses) || 0);
+                    await cloudSupabase
+                      .from('shifts')
+                      .update({ total_revenue: mergedRev, total_expenses: mergedExp })
+                      .eq('id', cleanedRecord.id)
+                      .eq('tenant_id', tenantId);
+                    db.run(
+                      `UPDATE shifts SET status = 'closed', ended_at = COALESCE(ended_at, ?), total_revenue = ?, total_expenses = ?, synced = 1, synced_at = datetime('now') WHERE id = ?`,
+                      [existingCloudShift.ended_at || new Date().toISOString(), mergedRev, mergedExp, recordId]
+                    );
+                    rescueQuarantinedShiftChildren(db, recordId);
+                    success = true;
+                  } else if (cleanedRecord.status === 'active') {
+                    const nowIso = new Date().toISOString();
+                    const closingCash = cleanedRecord.closing_cash ?? Math.max(
+                      0,
+                      Math.round(((Number(cleanedRecord.opening_cash) || 0) + (Number(cleanedRecord.total_revenue) || 0) - (Number(cleanedRecord.total_expenses) || 0)) * 100) / 100
+                    );
+                    const { error: closedInsErr } = await cloudSupabase.from('shifts').upsert({
+                      ...cleanedRecord,
+                      status: 'closed',
+                      ended_at: cleanedRecord.ended_at || nowIso,
+                      closing_cash: closingCash,
+                    });
+                    if (closedInsErr) throw closedInsErr;
+                    db.run(
+                      `UPDATE shifts SET status = 'closed', ended_at = COALESCE(ended_at, ?), closing_cash = COALESCE(closing_cash, ?), synced = 1, synced_at = datetime('now') WHERE id = ?`,
+                      [nowIso, closingCash, recordId]
+                    );
+                    rescueQuarantinedShiftChildren(db, recordId);
+                    success = true;
+                  } else {
+                    throw error;
+                  }
+                } else if (tableName === 'sessions' && isUniqueConflict) {
+                  const { data: existingCloudSess } = await cloudSupabase
+                    .from('sessions')
+                    .select('id, status, ended_at')
+                    .eq('id', cleanedRecord.id)
+                    .eq('tenant_id', tenantId)
+                    .maybeSingle();
+                  if (existingCloudSess && existingCloudSess.status === 'ended') {
+                    db.run(
+                      `UPDATE sessions SET status = 'ended', ended_at = COALESCE(ended_at, ?), synced = 1, synced_at = datetime('now') WHERE id = ?`,
+                      [existingCloudSess.ended_at || new Date().toISOString(), recordId]
+                    );
                     success = true;
                   } else {
                     throw error;
@@ -2417,9 +3499,11 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
         }
 
         if (success) {
+          directPushedOk++;
           db.run('UPDATE sync_queue SET synced = 1, error = NULL WHERE id = ?', [queueId]);
           console.log(`[sync] Synced ${operation} for ${tableName}:${recordId}`);
         } else {
+          directFailed++;
           // Track retry attempts instead of immediately permanently skipping
           const currentAttempts = (item.error && item.error.match(/\[attempt (\d+)\]/))
             ? parseInt(item.error.match(/\[attempt (\d+)\]/)![1], 10)
@@ -2429,6 +3513,18 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
           if (nextAttempt >= 5) {
             db.run('UPDATE sync_queue SET synced = 2, error = ? WHERE id = ?', [`Skipped after ${nextAttempt} attempts: ${errorMsg}`, queueId]);
             console.warn(`[sync] Item ${queueId} (${tableName}:${recordId}) permanently skipped after ${nextAttempt} attempts.`);
+            if (operation !== 'DELETE' && /23505|duplicate key|unique constraint/i.test(errorMsg)) {
+              try {
+                db.run(
+                  `UPDATE "${tableName}" SET synced = 1
+                   WHERE "id" = ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND synced = 0
+                     )`,
+                  [recordId, tableName, recordId]
+                );
+              } catch { }
+            }
           } else {
             db.run('UPDATE sync_queue SET error = ? WHERE id = ?', [`[attempt ${nextAttempt}] ${errorMsg}`, queueId]);
           }
@@ -2439,24 +3535,27 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<void> {
     // 4. Then pull latest changes from Cloud down to SQLite (unless pushOnly fast-path)
     if (tenantId && !opts.pushOnly) {
       await pullFromCloud(tenantId);
+      directPulled = true;
     }
 
     if (rawItems.length > 0) {
       pruneSyncedQueue(db, 100);
       saveDatabase();
     }
+    return { ok: directFailed === 0, pushed: directPushedOk, failedPush: directFailed, pulled: directPulled };
   } catch (err: any) {
+    directError = err.message || 'Sync failed';
     console.error('[sync] Error in sync execution:', err.message);
+    return { ok: false, pushed: directPushedOk, failedPush: directFailed, pulled: directPulled, error: directError };
   } finally {
     _isSyncing = false;
+    _inFlightSyncPromise = null;
     console.log('[sync] Sync cycle finished.');
-    if (_pendingImmediatePush) {
-      _pendingImmediatePush = false;
-      setTimeout(() => {
-        void runSync({ pushOnly: true });
-      }, 150);
-    }
+    scheduleQueuedFollowUp();
   }
+  })();
+  _inFlightSyncPromise = directTask;
+  return directTask;
 }
 
 /** Prepares a SQLite record row for Cloud Supabase compatibility. */
@@ -2493,6 +3592,23 @@ function cleanForCloud(tableName: string, record: Record<string, any>): Record<s
     'closing_cash',
     'total_revenue',
     'total_expenses',
+    'device_revenue',
+    'cafe_revenue',
+    'net_profit',
+    'shifts_count',
+    'cash_discrepancy',
+    'opening_balance',
+    'closing_balance',
+    'year',
+    'month',
+    'duration_minutes',
+    'grace_period_minutes',
+    'overtime_minutes',
+    'total_paused_minutes',
+    'quantity',
+    'delta',
+    'balance_after',
+    'capacity',
     'cost',
     'subtotal',
     'discount_amount',
@@ -2513,7 +3629,7 @@ function cleanForCloud(tableName: string, record: Record<string, any>): Record<s
         // Keep as string
       }
     }
-    if (realCols.includes(key) && result[key] !== null) {
+    if (realCols.includes(key) && result[key] !== null && result[key] !== undefined) {
       result[key] = Number(result[key]);
     }
   }

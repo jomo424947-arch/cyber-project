@@ -254,7 +254,16 @@ export async function login(req: Request, res: Response) {
             const db = getDb();
             const localHash = hashPassword(password);
             db.run(
-              `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
+              `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at)
+               VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))
+               ON CONFLICT(id) DO UPDATE SET
+                 email = excluded.email,
+                 full_name = excluded.full_name,
+                 role = excluded.role,
+                 password_hash = excluded.password_hash,
+                 tenant_id = excluded.tenant_id,
+                 synced = 1,
+                 synced_at = datetime('now')`,
               [userId, userEmail, fullName, role, localHash, tenantId]
             );
             saveDatabase();
@@ -401,10 +410,29 @@ export async function login(req: Request, res: Response) {
         }
       }
       const db = getDb();
+      // Never downgrade an existing admin/staff sync_token when a waiter/kitchen user logs in on the same tenant
+      let effectiveSyncToken = proxyRes.syncToken;
+      if (
+        localTenantConfig &&
+        localTenantConfig.tenant_id === proxyRes.tenant.id &&
+        localTenantConfig.sync_token &&
+        proxyRes.user.role !== 'admin' &&
+        proxyRes.user.role !== 'staff'
+      ) {
+        try {
+          const payloadB64 = localTenantConfig.sync_token.split('.')[1];
+          if (payloadB64) {
+            const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+            if (decoded?.role === 'admin' || decoded?.role === 'staff') {
+              effectiveSyncToken = localTenantConfig.sync_token;
+            }
+          }
+        } catch { }
+      }
       setActiveTenantConfig({
         tenant_id: proxyRes.tenant.id,
         tenant_name: proxyRes.tenant.name || cleanEmail,
-        owner_email: cleanEmail,
+        owner_email: localTenantConfig?.tenant_id === proxyRes.tenant.id ? (localTenantConfig?.owner_email || cleanEmail) : cleanEmail,
         status: proxyEffStatus,
         plan: proxyRes.license?.plan || proxyRes.tenant.plan || 'monthly_full',
         expires_at: proxyRes.license?.effective_ends_at ?? proxyRes.tenant.expires_at ?? null,
@@ -416,7 +444,7 @@ export async function login(req: Request, res: Response) {
         license_key_id: proxyRes.licenseKeyId ?? null,
         last_server_time_at: proxyRes.serverTime ?? new Date().toISOString(),
         last_successful_sync_at: proxyRes.serverTime ?? new Date().toISOString(),
-        sync_token: proxyRes.syncToken,
+        sync_token: effectiveSyncToken,
       }, db);
       const localHash = hashPassword(password);
       db.run(
@@ -1003,12 +1031,22 @@ export async function verifySignupOtp(req: Request, res: Response): Promise<void
           license_key_id: body.licenseKeyId ?? null,
           last_server_time_at: body.serverTime ?? new Date().toISOString(),
           last_successful_sync_at: body.serverTime ?? new Date().toISOString(),
-          sync_token: body.token ?? null,
+          sync_token: body.syncToken ?? body.token ?? null,
         });
 
         const localHash = typeof password === 'string' && password.length > 0 ? hashPassword(password) : null;
         db.run(
-          `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, phone, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO users (id, email, full_name, role, password_hash, phone, tenant_id, synced, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+           ON CONFLICT(id) DO UPDATE SET
+             email = excluded.email,
+             full_name = excluded.full_name,
+             role = excluded.role,
+             password_hash = COALESCE(excluded.password_hash, users.password_hash),
+             phone = COALESCE(excluded.phone, users.phone),
+             tenant_id = excluded.tenant_id,
+             synced = 1,
+             synced_at = datetime('now')`,
           [
             body.user.id,
             body.user.email,
@@ -1020,6 +1058,10 @@ export async function verifySignupOtp(req: Request, res: Response): Promise<void
           ]
         );
         saveDatabase();
+        try {
+          const { ensureCloudSseBridge } = require('../lib/sync-engine');
+          ensureCloudSseBridge();
+        } catch { }
 
         const localAccessToken = signToken({
           id: body.user.id,
@@ -1220,6 +1262,12 @@ export async function verifySignupOtp(req: Request, res: Response): Promise<void
     role: 'admin',
     tenant_id: tenantId,
   });
+  const syncToken = signSyncToken({
+    id: pending.user_id,
+    email: pending.email,
+    role: 'admin',
+    tenant_id: tenantId,
+  });
   const refreshToken = signRefreshToken({ id: pending.user_id });
   setAuthCookies(res, accessToken, refreshToken, false);
 
@@ -1256,6 +1304,7 @@ export async function verifySignupOtp(req: Request, res: Response): Promise<void
     trialBlocked,
     serverTime: nowIso,
     token: accessToken,
+    syncToken,
     refreshToken,
   });
 }
@@ -2138,17 +2187,27 @@ export async function activateTenant(req: Request, res: Response) {
 
     const localHash = hashPassword(password);
     db.run(
-      `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))
+       ON CONFLICT(id) DO UPDATE SET
+         email = excluded.email,
+         full_name = excluded.full_name,
+         role = excluded.role,
+         password_hash = excluded.password_hash,
+         tenant_id = excluded.tenant_id,
+         synced = 1,
+         synced_at = datetime('now')`,
       [user.id, email.trim().toLowerCase(), user.full_name || email.split('@')[0], user.role || 'admin', localHash, tenant.id]
     );
 
     for (const dev of cloudDevices) {
       db.run(
-        `INSERT INTO devices (id, name, type, status, specs, hourly_rate, hourly_rate_multi, archived, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO devices (id, name, type, status, specs, hourly_rate, hourly_rate_multi, archived, tenant_id, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name, type = excluded.type, status = excluded.status, specs = excluded.specs,
            hourly_rate = excluded.hourly_rate, hourly_rate_multi = excluded.hourly_rate_multi,
-           archived = excluded.archived, tenant_id = excluded.tenant_id`,
+           archived = excluded.archived, tenant_id = excluded.tenant_id, synced = 1, synced_at = datetime('now')`,
         [
           dev.id, dev.name, dev.type, dev.status || 'available',
           dev.specs ? JSON.stringify(dev.specs) : null,
@@ -2160,10 +2219,11 @@ export async function activateTenant(req: Request, res: Response) {
 
     for (const prod of cloudProducts) {
       db.run(
-        `INSERT INTO products (id, name, price, cost_price, stock, tenant_id) VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO products (id, name, price, cost_price, stock, tenant_id, synced, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name, price = excluded.price, cost_price = excluded.cost_price,
-           stock = excluded.stock, tenant_id = excluded.tenant_id`,
+           stock = excluded.stock, tenant_id = excluded.tenant_id, synced = 1, synced_at = datetime('now')`,
         [prod.id, prod.name, prod.price || 0, prod.cost_price ?? null, prod.stock || 0, tenant.id]
       );
     }
@@ -2255,7 +2315,16 @@ export async function activateTenant(req: Request, res: Response) {
   // Hash password and store user locally so they can log in offline
   const localHash = hashPassword(password);
   db.run(
-    `INSERT OR REPLACE INTO users (id, email, full_name, role, password_hash, tenant_id) VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO users (id, email, full_name, role, password_hash, tenant_id, synced, synced_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET
+       email = excluded.email,
+       full_name = excluded.full_name,
+       role = excluded.role,
+       password_hash = excluded.password_hash,
+       tenant_id = excluded.tenant_id,
+       synced = 1,
+       synced_at = datetime('now')`,
     [userId, email, cloudUser.full_name || email.split('@')[0], cloudUser.role, localHash, tenant.id]
   );
 
@@ -2269,7 +2338,8 @@ export async function activateTenant(req: Request, res: Response) {
     if (cloudDevices && cloudDevices.length > 0) {
       for (const dev of cloudDevices) {
         db.run(
-          `INSERT INTO devices (id, name, type, status, specs, hourly_rate, hourly_rate_multi, archived, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO devices (id, name, type, status, specs, hourly_rate, hourly_rate_multi, archived, tenant_id, synced, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
            ON CONFLICT(id) DO UPDATE SET
              name = excluded.name,
              type = excluded.type,
@@ -2278,7 +2348,9 @@ export async function activateTenant(req: Request, res: Response) {
              hourly_rate = excluded.hourly_rate,
              hourly_rate_multi = excluded.hourly_rate_multi,
              archived = excluded.archived,
-             tenant_id = excluded.tenant_id`,
+             tenant_id = excluded.tenant_id,
+             synced = 1,
+             synced_at = datetime('now')`,
           [
             dev.id,
             dev.name,
@@ -2302,12 +2374,17 @@ export async function activateTenant(req: Request, res: Response) {
     if (cloudProducts && cloudProducts.length > 0) {
       for (const prod of cloudProducts) {
         db.run(
-          `INSERT INTO products (id, name, price, tenant_id) VALUES (?, ?, ?, ?)
+          `INSERT INTO products (id, name, price, cost_price, stock, tenant_id, synced, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'))
            ON CONFLICT(id) DO UPDATE SET
              name = excluded.name,
              price = excluded.price,
-             tenant_id = excluded.tenant_id`,
-          [prod.id, prod.name, prod.price || 0, tenant.id]
+             cost_price = excluded.cost_price,
+             stock = excluded.stock,
+             tenant_id = excluded.tenant_id,
+             synced = 1,
+             synced_at = datetime('now')`,
+          [prod.id, prod.name, prod.price || 0, prod.cost_price ?? null, prod.stock || 0, tenant.id]
         );
       }
     }
@@ -2831,7 +2908,7 @@ export async function cloudSyncPush(req: Request, res: Response) {
   };
   if (!Array.isArray(items)) throw badRequest('items array required');
 
-  const results: Array<{ queueId: number; success: boolean; error?: string }> = [];
+  const results: Array<{ queueId: number; success: boolean; error?: string; reconciled?: Record<string, any> }> = [];
   let touchedSessions = false;
   let touchedKitchen = false;
 
@@ -2843,6 +2920,38 @@ export async function cloudSyncPush(req: Request, res: Response) {
     }
 
     try {
+      // Enforce tenant ownership on child tables that inherit tenant_id via parent sessions row
+      if (table_name === 'session_orders' || table_name === 'session_audit_log') {
+        let sessionIdToCheck = record?.session_id;
+        if (operation === 'DELETE' && !sessionIdToCheck) {
+          const { data: existingChild } = await cloudSupabase
+            .from(table_name)
+            .select('session_id')
+            .eq('id', record_id)
+            .maybeSingle();
+          sessionIdToCheck = existingChild?.session_id;
+        }
+        if (sessionIdToCheck) {
+          const { data: parentSess } = await cloudSupabase
+            .from('sessions')
+            .select('id')
+            .eq('id', sessionIdToCheck)
+            .eq('tenant_id', tenantId)
+            .maybeSingle();
+          if (!parentSess) {
+            if (operation === 'DELETE') {
+              results.push({ queueId, success: true });
+              continue;
+            }
+            results.push({ queueId, success: false, error: `Parent session ${sessionIdToCheck} not found for tenant` });
+            continue;
+          }
+        } else if (operation === 'DELETE') {
+          results.push({ queueId, success: true });
+          continue;
+        }
+      }
+
       if (operation === 'DELETE') {
         let q = cloudSupabase.from(table_name).delete().eq('id', record_id);
         if (TENANT_SCOPED_SYNC_TABLES.has(table_name)) {
@@ -2859,14 +2968,378 @@ export async function cloudSyncPush(req: Request, res: Response) {
         if (TENANT_SCOPED_SYNC_TABLES.has(table_name)) {
           sanitized.tenant_id = tenantId; // Force caller's authenticated tenant_id
         }
-        const { error } = await cloudSupabase.from(table_name).upsert(sanitized);
+
+        let reconciled: Record<string, any> | undefined;
+        let skipUpsert = false;
+
+        // Prevent stale Desktop pushes from reopening closed shifts, downgrading active shift revenue, or resurrecting ended sessions
+        if (table_name === 'shifts' && sanitized.status === 'active') {
+          const { data: existingShift } = await cloudSupabase
+            .from('shifts')
+            .select('id, status, total_revenue, total_expenses, ended_at')
+            .eq('id', sanitized.id || record_id)
+            .eq('tenant_id', tenantId)
+            .maybeSingle();
+
+          if (existingShift && existingShift.status === 'closed') {
+            const mergedRev = Math.max(Number(existingShift.total_revenue) || 0, Number(sanitized.total_revenue) || 0);
+            const mergedExp = Math.max(Number(existingShift.total_expenses) || 0, Number(sanitized.total_expenses) || 0);
+            const { error: mergeErr } = await cloudSupabase
+              .from('shifts')
+              .update({ total_revenue: mergedRev, total_expenses: mergedExp })
+              .eq('id', existingShift.id)
+              .eq('tenant_id', tenantId);
+            if (mergeErr) throw mergeErr;
+            reconciled = {
+              table: 'shifts',
+              id: existingShift.id,
+              action: 'keep_closed',
+              ended_at: existingShift.ended_at || new Date().toISOString(),
+            };
+            skipUpsert = true;
+          } else if (existingShift && existingShift.status === 'active') {
+            const cloudRev = Number(existingShift.total_revenue) || 0;
+            const localRev = Number(sanitized.total_revenue) || 0;
+            if (cloudRev > localRev) {
+              sanitized.total_revenue = cloudRev;
+            }
+          }
+        } else if (table_name === 'sessions' && sanitized.status === 'active') {
+          const { data: existingSess } = await cloudSupabase
+            .from('sessions')
+            .select('id, status, ended_at')
+            .eq('id', sanitized.id || record_id)
+            .eq('tenant_id', tenantId)
+            .maybeSingle();
+
+          if (existingSess && existingSess.status === 'ended') {
+            reconciled = {
+              table: 'sessions',
+              id: existingSess.id,
+              action: 'keep_ended',
+              ended_at: existingSess.ended_at || new Date().toISOString(),
+            };
+            skipUpsert = true;
+          }
+        }
+
+        let error: any = null;
+        if (!skipUpsert) {
+          const upRes = await cloudSupabase.from(table_name).upsert(sanitized);
+          error = upRes.error;
+        }
+
+        // Legacy cloud schema fallback: strip migration-022 snapshot columns if cloud hasn't applied them yet
+        if (
+          error &&
+          table_name === 'invoices' &&
+          ((error as any).code === 'PGRST204' || /final_play_mode|final_hourly_rate/i.test(error.message || ''))
+        ) {
+          const { final_play_mode: _m, final_hourly_rate: _r, ...legacyInvoice } = sanitized;
+          const retryRes = await cloudSupabase.from('invoices').upsert(legacyInvoice);
+          error = retryRes.error;
+        }
+
+        // Recover gracefully if a deleted/offline optional FK (e.g. created_by, customer_id, category_id) triggers 23503
+        if (error && (String((error as any).code || '') === '23503' || /foreign key constraint/i.test(String(error.message || '')))) {
+          const fkMsg = String(error.message || '') + ' ' + String((error as any).details || '');
+          const nullableFkCols = [
+            'created_by', 'updated_by', 'actor_id', 'transferred_by',
+            'paused_by', 'resumed_by', 'closed_by',
+            'preparing_by', 'ready_by', 'delivered_by', 'cancelled_by',
+            'customer_id', 'category_id', 'kitchen_order_item_id',
+          ];
+          const patched = { ...sanitized };
+          let strippedAny = false;
+          for (const col of nullableFkCols) {
+            if (patched[col] && (fkMsg.includes(col) || fkMsg.includes('users') || fkMsg.includes('customers') || fkMsg.includes('product_categories'))) {
+              if (col === 'customer_id' && !fkMsg.includes('customer')) continue;
+              if (col === 'category_id' && !fkMsg.includes('categor')) continue;
+              if (col === 'kitchen_order_item_id' && !fkMsg.includes('kitchen_order_item')) continue;
+              patched[col] = null;
+              strippedAny = true;
+            }
+          }
+          if (strippedAny) {
+            const retryFk = await cloudSupabase.from(table_name).upsert(patched);
+            error = retryFk.error;
+          }
+        }
+
+        if (error) {
+          const errCode = String((error as any).code || '');
+          const errMsg = String(error.message || '');
+          const isUniqueConflict = errCode === '23505' || /duplicate key|unique constraint/i.test(errMsg);
+
+          if (table_name === 'shifts' && isUniqueConflict) {
+            // Reconcile idx_shifts_one_active_per_user split-brain cleanly:
+            // 1) If this shift already exists on Cloud as 'closed', merge higher revenue/expenses without reopening it.
+            // 2) If this shift does not exist on Cloud and another active shift exists for the same user,
+            //    insert this offline shift as 'closed' so all child invoices/expenses satisfy FK constraints cleanly.
+            const { data: existingShift } = await cloudSupabase
+              .from('shifts')
+              .select('id, status, total_revenue, total_expenses, ended_at')
+              .eq('id', sanitized.id || record_id)
+              .eq('tenant_id', tenantId)
+              .maybeSingle();
+
+            if (existingShift && existingShift.status === 'closed') {
+              const mergedRev = Math.max(Number(existingShift.total_revenue) || 0, Number(sanitized.total_revenue) || 0);
+              const mergedExp = Math.max(Number(existingShift.total_expenses) || 0, Number(sanitized.total_expenses) || 0);
+              const { error: mergeErr } = await cloudSupabase
+                .from('shifts')
+                .update({ total_revenue: mergedRev, total_expenses: mergedExp })
+                .eq('id', existingShift.id)
+                .eq('tenant_id', tenantId);
+              if (mergeErr) throw mergeErr;
+              error = null;
+              reconciled = {
+                table: 'shifts',
+                id: existingShift.id,
+                action: 'keep_closed',
+                ended_at: existingShift.ended_at || new Date().toISOString(),
+              };
+            } else if (sanitized.status === 'active') {
+              const nowIso = new Date().toISOString();
+              const closingCash = sanitized.closing_cash ?? Math.max(
+                0,
+                Math.round(((Number(sanitized.opening_cash) || 0) + (Number(sanitized.total_revenue) || 0) - (Number(sanitized.total_expenses) || 0)) * 100) / 100
+              );
+              const closedEndedAt = sanitized.ended_at || nowIso;
+              const { error: closedInsErr } = await cloudSupabase.from('shifts').upsert({
+                ...sanitized,
+                status: 'closed',
+                ended_at: closedEndedAt,
+                closing_cash: closingCash,
+              });
+              if (closedInsErr) throw closedInsErr;
+              error = null;
+              reconciled = {
+                table: 'shifts',
+                id: sanitized.id || record_id,
+                action: 'closed_due_to_conflict',
+                ended_at: closedEndedAt,
+              };
+            }
+          } else if (table_name === 'sessions' && isUniqueConflict) {
+            const { data: existingSess } = await cloudSupabase
+              .from('sessions')
+              .select('id, status, ended_at')
+              .eq('id', sanitized.id || record_id)
+              .eq('tenant_id', tenantId)
+              .maybeSingle();
+            if (existingSess && existingSess.status === 'ended') {
+              error = null;
+              reconciled = {
+                table: 'sessions',
+                id: existingSess.id,
+                action: 'keep_ended',
+                ended_at: existingSess.ended_at || new Date().toISOString(),
+              };
+            }
+          } else if (table_name === 'invoices' && isUniqueConflict && sanitized.session_id) {
+            const { data: existingInv } = await cloudSupabase
+              .from('invoices')
+              .select('id')
+              .eq('session_id', sanitized.session_id)
+              .eq('tenant_id', tenantId)
+              .maybeSingle();
+            if (existingInv) {
+              error = null;
+              reconciled = {
+                table: 'invoices',
+                id: sanitized.id || record_id,
+                action: 'exists_for_session',
+                replacedById: existingInv.id,
+              };
+            }
+          } else if (table_name === 'kitchen_orders' && isUniqueConflict) {
+            // 1. Check client_request_id idempotency first
+            if (sanitized.client_request_id) {
+              const { data: dupByReq } = await cloudSupabase
+                .from('kitchen_orders')
+                .select('id, order_number')
+                .eq('tenant_id', tenantId)
+                .eq('client_request_id', sanitized.client_request_id)
+                .maybeSingle();
+              if (dupByReq && dupByReq.id !== (sanitized.id || record_id)) {
+                error = null;
+                reconciled = {
+                  table: 'kitchen_orders',
+                  id: sanitized.id || record_id,
+                  action: 'matched_client_request',
+                  replacedById: dupByReq.id,
+                  order_number: dupByReq.order_number,
+                };
+              }
+            }
+            // 2. Otherwise resolve daily order_number split-brain by assigning next sequential order_number
+            if (error && sanitized.business_date) {
+              const { data: maxRows } = await cloudSupabase
+                .from('kitchen_orders')
+                .select('order_number')
+                .eq('tenant_id', tenantId)
+                .eq('business_date', sanitized.business_date)
+                .order('order_number', { ascending: false })
+                .limit(1);
+              const nextOrderNum = Number(maxRows?.[0]?.order_number || 0) + 1;
+              const { error: renumErr } = await cloudSupabase.from('kitchen_orders').upsert({
+                ...sanitized,
+                order_number: nextOrderNum,
+              });
+              if (!renumErr) {
+                error = null;
+                reconciled = {
+                  table: 'kitchen_orders',
+                  id: sanitized.id || record_id,
+                  action: 'renumbered',
+                  order_number: nextOrderNum,
+                };
+              }
+            }
+          } else if (table_name === 'session_orders' && isUniqueConflict && sanitized.kitchen_order_item_id) {
+            const { data: existingSo } = await cloudSupabase
+              .from('session_orders')
+              .select('id')
+              .eq('kitchen_order_item_id', sanitized.kitchen_order_item_id)
+              .maybeSingle();
+            if (existingSo) {
+              error = null;
+              reconciled = {
+                table: 'session_orders',
+                id: sanitized.id || record_id,
+                action: 'exists_for_kitchen_item',
+                replacedById: existingSo.id,
+              };
+            }
+          } else if (table_name === 'session_pauses' && isUniqueConflict && sanitized.session_id) {
+            const { data: existingPause } = await cloudSupabase
+              .from('session_pauses')
+              .select('id')
+              .eq('session_id', sanitized.session_id)
+              .is('resumed_at', null)
+              .maybeSingle();
+            if (existingPause) {
+              error = null;
+              reconciled = {
+                table: 'session_pauses',
+                id: sanitized.id || record_id,
+                action: 'keep_existing_open',
+                replacedById: existingPause.id,
+              };
+            }
+          } else if (table_name === 'products' && isUniqueConflict && sanitized.name) {
+            const { data: existingProd } = await cloudSupabase
+              .from('products')
+              .select('id')
+              .eq('tenant_id', tenantId)
+              .eq('name', sanitized.name)
+              .maybeSingle();
+            if (existingProd) {
+              error = null;
+              reconciled = {
+                table: 'products',
+                id: sanitized.id || record_id,
+                action: 'matched_existing',
+                replacedById: existingProd.id,
+              };
+            }
+          } else if (table_name === 'customers' && isUniqueConflict && sanitized.username) {
+            const { data: existingCust } = await cloudSupabase
+              .from('customers')
+              .select('id')
+              .eq('tenant_id', tenantId)
+              .eq('username', sanitized.username)
+              .maybeSingle();
+            if (existingCust) {
+              error = null;
+              reconciled = {
+                table: 'customers',
+                id: sanitized.id || record_id,
+                action: 'matched_existing',
+                replacedById: existingCust.id,
+              };
+            }
+          } else if (table_name === 'cafe_tables' && isUniqueConflict && sanitized.table_number) {
+            const { data: existingTbl } = await cloudSupabase
+              .from('cafe_tables')
+              .select('id')
+              .eq('tenant_id', tenantId)
+              .eq('table_number', sanitized.table_number)
+              .maybeSingle();
+            if (existingTbl) {
+              error = null;
+              reconciled = {
+                table: 'cafe_tables',
+                id: sanitized.id || record_id,
+                action: 'matched_existing',
+                replacedById: existingTbl.id,
+              };
+            }
+          } else if (table_name === 'tenant_settings') {
+            if (errCode === 'PGRST205' || /does not exist|schema cache/i.test(errMsg)) {
+              error = null;
+              reconciled = { table: 'tenant_settings', id: sanitized.id || record_id, action: 'table_not_migrated' };
+            } else if (isUniqueConflict) {
+              const { id: _ignoredId, ...settingsPatch } = sanitized;
+              const { error: updErr } = await cloudSupabase
+                .from('tenant_settings')
+                .update(settingsPatch)
+                .eq('tenant_id', tenantId);
+              if (!updErr) {
+                error = null;
+                reconciled = { table: 'tenant_settings', id: sanitized.id || record_id, action: 'merged_by_tenant' };
+              }
+            }
+          } else if (table_name === 'monthly_closings' && isUniqueConflict && sanitized.year && sanitized.month) {
+            const { id: _ignoredId, ...closingPatch } = sanitized;
+            const { error: updErr } = await cloudSupabase
+              .from('monthly_closings')
+              .update(closingPatch)
+              .eq('tenant_id', tenantId)
+              .eq('year', sanitized.year)
+              .eq('month', sanitized.month);
+            if (!updErr) {
+              error = null;
+              reconciled = { table: 'monthly_closings', id: sanitized.id || record_id, action: 'merged_by_period' };
+            }
+          } else if (table_name === 'product_categories' && isUniqueConflict && sanitized.name) {
+            const { data: cloudCats } = await cloudSupabase
+              .from('product_categories')
+              .select('id, name')
+              .eq('tenant_id', tenantId);
+            const matched = (cloudCats || []).find(
+              (c: any) => String(c.name || '').trim().toLowerCase() === String(sanitized.name || '').trim().toLowerCase()
+            );
+            if (matched) {
+              error = null;
+              reconciled = { table: 'product_categories', id: sanitized.id || record_id, action: 'matched_existing', replacedById: matched.id };
+            }
+          }
+        }
+
         if (error) throw error;
-        results.push({ queueId, success: true });
+        results.push(reconciled ? { queueId, success: true, reconciled } : { queueId, success: true });
       } else {
         results.push({ queueId, success: true });
       }
 
-      if (table_name === 'sessions' || table_name === 'devices' || table_name === 'rooms' || table_name === 'cafe_tables') {
+      if (
+        table_name === 'sessions' ||
+        table_name === 'devices' ||
+        table_name === 'rooms' ||
+        table_name === 'cafe_tables' ||
+        table_name === 'shifts' ||
+        table_name === 'invoices' ||
+        table_name === 'session_transfers' ||
+        table_name === 'session_pauses' ||
+        table_name === 'reservations' ||
+        table_name === 'shift_expenses' ||
+        table_name === 'standalone_orders' ||
+        table_name === 'products' ||
+        table_name === 'product_categories' ||
+        table_name === 'tenant_settings'
+      ) {
         touchedSessions = true;
       }
       if (table_name === 'kitchen_orders' || table_name === 'kitchen_order_items' || table_name === 'session_orders') {
@@ -2899,13 +3372,34 @@ export async function cloudSyncPull(req: Request, res: Response) {
 
   const pickOrNull = (set: Set<string>, id: string | null | undefined) => (id && set.has(id) ? id : null);
 
+  // Chunked parent-row hydrator so tables with >1,000 rows (e.g. customers) never silently truncate
+  // and wipe FK references (such as sessions.customer_id = NULL) during full or kitchen-scope syncs.
+  const fetchRowsByIdsInChunks = async (
+    table: string,
+    ids: string[],
+    selectCols = '*',
+    chunkSize = 200
+  ): Promise<any[]> => {
+    if (ids.length === 0) return [];
+    const out: any[] = [];
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const chunk = ids.slice(i, i + chunkSize);
+      const { data } = await cloudSupabase!
+        .from(table)
+        .select(selectCols)
+        .eq('tenant_id', tenantId)
+        .in('id', chunk);
+      if (data && data.length > 0) out.push(...data);
+    }
+    return out;
+  };
+
   // Ultra-lightweight event-driven sync slice (~5-15 KB) triggered by Cloud SSE events or pre-checkout guard
   if (scope === 'kitchen') {
-    const [usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, activeSessionsRes, recentSessionsRes, kitchenOrdersRes] =
+    const [usersRes, devicesRes, categoriesRes, productsRes, roomsRes, tablesRes, activeSessionsRes, recentSessionsRes, kitchenOrdersRes] =
       await Promise.all([
         cloudSupabase.from('users').select('id').eq('tenant_id', tenantId),
         cloudSupabase.from('devices').select('*').eq('tenant_id', tenantId),
-        cloudSupabase.from('customers').select('id').eq('tenant_id', tenantId),
         cloudSupabase.from('product_categories').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('products').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
@@ -2918,7 +3412,6 @@ export async function cloudSyncPull(req: Request, res: Response) {
     const userIds = new Set<string>((usersRes.data || []).map((u: any) => u.id));
     const devices = devicesRes.data || [];
     const deviceIds = new Set<string>(devices.map((d: any) => d.id));
-    const customerIds = new Set<string>((customersRes.data || []).map((c: any) => c.id));
     const categories = categoriesRes.data || [];
     const categoryIds = new Set<string>(categories.map((c: any) => c.id));
     const products = (productsRes.data || []).map((p: any) => ({ ...p, category_id: pickOrNull(categoryIds, p.category_id) }));
@@ -2939,13 +3432,20 @@ export async function cloudSyncPull(req: Request, res: Response) {
       )
     );
     if (missingKoSessionIds.length > 0) {
-      const extraRes = await cloudSupabase
-        .from('sessions')
-        .select('*')
-        .eq('tenant_id', tenantId)
-        .in('id', missingKoSessionIds.slice(0, 60));
-      for (const s of extraRes.data || []) sessionMap.set(s.id, s);
+      const extraSessions = await fetchRowsByIdsInChunks('sessions', missingKoSessionIds.slice(0, 200));
+      for (const s of extraSessions) sessionMap.set(s.id, s);
     }
+
+    // Fetch ONLY the exact customers referenced by active/recent sessions (never capped at 1,000 oldest customers)
+    const referencedCustomerIds = Array.from(
+      new Set<string>(
+        Array.from(sessionMap.values())
+          .map((s: any) => s.customer_id)
+          .filter((cid: any): cid is string => Boolean(cid))
+      )
+    );
+    const customers = await fetchRowsByIdsInChunks('customers', referencedCustomerIds);
+    const customerIds = new Set<string>(customers.map((c: any) => c.id));
 
     const sessions = Array.from(sessionMap.values())
       .filter((s: any) => s.device_id && deviceIds.has(s.device_id))
@@ -2993,6 +3493,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
       scope: 'kitchen',
       data: {
         devices,
+        customers,
         product_categories: categories,
         products,
         rooms,
@@ -3009,12 +3510,11 @@ export async function cloudSyncPull(req: Request, res: Response) {
   if (!isStaffOrAdmin) {
     // Waiter & Kitchen terminals pull operational tables including recent ended sessions
     // so sessions closed on Cashier/Cloud immediately transition from 'active' -> 'ended' locally
-    const [tenantRes, usersRes, devicesRes, customersRes, categoriesRes, productsRes, roomsRes, tablesRes, activeSessionsRes, recentSessionsRes, kitchenOrdersRes, kitchenItemsRes] =
+    const [tenantRes, usersRes, devicesRes, categoriesRes, productsRes, roomsRes, tablesRes, activeSessionsRes, recentSessionsRes, kitchenOrdersRes, kitchenItemsRes] =
       await Promise.all([
         cloudSupabase.from('tenants').select('status, plan, expires_at').eq('id', tenantId).maybeSingle(),
         cloudSupabase.from('users').select('id, email, full_name, role, tenant_id, created_at, updated_at').eq('tenant_id', tenantId),
         cloudSupabase.from('devices').select('*').eq('tenant_id', tenantId),
-        cloudSupabase.from('customers').select('id, name, tenant_id, created_at').eq('tenant_id', tenantId),
         cloudSupabase.from('product_categories').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('products').select('*').eq('tenant_id', tenantId),
         cloudSupabase.from('rooms').select('*').eq('tenant_id', tenantId),
@@ -3027,7 +3527,6 @@ export async function cloudSyncPull(req: Request, res: Response) {
 
     const users = usersRes.data || [];
     const devices = devicesRes.data || [];
-    const customers = customersRes.data || [];
     const categories = categoriesRes.data || [];
     const rawProducts = productsRes.data || [];
     const rawRooms = roomsRes.data || [];
@@ -3048,15 +3547,23 @@ export async function cloudSyncPull(req: Request, res: Response) {
           .filter((sid: any): sid is string => Boolean(sid) && !sessionMap.has(sid))
       )
     );
-    let extraSessions: any[] = [];
-    if (missingKoSessionIds.length > 0) {
-      const extraRes = await cloudSupabase
-        .from('sessions')
-        .select('*')
-        .eq('tenant_id', tenantId)
-        .in('id', missingKoSessionIds.slice(0, 200));
-      extraSessions = extraRes.data || [];
-    }
+    const extraSessions = missingKoSessionIds.length > 0
+      ? await fetchRowsByIdsInChunks('sessions', missingKoSessionIds.slice(0, 200))
+      : [];
+
+    const allSessionsCombined = [...baseSessions, ...extraSessions];
+    const referencedCustomerIds = Array.from(
+      new Set<string>(
+        allSessionsCombined
+          .map((s: any) => s.customer_id)
+          .filter((cid: any): cid is string => Boolean(cid))
+      )
+    );
+    const customers = await fetchRowsByIdsInChunks(
+      'customers',
+      referencedCustomerIds,
+      'id, name, tenant_id, created_at'
+    );
 
     const userIds = new Set<string>(users.map((u: any) => u.id));
     const deviceIds = new Set<string>(devices.map((d: any) => d.id));
@@ -3068,7 +3575,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
     const rooms = rawRooms.map((r: any) => ({ ...r, device_id: pickOrNull(deviceIds, r.device_id) }));
     const cafe_tables = rawTables.map((t: any) => ({ ...t, device_id: pickOrNull(deviceIds, t.device_id) }));
 
-    const sessions = [...baseSessions, ...extraSessions]
+    const sessions = allSessionsCombined
       .filter((s: any) => s.device_id && deviceIds.has(s.device_id))
       .map((s: any) => ({
         ...s,
@@ -3119,34 +3626,36 @@ export async function cloudSyncPull(req: Request, res: Response) {
   // 60-second safety overlap prevents missing concurrent cloud commits or minor clock drift
   const safeSince = isIncremental ? new Date(sinceDate!.getTime() - 60_000).toISOString() : null;
 
-  let customersQuery = cloudSupabase.from('customers').select('*').eq('tenant_id', tenantId);
+  // Order newest-first on all large tables so full sync never truncates recent records behind 1,000 old ones
+  let customersQuery = cloudSupabase.from('customers').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
   let shiftsQuery = cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false });
   let sessionsQuery = cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).order('started_at', { ascending: false });
   let invoicesQuery = cloudSupabase.from('invoices').select('*').eq('tenant_id', tenantId).order('issued_at', { ascending: false });
-  let reservationsQuery = cloudSupabase.from('reservations').select('*').eq('tenant_id', tenantId);
-  let expensesQuery = cloudSupabase.from('shift_expenses').select('*').eq('tenant_id', tenantId);
+  let reservationsQuery = cloudSupabase.from('reservations').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
+  let expensesQuery = cloudSupabase.from('shift_expenses').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
   let kitchenOrdersQuery = cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
-  let kitchenItemsQuery = cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId);
-  let sessionOrdersQuery = cloudSupabase.from('session_orders').select('*, session:sessions!inner(tenant_id)').eq('session.tenant_id', tenantId);
-  let standaloneQuery = cloudSupabase.from('standalone_orders').select('*').eq('tenant_id', tenantId);
-  let transfersQuery = cloudSupabase.from('session_transfers').select('*').eq('tenant_id', tenantId);
-  let pausesQuery = cloudSupabase.from('session_pauses').select('*').eq('tenant_id', tenantId);
+  let kitchenItemsQuery = cloudSupabase.from('kitchen_order_items').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
+  let sessionOrdersQuery = cloudSupabase.from('session_orders').select('*, session:sessions!inner(tenant_id)').eq('session.tenant_id', tenantId).order('created_at', { ascending: false });
+  let standaloneQuery = cloudSupabase.from('standalone_orders').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
+  let transfersQuery = cloudSupabase.from('session_transfers').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
+  let pausesQuery = cloudSupabase.from('session_pauses').select('*').eq('tenant_id', tenantId).order('paused_at', { ascending: false });
   let stockLogsQuery = cloudSupabase.from('product_stock_logs').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: false });
-  let closingsQuery = cloudSupabase.from('monthly_closings').select('*').eq('tenant_id', tenantId);
+  let closingsQuery = cloudSupabase.from('monthly_closings').select('*').eq('tenant_id', tenantId).order('updated_at', { ascending: false });
 
   if (safeSince) {
+    const twoDaysAgoIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
     customersQuery = customersQuery.gt('created_at', safeSince);
     shiftsQuery = shiftsQuery.or(`status.eq.active,created_at.gt.${safeSince},ended_at.gt.${safeSince}`);
     sessionsQuery = sessionsQuery.or(`status.eq.active,created_at.gt.${safeSince},ended_at.gt.${safeSince}`);
-    invoicesQuery = invoicesQuery.or(`issued_at.gt.${safeSince},paid_at.gt.${safeSince}`);
-    reservationsQuery = reservationsQuery.or(`status.in.(pending,active),created_at.gt.${safeSince}`);
+    invoicesQuery = invoicesQuery.or(`paid.eq.false,issued_at.gt.${safeSince},paid_at.gt.${safeSince}`);
+    reservationsQuery = reservationsQuery.or(`status.in.(pending,active),created_at.gt.${safeSince},reserved_until.gt.${twoDaysAgoIso}`);
     expensesQuery = expensesQuery.gt('created_at', safeSince);
     kitchenOrdersQuery = kitchenOrdersQuery.or(`status.in.(pending,preparing,ready),updated_at.gt.${safeSince}`);
     kitchenItemsQuery = kitchenItemsQuery.gt('created_at', safeSince);
     sessionOrdersQuery = sessionOrdersQuery.gt('created_at', safeSince);
     standaloneQuery = standaloneQuery.gt('created_at', safeSince);
     transfersQuery = transfersQuery.gt('created_at', safeSince);
-    pausesQuery = pausesQuery.or(`paused_at.gt.${safeSince},resumed_at.gt.${safeSince}`);
+    pausesQuery = pausesQuery.or(`resumed_at.is.null,paused_at.gt.${safeSince},resumed_at.gt.${safeSince}`);
     stockLogsQuery = stockLogsQuery.gt('created_at', safeSince);
     closingsQuery = closingsQuery.gt('updated_at', safeSince);
   }
@@ -3192,21 +3701,57 @@ export async function cloudSyncPull(req: Request, res: Response) {
   const rooms = (roomsRes.data || []).map((r: any) => ({ ...r, device_id: pickOrNull(deviceIds, r.device_id) }));
   const cafe_tables = (tablesRes.data || []).map((t: any) => ({ ...t, device_id: pickOrNull(deviceIds, t.device_id) }));
 
-  // In incremental mode, fetch any parent rows referenced by incremental child rows so FK integrity stays 100% airtight
+  // Hydrate any parent rows referenced by child rows in BOTH incremental AND full modes
+  // so cafés with >1,000 customers/sessions/shifts never lose FK links (e.g. customer_id wiped to NULL)
   const rawSessionsList: any[] = [...(sessionsRes.data || [])];
   const rawShiftsList: any[] = [...(shiftsRes.data || [])];
   const rawCustomersList: any[] = [...(customersRes.data || [])];
   const rawKitchenOrdersList: any[] = [...(kitchenOrdersRes.data || [])];
   const rawInvoicesList: any[] = invoicesRes.data || [];
   const rawReservationsList: any[] = reservationsRes.data || [];
-  const rawExpensesList: any[] = expensesRes.data || [];
+  const rawExpensesList: any[] = [...(expensesRes.data || [])];
   const rawKitchenItemsList: any[] = kitchenItemsRes.data || [];
-  const rawSessionOrdersList: any[] = ordersRes.data || [];
+  const rawSessionOrdersList: any[] = [...(ordersRes.data || [])];
   const rawStandaloneList: any[] = standaloneRes.data || [];
   const rawTransfersList: any[] = transfersRes.data || [];
   const rawPausesList: any[] = pausesRes.data || [];
 
+  // In incremental mode, also include ALL session_orders for active sessions & ALL shift_expenses for active shifts
+  // so Desktop can accurately prune voided session orders & deleted shift expenses without full-table scans.
   if (isIncremental) {
+    const activeSessIds = rawSessionsList
+      .filter((s: any) => s.status === 'active' && s.id)
+      .map((s: any) => String(s.id));
+    const activeShIds = rawShiftsList
+      .filter((sh: any) => sh.status === 'active' && sh.id)
+      .map((sh: any) => String(sh.id));
+
+    const [activeSoRes, activeExpRes] = await Promise.all([
+      activeSessIds.length > 0
+        ? cloudSupabase.from('session_orders').select('*').in('session_id', activeSessIds)
+        : Promise.resolve({ data: [] }),
+      activeShIds.length > 0
+        ? cloudSupabase.from('shift_expenses').select('*').eq('tenant_id', tenantId).in('shift_id', activeShIds)
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    const seenSoIds = new Set<string>(rawSessionOrdersList.map((so: any) => String(so.id)));
+    for (const so of activeSoRes.data || []) {
+      if (so.id && !seenSoIds.has(String(so.id))) {
+        seenSoIds.add(String(so.id));
+        rawSessionOrdersList.push(so);
+      }
+    }
+    const seenExpIds = new Set<string>(rawExpensesList.map((ex: any) => String(ex.id)));
+    for (const ex of activeExpRes.data || []) {
+      if (ex.id && !seenExpIds.has(String(ex.id))) {
+        seenExpIds.add(String(ex.id));
+        rawExpensesList.push(ex);
+      }
+    }
+  }
+
+  {
     const presentSessionIds = new Set<string>(rawSessionsList.map((s: any) => s.id));
     const missingSessionIds = Array.from(new Set<string>([
       ...rawInvoicesList.map((r: any) => r.session_id),
@@ -3230,31 +3775,25 @@ export async function cloudSyncPull(req: Request, res: Response) {
         .filter((id: any): id is string => Boolean(id) && !presentKitchenOrderIds.has(id))
     ));
 
-    const [extraSessionsRes, extraShiftsRes, extraKoRes] = await Promise.all([
-      missingSessionIds.length > 0
-        ? cloudSupabase.from('sessions').select('*').eq('tenant_id', tenantId).in('id', missingSessionIds.slice(0, 200))
-        : Promise.resolve({ data: [] }),
-      missingShiftIds.length > 0
-        ? cloudSupabase.from('shifts').select('*').eq('tenant_id', tenantId).in('id', missingShiftIds.slice(0, 200))
-        : Promise.resolve({ data: [] }),
-      missingKitchenOrderIds.length > 0
-        ? cloudSupabase.from('kitchen_orders').select('*').eq('tenant_id', tenantId).in('id', missingKitchenOrderIds.slice(0, 200))
-        : Promise.resolve({ data: [] }),
+    const [extraSessions, extraShifts, extraKos] = await Promise.all([
+      fetchRowsByIdsInChunks('sessions', missingSessionIds),
+      fetchRowsByIdsInChunks('shifts', missingShiftIds),
+      fetchRowsByIdsInChunks('kitchen_orders', missingKitchenOrderIds),
     ]);
 
-    for (const s of extraSessionsRes.data || []) {
+    for (const s of extraSessions) {
       if (!presentSessionIds.has(s.id)) {
         presentSessionIds.add(s.id);
         rawSessionsList.push(s);
       }
     }
-    for (const sh of extraShiftsRes.data || []) {
+    for (const sh of extraShifts) {
       if (!presentShiftIds.has(sh.id)) {
         presentShiftIds.add(sh.id);
         rawShiftsList.push(sh);
       }
     }
-    for (const ko of extraKoRes.data || []) {
+    for (const ko of extraKos) {
       if (!presentKitchenOrderIds.has(ko.id)) {
         presentKitchenOrderIds.add(ko.id);
         rawKitchenOrdersList.push(ko);
@@ -3268,12 +3807,8 @@ export async function cloudSyncPull(req: Request, res: Response) {
     ].filter((id: any): id is string => Boolean(id) && !presentCustomerIds.has(id))));
 
     if (missingCustomerIds.length > 0) {
-      const extraCustRes = await cloudSupabase
-        .from('customers')
-        .select('*')
-        .eq('tenant_id', tenantId)
-        .in('id', missingCustomerIds.slice(0, 200));
-      for (const c of extraCustRes.data || []) {
+      const extraCusts = await fetchRowsByIdsInChunks('customers', missingCustomerIds);
+      for (const c of extraCusts) {
         if (!presentCustomerIds.has(c.id)) {
           presentCustomerIds.add(c.id);
           rawCustomersList.push(c);
@@ -3314,7 +3849,7 @@ export async function cloudSyncPull(req: Request, res: Response) {
     }));
 
   const shift_expenses = rawExpensesList
-    .filter((ex: any) => ex.shift_id && shiftIds.has(ex.shift_id))
+    .filter((ex: any) => !ex.shift_id || shiftIds.has(ex.shift_id))
     .map((ex: any) => ({ ...ex, created_by: pickOrNull(userIds, ex.created_by) }));
 
   const kitchen_orders = rawKitchenOrdersList
@@ -3421,9 +3956,34 @@ export async function triggerSync(_req: Request, res: Response) {
     return;
   }
   const { runSync } = require('../lib/sync-engine');
-  await runSync({ forceFullPull: true });
+  const result = await runSync({ forceFullPull: true });
+  if (result?.authExpired) {
+    res.json({
+      success: false,
+      authExpired: true,
+      pushed: result.pushed ?? 0,
+      failedPush: result.failedPush ?? 0,
+      pulled: false,
+      message: 'انتهت جلسة الربط السحابي — يرجى تسجيل الخروج وتسجيل الدخول مرة أخرى أثناء الاتصال بالإنترنت.',
+    });
+    return;
+  }
+  if (result && result.ok === false) {
+    res.json({
+      success: false,
+      pushed: result.pushed ?? 0,
+      failedPush: result.failedPush ?? 0,
+      pulled: Boolean(result.pulled),
+      error: result.error,
+      message: 'تعذرت المزامنة مع السحابة حالياً. تأكد من الاتصال بالإنترنت وحاول مرة أخرى.',
+    });
+    return;
+  }
   res.json({
     success: true,
+    pushed: result?.pushed ?? 0,
+    failedPush: result?.failedPush ?? 0,
+    pulled: Boolean(result?.pulled),
     message: 'Synchronization completed successfully',
   });
 }

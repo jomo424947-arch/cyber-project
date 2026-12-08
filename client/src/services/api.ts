@@ -232,7 +232,16 @@ export interface DataService {
   getSuperAdminSettings(secretKey: string): Promise<{ success: boolean; settings: { commercial_config: any; licensing_config: any; disposable_email_domains: string[] } }>;
   updateSuperAdminSettings(secretKey: string, payload: { commercial_config?: any; licensing_config?: any; disposable_email_domains?: string[] }): Promise<{ success: boolean; updatedKeys: string[] }>;
   listPublicEmployees(): Promise<User[]>;
-  syncCloud?(): Promise<{ success: boolean; message: string }>;
+  syncCloud?(): Promise<{
+    success: boolean;
+    message: string;
+    disabled?: boolean;
+    authExpired?: boolean;
+    pushed?: number;
+    failedPush?: number;
+    pulled?: boolean;
+    error?: string;
+  }>;
 
   // employees management
   listEmployees(): Promise<User[]>;

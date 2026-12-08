@@ -4,6 +4,7 @@ import { cloudSupabase } from '../lib/cloud-supabase';
 import { getDb, saveDatabase } from '../lib/database';
 import { badRequest, conflict, notFound } from '../lib/errors';
 import { triggerImmediateSync, upsertCloudCategoryReconcilingDuplicate } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 
 const DEFAULT_CATEGORIES = [
   { name: 'أكل', icon: 'restaurant', color: '#FF7A00', sort_order: 1 },
@@ -183,6 +184,7 @@ export async function createProductCategory(req: Request, res: Response) {
   }
 
   res.status(201).json({ data: { ...data, product_count: 0 } });
+  emitTenantEvent(tenantId, 'session.updated', { action: 'category_created', categoryId: data.id });
   triggerImmediateSync();
 }
 
@@ -235,6 +237,7 @@ export async function updateProductCategory(req: Request, res: Response) {
 
   if (error) throw error;
   res.json({ data });
+  emitTenantEvent(tenantId, 'session.updated', { action: 'category_updated', categoryId: id });
   triggerImmediateSync();
 }
 
@@ -254,6 +257,7 @@ export async function reorderProductCategories(req: Request, res: Response) {
   }
 
   res.json({ success: true });
+  emitTenantEvent(tenantId, 'session.updated', { action: 'categories_reordered' });
   triggerImmediateSync();
 }
 
@@ -287,5 +291,6 @@ export async function deleteProductCategory(req: Request, res: Response) {
 
   if (error) throw error;
   res.json({ success: true });
+  emitTenantEvent(tenantId, 'session.updated', { action: 'category_deleted', categoryId: id });
   triggerImmediateSync();
 }

@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { notFound, badRequest, conflict, forbidden } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import { assertPeriodNotClosed } from './monthly-closings.controller';
 import type { DbShift, DbShiftExpense } from '../lib/types';
 
@@ -153,6 +154,7 @@ export async function startShift(req: Request, res: Response) {
   if (error) throw error;
 
   res.status(201).json({ data: data as unknown as DbShift });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'shift_started', shiftId: data.id });
   triggerImmediateSync();
 }
 
@@ -248,6 +250,7 @@ export async function closeShift(req: Request, res: Response) {
   if (error) throw error;
 
   res.json({ data: data as unknown as DbShift });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'shift_closed', shiftId: data.id });
   triggerImmediateSync();
 }
 
@@ -480,6 +483,8 @@ export async function createShiftExpense(req: Request, res: Response) {
   }
 
   res.status(201).json({ data: data as unknown as DbShiftExpense });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'expense_created', shiftId: id });
+  triggerImmediateSync();
 }
 
 /** POST /api/shifts/expenses — Quick-add expense to current user's active shift. */
@@ -552,6 +557,8 @@ export async function createQuickExpense(req: Request, res: Response) {
   }
 
   res.status(201).json({ data: data as unknown as DbShiftExpense });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'expense_created', shiftId: activeShift.id });
+  triggerImmediateSync();
 }
 
 /** DELETE /api/shifts/:id/expenses/:expenseId — Delete an expense. */
@@ -608,4 +615,6 @@ export async function deleteShiftExpense(req: Request, res: Response) {
   }
 
   res.json({ success: true, message: 'Expense deleted successfully' });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'expense_deleted', shiftId: id });
+  triggerImmediateSync();
 }

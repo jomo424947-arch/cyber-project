@@ -64,10 +64,26 @@ export default function DashboardPage() {
     setSyncing(true);
     try {
       if (dataService.syncCloud) {
-        await dataService.syncCloud();
+        const syncRes = await dataService.syncCloud();
+        if (syncRes && syncRes.success === false && !syncRes.disabled) {
+          toast(
+            syncRes.message ||
+              (language === 'ar'
+                ? 'تعذرت المزامنة مع السحابة حالياً، تم عرض البيانات المحلية.'
+                : 'Cloud sync failed, showing local data.'),
+            'error'
+          );
+        } else if (syncRes && syncRes.failedPush && syncRes.failedPush > 0) {
+          toast(
+            language === 'ar'
+              ? `تمت المزامنة مع وجود ${syncRes.failedPush} سجل قيد إعادة المحاولة.`
+              : `Synced with ${syncRes.failedPush} item(s) pending retry.`,
+            'info'
+          );
+        }
       }
     } catch (e) {
-      // ignore sync errors, refetch local
+      // ignore network error, still refetch local state
     }
     await refetch();
     setSyncing(false);

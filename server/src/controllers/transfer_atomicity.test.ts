@@ -26,6 +26,11 @@ describe('Session Transfer Atomicity & Self-Healing Suite', () => {
     db.run('DELETE FROM sessions');
     db.run('DELETE FROM devices');
     db.run('DELETE FROM sync_queue');
+    db.run(
+      `INSERT OR IGNORE INTO users (id, email, full_name, role, tenant_id, synced)
+       VALUES (?, 'admin@ccms.com', 'Admin Test', 'admin', ?, 1)`,
+      [testUserId, testTenantId]
+    );
 
     resJsonData = null;
     res = {

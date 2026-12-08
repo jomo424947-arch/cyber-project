@@ -129,7 +129,16 @@ export const realService: DataService = {
   },
 
   async syncCloud() {
-    const { data } = await http.post<{ success: boolean; message: string }>('/api/auth/sync', undefined, {
+    const { data } = await http.post<{
+      success: boolean;
+      message: string;
+      disabled?: boolean;
+      authExpired?: boolean;
+      pushed?: number;
+      failedPush?: number;
+      pulled?: boolean;
+      error?: string;
+    }>('/api/auth/sync', undefined, {
       timeout: 60000,
     });
     return data;

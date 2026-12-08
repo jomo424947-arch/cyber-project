@@ -555,7 +555,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_shifts_one_active_per_user ON shifts(user_
 -- shift_expenses
 CREATE TABLE IF NOT EXISTS shift_expenses (
   id          TEXT PRIMARY KEY,
-  shift_id    TEXT NOT NULL REFERENCES shifts(id) ON DELETE CASCADE,
+  shift_id    TEXT REFERENCES shifts(id) ON DELETE CASCADE,
   tenant_id   TEXT,
   amount      REAL NOT NULL CHECK (amount > 0),
   category    TEXT NOT NULL DEFAULT '',
@@ -699,7 +699,7 @@ function executeSchemaSafe(db: SqlJsDatabase, schemaSql: string): void {
 }
 
 // ─── Schema Version & Clean Shutdown Marker ──────────────────────────────────
-const CURRENT_SCHEMA_VERSION = 23;
+const CURRENT_SCHEMA_VERSION = 24;
 
 function getLockPath(dbPath: string): string {
   return `${dbPath}.lock`;
@@ -860,6 +860,10 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): boolean {
           SET duration_minutes = ?, total_cost = ?, ended_at = ?, synced = 0
           WHERE id = ?
         `, [durationMinutes, totalCost, endedAt, id]);
+        db.run(
+          `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES ('sessions', ?, 'UPDATE', ?)`,
+          [id, JSON.stringify({ duration_minutes: durationMinutes, total_cost: totalCost, ended_at: endedAt })]
+        );
 
         if (!invId) {
           const invNewId = crypto.randomUUID();
@@ -867,6 +871,13 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): boolean {
             INSERT OR IGNORE INTO invoices (id, session_id, amount, subtotal, paid, payment_method, paid_at, issued_at, tenant_id, synced)
             VALUES (?, ?, ?, ?, 1, 'cash', ?, ?, ?, 0)
           `, [invNewId, id, totalCost, totalCost, endedAt, endedAt, tenantId]);
+          const invMod = typeof (db as any).getRowsModified === 'function' ? (db as any).getRowsModified() : 1;
+          if (invMod > 0) {
+            db.run(
+              `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES ('invoices', ?, 'INSERT', ?)`,
+              [invNewId, JSON.stringify({ session_id: id, amount: totalCost })]
+            );
+          }
         }
       }
       console.log('[database:heal] Successfully healed broken ended sessions.');
@@ -901,6 +912,10 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): boolean {
           SET duration_minutes = ?, total_cost = ?, synced = 0
           WHERE id = ?
         `, [scheduledMins, cappedCost, id]);
+        db.run(
+          `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES ('sessions', ?, 'UPDATE', ?)`,
+          [id, JSON.stringify({ duration_minutes: scheduledMins, total_cost: cappedCost })]
+        );
       }
       console.log('[database:heal] Runaway fixed sessions healed.');
     }
@@ -914,7 +929,8 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): boolean {
     `);
     if (strandedRes.length > 0 && strandedRes[0].values.length > 0) {
       healed = true;
-      console.log(`[database:heal] Detected ${strandedRes[0].values.length} stranded in_use device(s). Releasing to available...`);
+      const strandedIds = strandedRes[0].values.map((row: any[]) => String(row[0])).filter(Boolean);
+      console.log(`[database:heal] Detected ${strandedIds.length} stranded in_use device(s). Releasing to available...`);
       db.run(`
         UPDATE devices
         SET status = 'available', synced = 0
@@ -922,6 +938,12 @@ function runIntegrityAndDstSelfHealing(db: SqlJsDatabase): boolean {
           SELECT device_id FROM sessions WHERE status = 'active' AND device_id IS NOT NULL
         )
       `);
+      for (const devId of strandedIds) {
+        db.run(
+          `INSERT INTO sync_queue (table_name, record_id, operation, payload) VALUES ('devices', ?, 'UPDATE', ?)`,
+          [devId, JSON.stringify({ status: 'available' })]
+        );
+      }
       console.log('[database:heal] Stranded devices released successfully.');
     }
   } catch (healErr: any) {
@@ -1412,7 +1434,7 @@ export async function initDatabase(): Promise<SqlJsDatabase> {
 
       CREATE TABLE IF NOT EXISTS shift_expenses (
         id          TEXT PRIMARY KEY,
-        shift_id    TEXT NOT NULL REFERENCES shifts(id) ON DELETE CASCADE,
+        shift_id    TEXT REFERENCES shifts(id) ON DELETE CASCADE,
         tenant_id   TEXT,
         amount      REAL NOT NULL CHECK (amount > 0),
         category    TEXT NOT NULL DEFAULT '',
@@ -1807,20 +1829,104 @@ CREATE INDEX IF NOT EXISTS idx_monthly_closings_status ON monthly_closings(statu
     console.error('[database] Migration 023 (tenant_settings & invoice snapshot) failed:', m23Err.message);
   }
 
+  // Migration 024:
+  // 1. Align shift_expenses.shift_id with Postgres migration 018 (nullable for general store expenses)
+  // 2. Self-heal orphaned synced=0 flags on users/devices/products seeded by legacy activateTenant/login
+  //    that have ZERO entries in sync_queue (preventing permanent pull-skip lockouts on upgraded DBs).
+  try {
+    const seInfo = _db.exec("PRAGMA table_info(shift_expenses)");
+    const shiftIdCol = seInfo[0]?.values.find((v) => v[1] === 'shift_id');
+    const isShiftIdNotNull = shiftIdCol && Number(shiftIdCol[3]) === 1;
+    if (isShiftIdNotNull) {
+      console.log('[database] Running migration 024: making shift_expenses.shift_id nullable...');
+      _db.run('BEGIN;');
+      try {
+        _db.run(`
+          CREATE TABLE shift_expenses_new (
+            id          TEXT PRIMARY KEY,
+            shift_id    TEXT REFERENCES shifts(id) ON DELETE CASCADE,
+            tenant_id   TEXT,
+            amount      REAL NOT NULL CHECK (amount > 0),
+            category    TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL,
+            created_by  TEXT REFERENCES users(id),
+            created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            synced      INTEGER NOT NULL DEFAULT 0,
+            synced_at   TEXT
+          );
+        `);
+        _db.run(`
+          INSERT INTO shift_expenses_new (id, shift_id, tenant_id, amount, category, description, created_by, created_at, synced, synced_at)
+          SELECT id, shift_id, tenant_id, amount, category, description, created_by, created_at, synced, synced_at
+          FROM shift_expenses;
+        `);
+        _db.run('DROP TABLE shift_expenses;');
+        _db.run('ALTER TABLE shift_expenses_new RENAME TO shift_expenses;');
+        _db.run('CREATE INDEX IF NOT EXISTS idx_shift_expenses_shift ON shift_expenses(shift_id);');
+        _db.run('CREATE INDEX IF NOT EXISTS idx_shift_expenses_tenant ON shift_expenses(tenant_id);');
+        _db.run('COMMIT;');
+        console.log('[database] Migration 024: shift_expenses.shift_id is now nullable.');
+      } catch (seRebuildErr) {
+        try { _db.run('ROLLBACK;'); } catch { }
+        throw seRebuildErr;
+      }
+    }
+
+    // Heal orphaned synced=0 rows seeded by legacy activation/login (never queued in sync_queue)
+    for (const tbl of ['users', 'devices', 'products'] as const) {
+      try {
+        _db.run(
+          `UPDATE "${tbl}"
+           SET synced = 1, synced_at = COALESCE(synced_at, datetime('now'))
+           WHERE synced = 0 AND synced_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = "${tbl}".id
+             )`,
+          [tbl]
+        );
+      } catch { }
+    }
+  } catch (m24Err: any) {
+    console.error('[database] Migration 024 (shift_expenses nullable & orphan synced heal) failed:', m24Err.message);
+  }
+
   try {
     _db.run(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
   } catch { }
+  } // end if (schemaModified)
 
-  // Re-enable foreign keys after all schema updates and migrations have safely completed
+  // Always enforce foreign keys on EVERY boot (including fast boot) for parity with migrated boot
   try {
     _db.run('PRAGMA foreign_keys = ON;');
   } catch (fkErr: any) {
-    console.warn('[database] Failed to re-enable foreign keys:', fkErr?.message || fkErr);
+    console.warn('[database] Failed to enable foreign keys:', fkErr?.message || fkErr);
   }
-  } // end if (schemaModified)
 
   // Register process exit listeners for safe shutdown
   registerLifecycleHandlers();
+
+  // Clean up stale ccms.db.tmp* files older than 24h once the main database loaded cleanly
+  if (loaded && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
+    try {
+      const dataDir = path.dirname(dbPath);
+      const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+      let cleanedTmp = 0;
+      for (const f of fs.readdirSync(dataDir)) {
+        if (!f.startsWith('ccms.db.tmp')) continue;
+        const fullPath = path.join(dataDir, f);
+        try {
+          const st = fs.statSync(fullPath);
+          if (st.mtimeMs < cutoffMs) {
+            fs.unlinkSync(fullPath);
+            cleanedTmp++;
+          }
+        } catch { }
+      }
+      if (cleanedTmp > 0) {
+        console.log(`[database] Cleaned up ${cleanedTmp} stale temporary DB snapshot file(s).`);
+      }
+    } catch { }
+  }
 
   // Run self-healing routine for DST clock jumps, broken sessions and runaway overtime
   const healed = runIntegrityAndDstSelfHealing(_db);

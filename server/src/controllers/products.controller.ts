@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase';
 import { cloudSupabase } from '../lib/cloud-supabase';
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { triggerImmediateSync } from '../lib/sync-engine';
+import { emitTenantEvent } from '../lib/realtime';
 import { getActiveShiftForUserOrTenant } from '../lib/shifts.helper';
 
 /** GET /api/products — list all café products. */
@@ -96,6 +97,7 @@ export async function createProduct(req: Request, res: Response) {
   }
 
   res.status(201).json({ data });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'product_created', productId: data.id });
   triggerImmediateSync();
 }
 
@@ -165,6 +167,7 @@ export async function updateProduct(req: Request, res: Response) {
   }
 
   res.json({ data });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'product_updated', productId: id });
   triggerImmediateSync();
 }
 
@@ -220,6 +223,7 @@ export async function adjustProductStock(req: Request, res: Response) {
   }
 
   res.json({ data: updatedProduct, log: stockLog });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'product_stock_adjusted', productId: id });
   triggerImmediateSync();
 }
 
@@ -332,6 +336,7 @@ export async function createStandaloneSale(req: Request, res: Response) {
   });
 
   res.status(201).json({ data: order });
+  emitTenantEvent(req.user!.tenant_id, 'session.updated', { action: 'standalone_sale', productId: product_id });
   triggerImmediateSync();
 }
 
@@ -392,6 +397,7 @@ export async function deleteProduct(req: Request, res: Response) {
   }
 
   res.json({ success: true });
+  emitTenantEvent(tenantId, 'session.updated', { action: 'product_deleted', productId: id });
   triggerImmediateSync();
 }
 
