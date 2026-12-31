@@ -105,9 +105,16 @@ export async function revenueReport(req: Request, res: Response) {
   const monthStartMs = fromZonedTime(startOfMonthZoned, tz).getTime();
 
   // Dashboard only needs today's totals (?scope=today) — avoid scanning 30 days of history every 15s.
+  // For full reports, cover the earliest of monthStartMs, weekStartMs, and 30 days ago so day 31 of
+  // 31-day months (e.g. Dec 31) never drops morning transactions from the 1st of the month.
+  const fullWindowStartMs = Math.min(
+    monthStartMs,
+    weekStartMs,
+    fromZonedTime(startOfDay(subDays(nowZoned, 30)), tz).getTime()
+  );
   const sinceIso = scope === 'today'
     ? new Date(todayStartMs).toISOString()
-    : subDays(now, 30).toISOString();
+    : new Date(fullWindowStartMs).toISOString();
 
   // 1. Fetch paid invoices for the target window (paginated beyond PostgREST's 1000-row cap)
   const invoicesRes = await fetchAllPages(() =>

@@ -155,6 +155,39 @@ const SYNCED_TRACKED_TABLES = new Set([
   'tenant_settings',
 ]);
 
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+
+/** Splits a PostgREST `.or(...)` string on top-level commas, preserving commas inside `(...)`. */
+function splitTopLevelCommas(input: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let current = '';
+  for (const ch of input) {
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    if (ch === ',' && depth === 0) {
+      if (current.trim()) parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+/** Normalizes SQLite space-separated timestamps (`YYYY-MM-DD HH:MM:SS`) when comparing against ISO-8601 `T` values. */
+function buildComparableCol(qualifiedCol: string, op: string, val: any): string {
+  if (
+    (op === '>' || op === '>=' || op === '<' || op === '<=') &&
+    typeof val === 'string' &&
+    ISO_TIMESTAMP_RE.test(val)
+  ) {
+    return `REPLACE(${qualifiedCol}, ' ', 'T')`;
+  }
+  return qualifiedCol;
+}
+
 function assertSafeIdentifier(ident: string, kind = 'identifier'): string {
   const clean = ident.trim();
   if (!SAFE_IDENT_RE.test(clean)) {
@@ -613,7 +646,8 @@ class QueryBuilder {
       } else if (w.op === 'IS' || w.op === 'IS NOT') {
         clauses.push(`${qualifiedCol} ${w.op} NULL`);
       } else {
-        clauses.push(`${qualifiedCol} ${w.op} ?`);
+        const cmpCol = buildComparableCol(qualifiedCol, w.op, w.val);
+        clauses.push(`${cmpCol} ${w.op} ?`);
         params.push(w.val);
       }
     }
@@ -622,7 +656,7 @@ class QueryBuilder {
     if (this._orClauses.length > 0) {
       const orParts: string[] = [];
       for (const orClause of this._orClauses) {
-        const filters = orClause.split(',');
+        const filters = splitTopLevelCommas(orClause);
         for (const filter of filters) {
           const trimmed = filter.trim();
           const dotIdx1 = trimmed.indexOf('.');
@@ -643,21 +677,33 @@ class QueryBuilder {
           } else if (op === 'neq') {
             orParts.push(`${qualCol} != ?`);
             params.push(val);
+          } else if (op === 'in') {
+            const inner = val.trim().replace(/^\(/, '').replace(/\)$/, '');
+            const inVals = inner
+              .split(',')
+              .map((v) => v.trim().replace(/^"(.*)"$/, '$1'))
+              .filter((v) => v.length > 0);
+            if (inVals.length === 0) {
+              orParts.push('1 = 0');
+            } else {
+              orParts.push(`${qualCol} IN (${inVals.map(() => '?').join(',')})`);
+              params.push(...inVals);
+            }
           } else if (op === 'is') {
             orParts.push(`${qualCol} IS NULL`);
           } else if (op === 'isnot') {
             orParts.push(`${qualCol} IS NOT NULL`);
           } else if (op === 'gt') {
-            orParts.push(`${qualCol} > ?`);
+            orParts.push(`${buildComparableCol(qualCol, '>', val)} > ?`);
             params.push(val);
           } else if (op === 'gte') {
-            orParts.push(`${qualCol} >= ?`);
+            orParts.push(`${buildComparableCol(qualCol, '>=', val)} >= ?`);
             params.push(val);
           } else if (op === 'lt') {
-            orParts.push(`${qualCol} < ?`);
+            orParts.push(`${buildComparableCol(qualCol, '<', val)} < ?`);
             params.push(val);
           } else if (op === 'lte') {
-            orParts.push(`${qualCol} <= ?`);
+            orParts.push(`${buildComparableCol(qualCol, '<=', val)} <= ?`);
             params.push(val);
           }
         }
@@ -882,10 +928,40 @@ class QueryBuilder {
       }
     }
 
-    // Convert JS types for SQLite
-    if (['users', 'devices', 'rooms', 'cafe_tables', 'product_categories', 'kitchen_orders', 'monthly_closings', 'tenant_settings'].includes(this._table)) {
-      if (!data.updated_at) data.updated_at = new Date().toISOString();
-      if (!data.created_at) data.created_at = new Date().toISOString();
+    // Always populate canonical ISO-8601 UTC timestamps on insert so SQLite never
+    // falls back to space-separated `datetime('now')` (which breaks lexicographical
+    // comparison against `YYYY-MM-DDTHH:mm:ss.sssZ` across the Cairo UTC+2 midnight boundary).
+    const nowIso = new Date().toISOString();
+    const tablesWithUpdatedAt = [
+      'users', 'devices', 'rooms', 'cafe_tables', 'product_categories',
+      'kitchen_orders', 'monthly_closings', 'tenant_settings',
+    ];
+    const tablesWithCreatedAt = [
+      ...tablesWithUpdatedAt,
+      'customers', 'sessions', 'session_transfers', 'reservations', 'products',
+      'kitchen_order_items', 'session_orders', 'product_stock_logs',
+      'standalone_orders', 'shifts', 'shift_expenses', 'activity_logs',
+    ];
+    if (tablesWithUpdatedAt.includes(this._table) && !data.updated_at) {
+      data.updated_at = nowIso;
+    }
+    if (tablesWithCreatedAt.includes(this._table) && !data.created_at) {
+      data.created_at = nowIso;
+    }
+    if (this._table === 'invoices' && !data.issued_at) {
+      data.issued_at = nowIso;
+    }
+    if ((this._table === 'sessions' || this._table === 'shifts') && !data.started_at) {
+      data.started_at = nowIso;
+    }
+    if (this._table === 'session_transfers' && !data.transferred_at) {
+      data.transferred_at = nowIso;
+    }
+    if (this._table === 'session_pauses' && !data.paused_at) {
+      data.paused_at = nowIso;
+    }
+    if (this._table === 'session_audit_log' && !data.edited_at) {
+      data.edited_at = nowIso;
     }
 
     const prepared = this._prepareForSqlite(data);

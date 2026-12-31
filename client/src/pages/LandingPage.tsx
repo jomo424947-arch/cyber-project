@@ -729,7 +729,7 @@ export default function LandingPage({ initialSection }: { initialSection?: Landi
           </div>
 
           <div className="lp-footer-bottom">
-            © 2026 {brandName} — {ar ? 'جميع الحقوق محفوظة' : 'All rights reserved'}.
+            © {new Date().getFullYear()} {brandName} — {ar ? 'جميع الحقوق محفوظة' : 'All rights reserved'}.
           </div>
         </div>
       </footer>

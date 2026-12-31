@@ -20,6 +20,7 @@ import { dataService } from '../services';
 import { apiErrorMessage } from '../services/http';
 import { formatCurrency, formatDateTime } from '../utils/format';
 import { AddCafeModal } from '../components/AddCafeModal';
+import { NewYearGreetingBanner } from '../components/NewYearGreetingBanner';
 import { StartShiftModal, CloseShiftModal, ExpenseModal, ShiftDetailsModal } from '../components/ShiftModals';
 import type { Session } from '../types';
 
@@ -371,6 +372,9 @@ export default function DashboardPage() {
         </div>
       }
     >
+      {/* Subtle, dismissible New Year 2027 greeting (Jan 1 only, Cairo time) */}
+      <NewYearGreetingBanner />
+
       {/* Shift Alert Banner if no active shift */}
       {!data.activeShift && (
         <div

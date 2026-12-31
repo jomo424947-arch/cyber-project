@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Layout } from '../components/Layout';
 import { Button } from '../components/ui/Button';
@@ -31,6 +31,7 @@ export default function KitchenOrdersPage() {
 
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | KitchenOrderStatus>('all');
   const [dateFilter, setDateFilter] = useState<string>(todayIsoDate());
+  const followingTodayRef = useRef<boolean>(true);
   const [search, setSearch] = useState('');
   const [orders, setOrders] = useState<KitchenOrder[]>([]);
   const [loading, setLoading] = useState(true);
@@ -57,6 +58,16 @@ export default function KitchenOrdersPage() {
     setLoading(true);
     fetchOrders();
   }, [fetchOrders]);
+
+  // Automatically advance the default date filter when the local day crosses midnight
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!followingTodayRef.current) return;
+      const currentToday = todayIsoDate();
+      setDateFilter((prev) => (prev !== currentToday ? currentToday : prev));
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const { connectionState } = useKitchenEvents({
     enabled: true,
@@ -229,7 +240,11 @@ export default function KitchenOrdersPage() {
           <input
             type="date"
             value={dateFilter}
-            onChange={(e) => setDateFilter(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              followingTodayRef.current = next === todayIsoDate();
+              setDateFilter(next);
+            }}
             style={{
               padding: '8px 12px',
               borderRadius: '8px',

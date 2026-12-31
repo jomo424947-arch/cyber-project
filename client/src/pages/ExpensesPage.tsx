@@ -151,10 +151,19 @@ export default function ExpensesPage() {
 
   // Statistics
   const stats = useMemo(() => {
-    const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const startOfTodayMs = startOfToday.getTime();
+    const endOfTodayMs = startOfTodayMs + 24 * 60 * 60 * 1000;
 
-    const todayExpenses = expenses.filter((e) => e.created_at.startsWith(todayStr));
+    const todayExpenses = expenses.filter((e) => {
+      if (!e.created_at) return false;
+      const iso = e.created_at.includes(' ') && !e.created_at.includes('T')
+        ? `${e.created_at.replace(' ', 'T')}Z`
+        : e.created_at;
+      const ts = new Date(iso).getTime();
+      return !Number.isNaN(ts) && ts >= startOfTodayMs && ts < endOfTodayMs;
+    });
     const todayTotal = todayExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
 
     const activeShiftExpenses = activeShift

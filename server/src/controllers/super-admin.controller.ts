@@ -1,4 +1,6 @@
 import { Request, Response } from 'express';
+import { toZonedTime, fromZonedTime } from 'date-fns-tz';
+import { startOfDay } from 'date-fns';
 import { cloudSupabase } from '../lib/cloud-supabase';
 import { badRequest, notFound } from '../lib/errors';
 import { invalidateTenantStatusCache } from '../middleware/auth';
@@ -79,9 +81,8 @@ export async function getSuperAdminOverview(_req: Request, res: Response) {
   }
 
   const nowMs = Date.now();
-  const startOfToday = new Date();
-  startOfToday.setHours(0, 0, 0, 0);
-  const todayMs = startOfToday.getTime();
+  const tz = process.env.REPORT_TIMEZONE || 'Africa/Cairo';
+  const todayMs = fromZonedTime(startOfDay(toZonedTime(new Date(nowMs), tz)), tz).getTime();
   const sevenDaysMs = nowMs - 7 * 24 * 60 * 60 * 1000;
   const thirtyDaysMs = nowMs - 30 * 24 * 60 * 60 * 1000;
 

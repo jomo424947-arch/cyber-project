@@ -318,6 +318,7 @@ export async function createStandaloneSale(req: Request, res: Response) {
       payment_method,
       shift_id: activeShiftId,
       created_by: req.user!.id,
+      created_at: new Date().toISOString(),
     })
     .select('*, product:products(id,name,price,stock)')
     .single();
